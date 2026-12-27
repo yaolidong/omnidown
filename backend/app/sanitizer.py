@@ -47,7 +47,7 @@ def detect_platform(url: str) -> PlatformType:
         return "douyin"
     if any(
         host == d or host.endswith(f".{d}")
-        for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")
+        for d in ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com")
     ):
         return "xiaohongshu"
     if any(

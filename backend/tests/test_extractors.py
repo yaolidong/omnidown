@@ -181,3 +181,40 @@ def test_twitter_ref_and_vxtwitter_parsing():
     assert media.duration_seconds == 32.0
     assert media.variants[0].quality == "1080p"
     assert media.audio_extract_url is not None
+
+
+def test_xiaohongshu_mobile_camelcase_nickname():
+    state = {
+        "noteData": {
+            "data": {
+                "noteData": {
+                    "noteId": "6b30d2f4000000001002c400",
+                    "type": "video",
+                    "title": "移动端笔记测试",
+                    "user": {"nickName": "芝城小芳", "userId": "u999"},
+                    "video": {
+                        "media": {
+                            "stream": {
+                                "h264": [
+                                    {
+                                        "masterUrl": "https://sns-v28.rednotecdn.com/test.mp4",
+                                        "width": 720,
+                                        "height": 1280,
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "imageList": [],
+                }
+            }
+        }
+    }
+    media = parse_xhs_initial_state(
+        state,
+        "http://xhslink.com/o/test",
+        "https://www.rednote.com/discovery/item/6b30d2f4000000001002c400",
+    )
+    assert media is not None
+    assert media.author == "芝城小芳"
+    assert len(media.variants) == 1

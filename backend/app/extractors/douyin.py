@@ -374,27 +374,34 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
     aweme_id = extract_aweme_id(url)
 
     # Tier 1: Follow short-link & inspect iesdouyin share HTML
+    profile_error: ValueError | None = None
     try:
         async with AsyncSession(impersonate="chrome") as session:
             resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
             resolved_url = str(resp.url)
             validate_public_url(resolved_url)
-            aweme_id = aweme_id or extract_aweme_id(resolved_url)
+            if "/share/user/" in resolved_url or "/user/" in urlparse(resolved_url).path:
+                profile_error = ValueError("该链接为抖音用户主页链接，请复制单个视频或图文作品的分享链接。")
+            else:
+                aweme_id = aweme_id or extract_aweme_id(resolved_url)
 
-            # Try direct HTML first
-            parsed = parse_douyin_router_data(resp.text, url, resolved_url)
-            if parsed and (parsed.variants or parsed.gallery):
-                return parsed
+                # Try direct HTML first
+                parsed = parse_douyin_router_data(resp.text, url, resolved_url)
+                if parsed and (parsed.variants or parsed.gallery):
+                    return parsed
 
-            if aweme_id:
-                for kind in ("video", "note"):
-                    share_url = f"https://www.iesdouyin.com/share/{kind}/{aweme_id}/"
-                    sresp = await session.get(share_url, headers=headers, allow_redirects=True, timeout=15)
-                    parsed = parse_douyin_router_data(sresp.text, url, share_url)
-                    if parsed and (parsed.variants or parsed.gallery):
-                        return parsed
+                if aweme_id:
+                    for kind in ("video", "note"):
+                        share_url = f"https://www.iesdouyin.com/share/{kind}/{aweme_id}/"
+                        sresp = await session.get(share_url, headers=headers, allow_redirects=True, timeout=15)
+                        parsed = parse_douyin_router_data(sresp.text, url, share_url)
+                        if parsed and (parsed.variants or parsed.gallery):
+                            return parsed
     except Exception:
         pass
+
+    if profile_error is not None:
+        raise profile_error
 
     # Tier 2: Playwright mobile hydration fallback
     target_for_pw = (

@@ -19,6 +19,10 @@ _DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
+_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+)
 
 _INITIAL_STATE_RE = re.compile(
     r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;?\s*</script>", re.DOTALL
@@ -123,7 +127,7 @@ def build_media_from_xhs_note(
     note_id = note.get("noteId") or note.get("note_id") or task_id
     title = (note.get("title") or "").strip() or (note.get("desc") or "").strip()[:60] or f"小红书笔记_{note_id}"
     user = note.get("user") or {}
-    author = (user.get("nickname") or "小红书作者").strip()
+    author = (user.get("nickname") or user.get("nickName") or "小红书作者").strip()
     author_handle = user.get("userId") or user.get("user_id")
     safe_base = sanitize_filename(f"{author}_{title[:40]}")
     headers = {
@@ -342,26 +346,34 @@ async def _tier2_playwright(target_url: str, source_url: str, cookie: str | None
 async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -> ExtractedMedia:
     validate_public_url(url)
     cookie = get_cookie("xiaohongshu", cookies)
-    headers = {
+    mobile_headers = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": "https://app.xhs.cn/",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    desktop_headers = {
         "User-Agent": _DESKTOP_UA,
         "Referer": "https://www.xiaohongshu.com/",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     if cookie:
-        headers["Cookie"] = cookie
+        mobile_headers["Cookie"] = cookie
+        desktop_headers["Cookie"] = cookie
 
     resolved_url = url
-    # Tier 1: Follow redirects while preserving xsec_token query params!
-    try:
-        async with AsyncSession(impersonate="chrome") as session:
-            resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
-            resolved_url = str(resp.url)
-            validate_public_url(resolved_url)
-            parsed = parse_xhs_initial_state(resp.text, url, resolved_url)
-            if parsed and (parsed.variants or parsed.gallery):
-                return parsed
-    except Exception:
-        pass
+    # Tier 1: Follow redirects while preserving xsec_token query params.
+    # Try mobile headers first (avoids /login redirect on overseas rednote.com), then desktop.
+    for headers in (mobile_headers, desktop_headers):
+        try:
+            async with AsyncSession(impersonate="chrome") as session:
+                resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
+                resolved_url = str(resp.url)
+                validate_public_url(resolved_url)
+                parsed = parse_xhs_initial_state(resp.text, url, resolved_url)
+                if parsed and (parsed.variants or parsed.gallery):
+                    return parsed
+        except Exception:
+            pass
 
     # Tier 2: Playwright hydration fallback
     try:

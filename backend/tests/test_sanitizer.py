@@ -44,6 +44,7 @@ def test_detect_platform_variants():
     assert detect_platform("https://v.douyin.com/abc/") == "douyin"
     assert detect_platform("https://www.iesdouyin.com/share/video/123/") == "douyin"
     assert detect_platform("http://xhslink.com/a/xyz") == "xiaohongshu"
+    assert detect_platform("https://xhslink.cn/o/abc123") == "xiaohongshu"
     assert detect_platform("https://www.rednote.com/explore/123") == "xiaohongshu"
     assert detect_platform("https://x.com/NASA/status/123") == "twitter_x"
     assert detect_platform("https://twitter.com/user/status/456") == "twitter_x"
