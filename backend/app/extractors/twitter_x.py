@@ -14,6 +14,7 @@ from app.proxy import register_proxy_token, register_task_media
 from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
 
 _STATUS_RE = re.compile(r"/(?:([^/?#]+)/)?status(?:es)?/(\d+)")
+_VIDEO_INDEX_RE = re.compile(r"/status(?:es)?/\d+/video/(\d+)")
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -30,6 +31,14 @@ def parse_tweet_ref(url: str) -> tuple[str | None, str | None]:
     return user, status_id
 
 
+def parse_tweet_video_index(url: str) -> int | None:
+    m = _VIDEO_INDEX_RE.search(url)
+    if not m:
+        return None
+    idx = int(m.group(1))
+    return idx if idx >= 1 else None
+
+
 def build_media_from_vxtwitter(
     data: dict[str, Any],
     *,
@@ -41,11 +50,21 @@ def build_media_from_vxtwitter(
     user_name = (data.get("user_name") or "X User").strip()
     user_handle = (data.get("user_screen_name") or "").strip() or None
     tweet_id = str(data.get("tweetID") or task_id)
-    title = (text.splitlines()[0] if text else f"X Post {tweet_id}")[:90]
-    safe_base = sanitize_filename(f"{user_handle or user_name}_{tweet_id}")
+    clip_idx = parse_tweet_video_index(source_url) or parse_tweet_video_index(resolved_url)
+    base_title = (text.splitlines()[0] if text else f"X Post {tweet_id}")[:82]
+    title = f"[视频 #{clip_idx}] {base_title}" if clip_idx else base_title
+    safe_suffix = f"_clip{clip_idx}" if clip_idx else ""
+    safe_base = sanitize_filename(f"{user_handle or user_name}_{tweet_id}{safe_suffix}")
     headers = {"User-Agent": _UA, "Referer": "https://x.com/"}
 
-    media_extended = data.get("media_extended") or []
+    media_extended = list(data.get("media_extended") or [])
+    if clip_idx is not None:
+        video_items = [
+            it for it in media_extended if isinstance(it, dict) and str(it.get("type") or "").lower() in ("video", "gif")
+        ]
+        if 1 <= clip_idx <= len(video_items):
+            media_extended = [video_items[clip_idx - 1]]
+
     variants: list[MediaVariant] = []
     gallery: list[GalleryImage] = []
     cover_url: str | None = None
@@ -70,7 +89,14 @@ def build_media_from_vxtwitter(
             label_prefix = "GIF 动图" if mtype == "gif" else (f"高清 MP4 #{vid_idx}" if vid_idx > 1 else "高清 MP4")
             q = f"{height}p" if height else "HD"
             vtok = register_proxy_token(
-                murl, headers=headers, filename=f"{safe_base}_{vid_idx}.mp4", content_type="video/mp4"
+                murl,
+                headers=headers,
+                filename=f"{safe_base}_{vid_idx}.mp4",
+                content_type="video/mp4",
+                meta_title=title,
+                meta_author=user_name,
+                cover_target_url=thumb if thumb.startswith("http") else None,
+                duration_seconds=duration_seconds,
             )
             variants.append(
                 MediaVariant(
@@ -230,9 +256,15 @@ async def extract_twitter_x(url: str, cookies: dict[str, str] | None = None) -> 
     elif isinstance(results[1], Exception):
         ytdlp_err = results[1]
 
-    # Prefer yt-dlp multi-bitrate if it yields richer video options, merged with vxtwitter metadata/gallery!
+    clip_idx = parse_tweet_video_index(url) or parse_tweet_video_index(resolved_url)
+    if clip_idx is not None and vx_media:
+        return vx_media
+
+    # Prefer yt-dlp multi-bitrate if it yields richer video options, merged with vxtwitter metadata/gallery/extra clips!
     if ytdlp_media and vx_media:
         if len(ytdlp_media.variants) >= len(vx_media.variants) and ytdlp_media.variants:
+            if len(vx_media.variants) > 1:
+                ytdlp_media.variants.extend(vx_media.variants[1:])
             if not ytdlp_media.gallery and vx_media.gallery:
                 ytdlp_media.gallery = vx_media.gallery
                 ytdlp_media.zip_download_url = vx_media.zip_download_url

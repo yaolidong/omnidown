@@ -5,6 +5,7 @@ httpx[socks]>=0.27.0
 curl_cffi>=0.7.0
 yt-dlp>=2026.10.26
 playwright>=1.48.0
+Pillow>=10.4.0
 aiofiles>=24.1.0
 python-multipart>=0.0.12
 pytest>=8.3.0

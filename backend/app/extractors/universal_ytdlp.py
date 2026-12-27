@@ -10,22 +10,102 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from app.cookies import get_cookie, write_netscape_cookie_tempfile
-from app.models import ExtractedMedia, MediaVariant, PlatformType
+from app.models import ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
 from app.proxy import register_proxy_token, register_task_media
 from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
 
+_LANG_LABELS: dict[str, str] = {
+    "zh-hans": "简体中文",
+    "zh-cn": "简体中文",
+    "zh-hant": "繁體中文",
+    "zh-tw": "繁體中文",
+    "zh-hk": "繁體中文",
+    "zh": "中文",
+    "en": "English",
+    "en-us": "English",
+    "ja": "日本語",
+    "ko": "한국어",
+}
+_PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "en", "en-US", "ja", "ko")
 
-def _format_label(fmt: dict[str, Any], *, needs_mux: bool = False) -> str:
+
+def _format_label(fmt: dict[str, Any], *, needs_mux: bool = False, clip_prefix: str = "") -> str:
     height = fmt.get("height")
     ext = (fmt.get("ext") or "mp4").upper()
     vcodec = fmt.get("vcodec") or ""
     acodec = fmt.get("acodec") or ""
-    if vcodec == "none" and acodec != "none":
+    if vcodec == "none" and (acodec != "none" or "audio" in str(fmt.get("format_id") or "").lower()):
         abr = int(fmt["abr"]) if fmt.get("abr") else None
-        return f"纯音频 {ext}" + (f" ({abr}kbps)" if abr else "")
+        return f"{clip_prefix}纯音频 {ext}" + (f" ({abr}kbps)" if abr else "")
     q = f"{height}p" if height else (fmt.get("format_note") or "HD")
     suffix = " (音视频合并)" if needs_mux else ""
-    return f"{q} {ext}{suffix}"
+    return f"{clip_prefix}{q} {ext}{suffix}"
+
+
+def _build_subtitles_from_info(
+    info: dict[str, Any],
+    *,
+    safe_base: str,
+    default_headers: dict[str, str],
+) -> list[SubtitleTrack]:
+    tracks: list[SubtitleTrack] = []
+    manual_subs = info.get("subtitles") or {}
+    auto_subs = info.get("automatic_captions") or {}
+
+    def _pick_sub_entry(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+        for ext_pref in ("srt", "vtt", "ttml"):
+            for e in entries:
+                if isinstance(e, dict) and (e.get("ext") or "").lower() == ext_pref and str(e.get("url") or "").startswith("http"):
+                    return e
+        for e in entries:
+            if isinstance(e, dict) and str(e.get("url") or "").startswith("http"):
+                return e
+        return None
+
+    ordered_langs: list[tuple[str, list[dict[str, Any]], bool]] = []
+    seen_lang: set[str] = set()
+
+    # Manual subtitles first (preferred languages, then remaining)
+    for pref in _PREFERRED_LANGS:
+        for k, val in manual_subs.items():
+            if k.lower() == pref.lower() and k.lower() not in seen_lang and isinstance(val, list):
+                seen_lang.add(k.lower())
+                ordered_langs.append((k, val, False))
+    for k, val in manual_subs.items():
+        if k.lower() not in seen_lang and k != "live_chat" and isinstance(val, list):
+            seen_lang.add(k.lower())
+            ordered_langs.append((k, val, False))
+
+    # Automatic captions for preferred languages if manual tracks < 4
+    if len(ordered_langs) < 4:
+        for pref in _PREFERRED_LANGS:
+            for k, val in auto_subs.items():
+                if k.lower() == pref.lower() and k.lower() not in seen_lang and isinstance(val, list):
+                    seen_lang.add(k.lower())
+                    ordered_langs.append((k, val, True))
+
+    for lang_code, raw_list, is_auto in ordered_langs[:6]:
+        picked = _pick_sub_entry(raw_list)
+        if not picked:
+            continue
+        tok = register_proxy_token(
+            str(picked["url"]),
+            headers=default_headers,
+            filename=f"{safe_base}.{lang_code}.srt",
+            content_type="application/x-subrip",
+        )
+        human = _LANG_LABELS.get(lang_code.lower(), picked.get("name") or lang_code)
+        label = f"{human}{' (自动)' if is_auto else ''} .SRT"
+        tracks.append(
+            SubtitleTrack(
+                lang=lang_code,
+                label=label,
+                ext="srt",
+                is_auto=is_auto,
+                download_url=f"/api/v1/subtitle?token={tok}&format=srt",
+            )
+        )
+    return tracks
 
 
 def _build_variants_from_info(
@@ -33,12 +113,17 @@ def _build_variants_from_info(
     *,
     safe_base: str,
     default_headers: dict[str, str],
+    meta_title: str | None = None,
+    meta_author: str | None = None,
+    cover_target_url: str | None = None,
+    duration_seconds: float | None = None,
+    clip_prefix: str = "",
 ) -> tuple[list[MediaVariant], str | None]:
     formats = info.get("formats") or []
     variants: list[MediaVariant] = []
     audio_extract_url: str | None = None
 
-    # Find best audio-only stream for muxing DASH video-only streams
+    # Best audio-only stream for muxing DASH video-only streams
     audio_only = [
         f
         for f in formats
@@ -54,7 +139,6 @@ def _build_variants_from_info(
     best_audio = audio_only[0] if audio_only else None
 
     # Progressive streams (video + audio together).
-    # Note: yt-dlp sets vcodec/acodec to None on some combined HTTP MP4 streams (e.g. X/Twitter http-*).
     prog = [
         f
         for f in formats
@@ -74,10 +158,10 @@ def _build_variants_from_info(
     ]
     prog.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
 
-    seen_heights: set[int | str] = set()
+    seen_heights: set[tuple[int, str]] = set()
     for f in prog:
         ext = (f.get("ext") or "mp4").lower()
-        key = (f.get("height") or 0, ext)
+        key = (int(f.get("height") or 0), ext)
         if key in seen_heights and len(variants) >= 4:
             continue
         seen_heights.add(key)
@@ -94,17 +178,22 @@ def _build_variants_from_info(
             filename=f"{safe_base}_{q}.{out_ext}",
             content_type="video/mp4" if out_ext == "mp4" else f"video/{out_ext}",
             is_hls=is_hls,
+            meta_title=meta_title,
+            meta_author=meta_author,
+            cover_target_url=cover_target_url,
+            duration_seconds=duration_seconds,
         )
         variants.append(
             MediaVariant(
-                id=str(f.get("format_id") or f"v_{len(variants)}"),
-                label=_format_label(f),
+                id=f"{clip_prefix}{f.get('format_id') or len(variants)}",
+                label=_format_label(f, clip_prefix=clip_prefix),
                 format=out_ext,
                 quality=q,
                 width=f.get("width"),
                 height=f.get("height"),
                 filesize=f.get("filesize") or f.get("filesize_approx"),
                 bitrate=int(f["tbr"]) if f.get("tbr") else None,
+                vcodec=str(f["vcodec"]) if f.get("vcodec") else None,
                 download_url=f"/api/v1/stream?token={tok}",
             )
         )
@@ -137,12 +226,16 @@ def _build_variants_from_info(
             content_type="video/mp4",
             audio_url_for_mux=str(best_audio["url"]),
             is_hls=".m3u8" in str(vf["url"]),
+            meta_title=meta_title,
+            meta_author=meta_author,
+            cover_target_url=cover_target_url,
+            duration_seconds=duration_seconds,
         )
         variants.insert(
             0,
             MediaVariant(
-                id=f"mux_{vf.get('format_id', 'best')}",
-                label=_format_label(vf, needs_mux=True),
+                id=f"{clip_prefix}mux_{vf.get('format_id', 'best')}",
+                label=_format_label(vf, needs_mux=True, clip_prefix=clip_prefix),
                 format="mp4",
                 quality=q,
                 width=vf.get("width"),
@@ -151,6 +244,7 @@ def _build_variants_from_info(
                 + (best_audio.get("filesize") or best_audio.get("filesize_approx") or 0)
                 or None,
                 bitrate=int(vf["tbr"]) if vf.get("tbr") else None,
+                vcodec=str(vf["vcodec"]) if vf.get("vcodec") else None,
                 download_url=f"/api/v1/stream?token={tok}",
             ),
         )
@@ -169,11 +263,15 @@ def _build_variants_from_info(
             filename=f"{safe_base}.{ext}",
             content_type=f"video/{ext}",
             is_hls=is_hls,
+            meta_title=meta_title,
+            meta_author=meta_author,
+            cover_target_url=cover_target_url,
+            duration_seconds=duration_seconds,
         )
         variants.append(
             MediaVariant(
-                id="best_direct",
-                label=f"{info.get('height') or 'HD'} {ext.upper()}",
+                id=f"{clip_prefix}best_direct",
+                label=f"{clip_prefix}{info.get('height') or 'HD'} {ext.upper()}",
                 format=ext,
                 quality=f"{info['height']}p" if info.get("height") else "HD",
                 width=info.get("width"),
@@ -184,7 +282,7 @@ def _build_variants_from_info(
         audio_extract_url = f"/api/v1/audio?token={tok}"
 
     # Add best standalone audio stream if available
-    if best_audio:
+    if best_audio and not clip_prefix:
         ahdrs = dict(default_headers)
         if isinstance(best_audio.get("http_headers"), dict):
             ahdrs.update(best_audio["http_headers"])
@@ -194,6 +292,10 @@ def _build_variants_from_info(
             headers=ahdrs,
             filename=f"{safe_base}.{aext}",
             content_type=f"audio/{aext}",
+            meta_title=meta_title,
+            meta_author=meta_author,
+            cover_target_url=cover_target_url,
+            duration_seconds=duration_seconds,
         )
         variants.append(
             MediaVariant(
@@ -218,10 +320,11 @@ def _extract_sync(url: str, cookie_file: str | None) -> dict[str, Any]:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
         "geo_bypass": True,
         "skip_download": True,
         "socket_timeout": 20,
-        "extractor_args": {},
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
@@ -229,8 +332,6 @@ def _extract_sync(url: str, cookie_file: str | None) -> dict[str, Any]:
         info = ydl.extract_info(url, download=False)
         if not info:
             raise RuntimeError("yt-dlp returned empty info")
-        if info.get("_type") == "playlist" and info.get("entries"):
-            info = next((e for e in info["entries"] if e), info)
         return info
 
 
@@ -250,7 +351,7 @@ async def extract_with_ytdlp(
             domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
             cookie_file = write_netscape_cookie_tempfile(cookie_header, domain)
 
-        info = await asyncio.to_thread(_extract_sync, url, cookie_file)
+        raw_info = await asyncio.to_thread(_extract_sync, url, cookie_file)
     finally:
         if cookie_file and os.path.exists(cookie_file):
             try:
@@ -258,53 +359,98 @@ async def extract_with_ytdlp(
             except OSError:
                 pass
 
+    entries: list[dict[str, Any]] = []
+    if raw_info.get("_type") == "playlist" and raw_info.get("entries"):
+        entries = [e for e in raw_info["entries"] if isinstance(e, dict)]
+        info = entries[0] if entries else raw_info
+    else:
+        info = raw_info
+
     task_id = uuid.uuid4().hex[:16]
-    title = (info.get("title") or "").strip() or f"Media_{info.get('id', task_id)}"
-    author = (info.get("uploader") or info.get("creator") or info.get("channel") or "Unknown").strip()
-    author_handle = info.get("uploader_id")
+    title = (raw_info.get("title") or info.get("title") or "").strip() or f"Media_{info.get('id', task_id)}"
+    author = (
+        info.get("uploader")
+        or raw_info.get("uploader")
+        or info.get("creator")
+        or info.get("channel")
+        or "Unknown"
+    ).strip()
+    author_handle = info.get("uploader_id") or raw_info.get("uploader_id")
     safe_base = sanitize_filename(f"{author}_{title[:40]}")
     default_headers = dict(info.get("http_headers") or {})
+    duration_seconds = float(info["duration"]) if info.get("duration") else None
 
     cover_url = None
-    thumb = info.get("thumbnail")
-    if thumb and str(thumb).startswith("http"):
+    thumb = info.get("thumbnail") or raw_info.get("thumbnail")
+    raw_cover = str(thumb) if (thumb and str(thumb).startswith("http")) else None
+    if raw_cover:
         ctok = register_proxy_token(
-            str(thumb), headers=default_headers, filename=f"{safe_base}_cover.jpg", content_type="image/jpeg"
+            raw_cover, headers=default_headers, filename=f"{safe_base}_cover.jpg", content_type="image/jpeg"
         )
         cover_url = f"/api/v1/thumb?token={ctok}"
 
+    multi_clip = len(entries) > 1
     variants, audio_extract_url = _build_variants_from_info(
-        info, safe_base=safe_base, default_headers=default_headers
+        info,
+        safe_base=safe_base,
+        default_headers=default_headers,
+        meta_title=title,
+        meta_author=author,
+        cover_target_url=raw_cover,
+        duration_seconds=duration_seconds,
+        clip_prefix="#1 " if multi_clip else "",
     )
+
+    # Preserve additional clips on multi-video tweets / posts (up to 4 clips)
+    if multi_clip:
+        for clip_idx, extra_entry in enumerate(entries[1:4], start=2):
+            extra_vars, _ = _build_variants_from_info(
+                extra_entry,
+                safe_base=f"{safe_base}_p{clip_idx}",
+                default_headers=dict(extra_entry.get("http_headers") or default_headers),
+                meta_title=f"{title} #{clip_idx}",
+                meta_author=author,
+                cover_target_url=raw_cover,
+                duration_seconds=float(extra_entry["duration"]) if extra_entry.get("duration") else None,
+                clip_prefix=f"#{clip_idx} ",
+            )
+            if extra_vars:
+                variants.append(extra_vars[0])
+
     if not variants:
         raise RuntimeError("No downloadable media formats found")
 
+    subtitles = _build_subtitles_from_info(info, safe_base=safe_base, default_headers=default_headers)
     media_kind = "audio" if all(v.is_audio_only for v in variants) else "video"
-    resolved_url = info.get("webpage_url") or url
+    resolved_url = raw_info.get("webpage_url") or info.get("webpage_url") or url
+    ek = raw_info.get("extractor_key") or info.get("extractor_key") or "generic"
     media = ExtractedMedia(
         task_id=task_id,
         platform=platform,
-        platform_label=PLATFORM_LABELS.get(platform, info.get("extractor_key") or "通用站点"),
+        platform_label=PLATFORM_LABELS.get(platform, ek),
         source_url=url,
         resolved_url=resolved_url,
         title=title,
         author=author,
         author_handle=str(author_handle) if author_handle else None,
         cover_url=cover_url,
-        duration_seconds=float(info["duration"]) if info.get("duration") else None,
+        duration_seconds=duration_seconds,
         media_kind=media_kind,
         variants=variants,
+        subtitles=subtitles,
         gallery=[],
         audio_extract_url=audio_extract_url,
         zip_download_url=None,
-        extractor_engine=f"ytdlp:{info.get('extractor_key', 'generic')}",
+        extractor_engine=f"ytdlp:{ek}",
         created_at=datetime.now(timezone.utc).isoformat(),
         raw_metadata={
             "id": info.get("id"),
-            "extractor": info.get("extractor_key"),
+            "extractor": ek,
             "view_count": info.get("view_count"),
             "like_count": info.get("like_count"),
             "upload_date": info.get("upload_date"),
+            "clip_count": len(entries) if entries else 1,
+            "subtitle_count": len(subtitles),
         },
     )
     register_task_media(media)

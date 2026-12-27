@@ -169,6 +169,11 @@ def build_media_from_xhs_note(
                     )
 
     raw_streams.sort(key=lambda x: (x.get("height") or 0, x.get("avgBitrate") or 0), reverse=True)
+    first_cover_raw = (
+        _pick_image_url(image_list[0])
+        if isinstance(image_list, list) and image_list and isinstance(image_list[0], dict)
+        else None
+    )
     seen_urls: set[str] = set()
     for i, s in enumerate(raw_streams):
         if s["url"] in seen_urls:
@@ -180,7 +185,14 @@ def build_media_from_xhs_note(
             dur_val = float(s["duration"])
             duration_seconds = round(dur_val / 1000.0 if dur_val > 600 else dur_val, 2)
         vtok = register_proxy_token(
-            s["url"], headers=headers, filename=f"{safe_base}_{q}.mp4", content_type="video/mp4"
+            s["url"],
+            headers=headers,
+            filename=f"{safe_base}_{q}.mp4",
+            content_type="video/mp4",
+            meta_title=title,
+            meta_author=author,
+            cover_target_url=first_cover_raw,
+            duration_seconds=duration_seconds,
         )
         variants.append(
             MediaVariant(
@@ -192,6 +204,7 @@ def build_media_from_xhs_note(
                 height=s.get("height"),
                 filesize=s.get("size"),
                 bitrate=s.get("avgBitrate") or None,
+                vcodec=s["codec"].lower(),
                 download_url=f"/api/v1/stream?token={vtok}",
             )
         )
@@ -204,7 +217,14 @@ def build_media_from_xhs_note(
         origin_url = f"https://sns-video-bd.xhscdn.com/{origin_key.lstrip('/')}"
         if origin_url not in seen_urls:
             otok = register_proxy_token(
-                origin_url, headers=headers, filename=f"{safe_base}_original.mp4", content_type="video/mp4"
+                origin_url,
+                headers=headers,
+                filename=f"{safe_base}_original.mp4",
+                content_type="video/mp4",
+                meta_title=title,
+                meta_author=author,
+                cover_target_url=first_cover_raw,
+                duration_seconds=duration_seconds,
             )
             variants.insert(
                 0,

@@ -1,16 +1,39 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'models.dart';
 
+class DownloadPausedException implements Exception {
+  final int bytesSaved;
+  const DownloadPausedException(this.bytesSaved);
+}
+
+class DownloadCanceledException implements Exception {
+  const DownloadCanceledException();
+}
+
+class DownloadCancelToken {
+  bool _paused = false;
+  bool _canceled = false;
+
+  bool get isPaused => _paused;
+  bool get isCanceled => _canceled;
+
+  void pause() => _paused = true;
+  void cancel() => _canceled = true;
+}
+
 class OmniDownApiService {
   String baseUrl;
+  String? customSaveDir;
 
-  OmniDownApiService(this.baseUrl);
+  OmniDownApiService(this.baseUrl, {this.customSaveDir});
 
   static String defaultBaseUrl() {
     if (!kIsWeb && Platform.isAndroid) {
@@ -44,17 +67,26 @@ class OmniDownApiService {
     return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
   }
 
-  Future<ExtractBatchResult> extract(String text, {String preset = 'best'}) async {
+  Future<ExtractBatchResult> extract(
+    String text, {
+    String preset = 'best',
+    bool forceH264 = false,
+  }) async {
     final uri = Uri.parse('${_cleanBase()}/api/v1/extract');
     final resp = await http
         .post(
           uri,
           headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'text': text, 'quality_preset': preset}),
+          body: jsonEncode({
+            'text': text,
+            'quality_preset': preset,
+            'force_h264': forceH264,
+          }),
         )
         .timeout(const Duration(seconds: 45));
 
-    final decoded = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    final decoded =
+        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
     if (resp.statusCode >= 400) {
       throw Exception(decoded['detail']?.toString() ?? 'HTTP ${resp.statusCode}');
     }
@@ -71,6 +103,41 @@ class OmniDownApiService {
         .map(ExtractErrorItem.fromJson)
         .toList();
     return ExtractBatchResult(detectedUrls: urls, items: items, errors: errors);
+  }
+
+  Future<PlaylistInspectResult> inspectPlaylist(String url,
+      {int limit = 50}) async {
+    final uri = Uri.parse('${_cleanBase()}/api/v1/playlist/inspect');
+    final resp = await http
+        .post(
+          uri,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'url': url, 'limit': limit}),
+        )
+        .timeout(const Duration(seconds: 25));
+    final decoded =
+        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    if (resp.statusCode >= 400) {
+      throw Exception(decoded['detail']?.toString() ?? 'HTTP ${resp.statusCode}');
+    }
+    return PlaylistInspectResult.fromJson(decoded);
+  }
+
+  Future<ExtractedMedia> ugeSniff(String url) async {
+    final uri = Uri.parse('${_cleanBase()}/api/v1/uge/sniff');
+    final resp = await http
+        .post(
+          uri,
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'url': url, 'wait_ms': 3500}),
+        )
+        .timeout(const Duration(seconds: 30));
+    final decoded =
+        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    if (resp.statusCode >= 400) {
+      throw Exception(decoded['detail']?.toString() ?? 'HTTP ${resp.statusCode}');
+    }
+    return ExtractedMedia.fromJson(decoded);
   }
 
   Future<Map<String, dynamic>> fetchCookieStatus() async {
@@ -96,49 +163,180 @@ class OmniDownApiService {
     }
   }
 
-  Future<String> downloadToDevice({
-    required String relativeOrFullUrl,
-    required String suggestedFilename,
+  static String formatRelativePathFromTemplate({
+    required String template,
+    required ExtractedMedia item,
+    required String suffix,
+    String quality = 'HD',
+    bool organizeByPlatform = false,
+  }) {
+    final tpl =
+        template.trim().isEmpty ? '{author}_{title}' : template.trim();
+    final today = DateTime.now().toIso8601String().substring(0, 10);
+    final rendered = tpl
+        .replaceAll('{platform}', _sanitizeSegment(item.platformLabel, 24))
+        .replaceAll('{author}', _sanitizeSegment(item.author, 32))
+        .replaceAll('{title}', _sanitizeSegment(item.title, 56))
+        .replaceAll('{quality}', _sanitizeSegment(quality, 16))
+        .replaceAll('{date}', today);
+
+    final parts = rendered
+        .split(RegExp(r'[\\/]+'))
+        .map((p) => _sanitizeSegment(p, 72))
+        .where((p) => p.isNotEmpty && p != '.' && p != '..')
+        .toList();
+
+    if (parts.isEmpty) {
+      parts.add('omnidown_media');
+    }
+    if (organizeByPlatform && parts.length == 1) {
+      parts.insert(0, _sanitizeSegment(item.platformLabel, 24));
+    }
+    final last = parts.removeLast();
+    parts.add('$last$suffix');
+    return parts.join(Platform.pathSeparator);
+  }
+
+  Future<String> _pollAsyncTranscodeJob({
+    required String token,
+    required String mode,
+    required String filenameOnly,
+    required DownloadCancelToken cancelToken,
     required void Function(double progress, String label) onProgress,
   }) async {
-    final fullUrl = resolveUrl(relativeOrFullUrl);
+    final createResp = await http.post(
+      Uri.parse('${_cleanBase()}/api/v1/jobs'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'token': token,
+        'mode': mode,
+        'filename': filenameOnly,
+      }),
+    );
+    final job =
+        jsonDecode(utf8.decode(createResp.bodyBytes)) as Map<String, dynamic>;
+    if (createResp.statusCode >= 400) {
+      throw Exception(job['detail']?.toString() ?? '转码任务提交失败');
+    }
+    final jobId = job['job_id'].toString();
+
+    while (true) {
+      if (cancelToken.isCanceled) throw const DownloadCanceledException();
+      if (cancelToken.isPaused) throw const DownloadPausedException(0);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      final stResp =
+          await http.get(Uri.parse('${_cleanBase()}/api/v1/jobs/$jobId'));
+      final st =
+          jsonDecode(utf8.decode(stResp.bodyBytes)) as Map<String, dynamic>;
+      if (stResp.statusCode >= 400) {
+        throw Exception(st['detail']?.toString() ?? '查询转码状态失败');
+      }
+      final status = st['status']?.toString() ?? '';
+      final pct = ((st['progress_pct'] as num?)?.toDouble() ?? 0.0) / 100.0;
+      final stage = st['stage']?.toString() ?? '转码中…';
+      onProgress(pct.clamp(0.02, 0.99), '$stage (${(pct * 100).round()}%)');
+      if (status == 'failed') {
+        throw Exception(st['error']?.toString() ?? 'FFmpeg 处理失败');
+      }
+      if (status == 'completed' && st['download_url'] != null) {
+        return st['download_url'].toString();
+      }
+    }
+  }
+
+  String? _extractToken(String url) {
+    final uri = Uri.tryParse(resolveUrl(url));
+    return uri?.queryParameters['token'];
+  }
+
+  /// Streams a download to disk supporting HTTP Range resume (`.part` file), Pause, and Cancel.
+  Future<String> downloadToDevice({
+    required String relativeOrFullUrl,
+    required String relativeTargetPath,
+    required DownloadCancelToken cancelToken,
+    required void Function(double progress, String label) onProgress,
+    bool forceH264 = false,
+    bool isVideo = true,
+  }) async {
+    var effectiveUrl = relativeOrFullUrl;
+    final baseDir = await resolveDownloadDirectory();
+    final targetFile =
+        File('${baseDir.path}${Platform.pathSeparator}$relativeTargetPath');
+    await targetFile.parent.create(recursive: true);
+    final partFile = File('${targetFile.path}.part');
+    final filenameOnly = targetFile.uri.pathSegments.last;
+
+    // Run async server job with live % progress if MP3 extraction or Force H.264 requested
+    final tok = _extractToken(relativeOrFullUrl);
+    if (tok != null &&
+        (relativeOrFullUrl.contains('/api/v1/audio') ||
+            (forceH264 &&
+                isVideo &&
+                relativeOrFullUrl.contains('/api/v1/stream')))) {
+      final mode =
+          relativeOrFullUrl.contains('/api/v1/audio') ? 'mp3' : 'h264_mp4';
+      effectiveUrl = await _pollAsyncTranscodeJob(
+        token: tok,
+        mode: mode,
+        filenameOnly: filenameOnly,
+        cancelToken: cancelToken,
+        onProgress: onProgress,
+      );
+    }
+
+    final fullUrl = resolveUrl(effectiveUrl);
     final client = http.Client();
     IOSink? sink;
+    var existingBytes = 0;
+    if (await partFile.exists()) {
+      existingBytes = await partFile.length();
+    }
+
     try {
       final request = http.Request('GET', Uri.parse(fullUrl));
+      if (existingBytes > 0) {
+        request.headers['Range'] = 'bytes=$existingBytes-';
+      }
       final response = await client.send(request);
       if (response.statusCode >= 400) {
         throw Exception('下载失败 (HTTP ${response.statusCode})');
       }
 
-      final saveDir = await _resolveDownloadDirectory();
-      if (!await saveDir.exists()) {
-        await saveDir.create(recursive: true);
+      final appendMode = existingBytes > 0 && response.statusCode == 206;
+      if (!appendMode) {
+        existingBytes = 0;
       }
 
-      final safeName = _sanitizeFileName(suggestedFilename);
-      var outFile = File('${saveDir.path}${Platform.pathSeparator}$safeName');
-      if (await outFile.exists()) {
-        final dot = safeName.lastIndexOf('.');
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        if (dot > 0) {
-          outFile = File(
-              '${saveDir.path}${Platform.pathSeparator}${safeName.substring(0, dot)}_$ts${safeName.substring(dot)}');
-        } else {
-          outFile = File('${saveDir.path}${Platform.pathSeparator}${safeName}_$ts');
-        }
-      }
-
-      final total = response.contentLength ?? 0;
-      var received = 0;
+      final contentLen = response.contentLength ?? 0;
+      final total = contentLen > 0 ? existingBytes + contentLen : 0;
+      var received = existingBytes;
+      var sessionBytes = 0;
       final sw = Stopwatch()..start();
-      sink = outFile.openWrite();
+
+      final activeSink = partFile.openWrite(
+          mode: appendMode ? FileMode.append : FileMode.write);
+      sink = activeSink;
 
       await for (final chunk in response.stream) {
-        sink.add(chunk);
+        if (cancelToken.isCanceled) {
+          await activeSink.close();
+          sink = null;
+          if (await partFile.exists()) await partFile.delete();
+          throw const DownloadCanceledException();
+        }
+        if (cancelToken.isPaused) {
+          await activeSink.flush();
+          await activeSink.close();
+          sink = null;
+          throw DownloadPausedException(received);
+        }
+
+        activeSink.add(chunk);
         received += chunk.length;
+        sessionBytes += chunk.length;
+
         final secs = sw.elapsedMilliseconds / 1000.0;
-        final speed = secs > 0.1 ? received / secs : 0.0;
+        final speed = secs > 0.1 ? sessionBytes / secs : 0.0;
         final pct = total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
         final text = total > 0
             ? '${(pct * 100).round()}% · ${_fmtBytes(received)} / ${_fmtBytes(total)} · ${_fmtBytes(speed)}/s'
@@ -146,19 +344,38 @@ class OmniDownApiService {
         onProgress(pct, text);
       }
 
-      await sink.flush();
-      await sink.close();
+      await activeSink.flush();
+      await activeSink.close();
       sink = null;
-      return outFile.path;
+
+      var finalFile = targetFile;
+      if (await finalFile.exists()) {
+        final ts = DateTime.now().millisecondsSinceEpoch;
+        final path = finalFile.path;
+        final dot = path.lastIndexOf('.');
+        finalFile = dot > 0
+            ? File('${path.substring(0, dot)}_$ts${path.substring(dot)}')
+            : File('${path}_$ts');
+      }
+      await partFile.rename(finalFile.path);
+      return finalFile.path;
     } finally {
       await sink?.close();
       client.close();
     }
   }
 
-  Future<Directory> _resolveDownloadDirectory() async {
-    if (Platform.isAndroid) {
-      final publicDownloads = Directory('/storage/emulated/0/Download/OmniDown');
+  Future<Directory> resolveDownloadDirectory() async {
+    if (customSaveDir != null && customSaveDir!.trim().isNotEmpty) {
+      final d = Directory(customSaveDir!.trim());
+      try {
+        await d.create(recursive: true);
+        return d;
+      } catch (_) {}
+    }
+    if (!kIsWeb && Platform.isAndroid) {
+      final publicDownloads =
+          Directory('/storage/emulated/0/Download/OmniDown');
       try {
         await publicDownloads.create(recursive: true);
         final probe = File('${publicDownloads.path}/.probe');
@@ -172,16 +389,49 @@ class OmniDownApiService {
     }
     try {
       final dl = await getDownloadsDirectory();
-      if (dl != null) return Directory('${dl.path}${Platform.pathSeparator}OmniDown');
+      if (dl != null) {
+        return Directory('${dl.path}${Platform.pathSeparator}OmniDown');
+      }
     } catch (_) {}
     final docs = await getApplicationDocumentsDirectory();
     return Directory('${docs.path}${Platform.pathSeparator}OmniDown');
   }
 
-  static String _sanitizeFileName(String name) {
-    final cleaned = name.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), '_').trim();
-    if (cleaned.isEmpty) return 'omnidown_media.mp4';
-    return cleaned.length > 90 ? cleaned.substring(0, 90) : cleaned;
+  static Future<void> openSavedFile(String path) async {
+    if (kIsWeb) return;
+    final file = File(path);
+    if (!await file.exists()) return;
+    if (Platform.isMacOS) {
+      await Process.run('open', [path]);
+    } else if (Platform.isWindows) {
+      await Process.run('cmd', ['/c', 'start', '', path]);
+    } else if (Platform.isLinux) {
+      await Process.run('xdg-open', [path]);
+    } else {
+      await launchUrl(Uri.file(path));
+    }
+  }
+
+  static Future<void> revealInFolder(String path) async {
+    if (kIsWeb) return;
+    final file = File(path);
+    final dirPath = file.parent.path;
+    if (Platform.isMacOS) {
+      await Process.run('open', ['-R', path]);
+    } else if (Platform.isWindows) {
+      await Process.run('explorer.exe', ['/select,', path]);
+    } else if (Platform.isLinux) {
+      await Process.run('xdg-open', [dirPath]);
+    } else {
+      await launchUrl(Uri.directory(dirPath));
+    }
+  }
+
+  static String _sanitizeSegment(String name, int maxLen) {
+    final cleaned =
+        name.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), '_').trim();
+    if (cleaned.isEmpty) return 'omnidown';
+    return cleaned.length > maxLen ? cleaned.substring(0, maxLen) : cleaned;
   }
 
   static String _fmtBytes(num bytes) {

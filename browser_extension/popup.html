@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>OmniDown</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="ext-header">
+    <div class="brand">
+      <img src="icons/icon-48.png" alt="OmniDown" class="logo" />
+      <div>
+        <div class="title">OmniDown 助手</div>
+        <div id="status-line" class="status">检测服务中…</div>
+      </div>
+    </div>
+    <button id="btn-open-panel" type="button" class="ghost-btn" title="打开完整 Web 面板">面板 ↗</button>
+  </header>
+
+  <section class="card">
+    <div id="tab-title" class="tab-title">正在读取当前标签页…</div>
+    <div id="tab-url" class="tab-url"></div>
+
+    <label class="toggle-row">
+      <input id="chk-auto-cookie" type="checkbox" checked />
+      <span>自动携带当前网站登录 Cookie（免手抄解风控）</span>
+    </label>
+
+    <div class="action-row">
+      <button id="btn-send" type="button" class="primary-btn">↓ 一键解析当前页</button>
+      <button id="btn-sniff" type="button" class="secondary-btn" title="对标 Downie UGE：直接从当前已登录页面嗅探播放中的 mp4 / m3u8 媒体流">UGE 嗅探流</button>
+    </div>
+  </section>
+
+  <section id="result-box" class="result-box" hidden></section>
+
+  <details class="settings-box">
+    <summary>后端地址设置</summary>
+    <div class="server-row">
+      <input id="input-server" type="url" placeholder="http://localhost:8080" />
+      <button id="btn-save-server" type="button" class="secondary-btn">保存</button>
+    </div>
+  </details>
+
+  <script src="popup.js"></script>
+</body>
+</html>

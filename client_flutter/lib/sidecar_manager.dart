@@ -1,0 +1,108 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+
+/// Manages an embedded local OmniDown backend sidecar process on macOS / Windows / Linux
+/// so desktop releases run double-click standalone (like Downie 4) without manual server setup.
+class OmniDownSidecarManager {
+  Process? _process;
+  bool _startedByUs = false;
+
+  bool get isRunning => _startedByUs && _process != null;
+
+  static bool get isDesktop =>
+      !kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+
+  Future<bool> _isBackendAlive(String baseUrl) async {
+    try {
+      final resp = await http
+          .get(Uri.parse('$baseUrl/api/v1/health'))
+          .timeout(const Duration(milliseconds: 900));
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  List<List<String>> _candidateCommands(int port) {
+    final exeFile = File(Platform.resolvedExecutable);
+    final exeDir = exeFile.parent;
+    final binName =
+        Platform.isWindows ? 'omnidown-server.exe' : 'omnidown-server';
+
+    final candidates = <List<String>>[];
+
+    // 1. Bundled sidecar binary alongside executable (Windows / Linux / macOS Contents/MacOS)
+    final sibling = File('${exeDir.path}${Platform.pathSeparator}$binName');
+    if (sibling.existsSync()) {
+      candidates.add([sibling.path, '--host', '127.0.0.1', '--port', '$port']);
+    }
+
+    // 2. macOS Contents/Resources/sidecar/omnidown-server
+    if (Platform.isMacOS) {
+      final resBin = File(
+          '${exeDir.parent.path}${Platform.pathSeparator}Resources${Platform.pathSeparator}$binName');
+      if (resBin.existsSync()) {
+        candidates.add([resBin.path, '--host', '127.0.0.1', '--port', '$port']);
+      }
+    }
+
+    // 3. Developer checkout fallback (../backend/sidecar_entry.py)
+    for (final py in ['python3', 'python']) {
+      final devScript = File(
+          '${Directory.current.parent.path}${Platform.pathSeparator}backend${Platform.pathSeparator}sidecar_entry.py');
+      if (devScript.existsSync()) {
+        candidates.add(
+            [py, devScript.path, '--host', '127.0.0.1', '--port', '$port']);
+      }
+    }
+
+    return candidates;
+  }
+
+  /// Ensures a local backend is running if `baseUrl` points to localhost/127.0.0.1.
+  Future<bool> ensureLocalBackendIfNeeded(String baseUrl) async {
+    if (!isDesktop || Platform.environment.containsKey('FLUTTER_TEST')) {
+      return false;
+    }
+    final uri = Uri.tryParse(baseUrl);
+    if (uri == null) return false;
+    if (uri.host != '127.0.0.1' && uri.host != 'localhost') return false;
+
+    if (await _isBackendAlive(baseUrl)) {
+      return true;
+    }
+
+    final port = uri.hasPort ? uri.port : 8080;
+    for (final cmd in _candidateCommands(port)) {
+      try {
+        final proc = await Process.start(
+          cmd.first,
+          cmd.sublist(1),
+          mode: ProcessStartMode.normal,
+        );
+        _process = proc;
+        _startedByUs = true;
+
+        // Wait up to 8 seconds for sidecar health endpoint
+        for (var i = 0; i < 16; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          if (await _isBackendAlive(baseUrl)) {
+            return true;
+          }
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  void dispose() {
+    if (_startedByUs && _process != null) {
+      _process!.kill(ProcessSignal.sigterm);
+      _process = null;
+      _startedByUs = false;
+    }
+  }
+}

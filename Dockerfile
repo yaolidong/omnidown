@@ -19,6 +19,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && playwright install --with-deps chromium
 
 COPY backend /app/backend
+COPY browser_extension /app/browser_extension
 RUN mkdir -p /app/dist /app/backend/data
 
 WORKDIR /app/backend

@@ -185,13 +185,21 @@ def build_media_from_aweme(
     height = video.get("height")
     ratio_label = f"{height}p" if height else "HD"
 
+    raw_cover_str = str(cover_raw) if (cover_raw and str(cover_raw).startswith("http")) else None
     for i, u in enumerate(raw_play_urls):
         clean_u = _to_no_watermark_url(str(u))
         if not clean_u.startswith("http") or clean_u in seen_urls:
             continue
         seen_urls.add(clean_u)
         vtok = register_proxy_token(
-            clean_u, headers=headers, filename=f"{safe_base}.mp4", content_type="video/mp4"
+            clean_u,
+            headers=headers,
+            filename=f"{safe_base}.mp4",
+            content_type="video/mp4",
+            meta_title=title,
+            meta_author=author,
+            cover_target_url=raw_cover_str,
+            duration_seconds=duration_seconds,
         )
         variants.append(
             MediaVariant(
@@ -211,7 +219,14 @@ def build_media_from_aweme(
         snssdk_url = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={vid_uri}&ratio=1080p&line=0"
         if snssdk_url not in seen_urls:
             stok = register_proxy_token(
-                snssdk_url, headers=headers, filename=f"{safe_base}_1080p.mp4", content_type="video/mp4"
+                snssdk_url,
+                headers=headers,
+                filename=f"{safe_base}_1080p.mp4",
+                content_type="video/mp4",
+                meta_title=title,
+                meta_author=author,
+                cover_target_url=raw_cover_str,
+                duration_seconds=duration_seconds,
             )
             variants.append(
                 MediaVariant(

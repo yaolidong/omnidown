@@ -119,3 +119,49 @@ def sanitize_filename(name: str, max_len: int = 80) -> str:
     if not cleaned:
         return "omnidown_media"
     return cleaned[:max_len].strip(" ._") or "omnidown_media"
+
+
+def apply_naming_template(
+    template: str,
+    *,
+    platform: str = "通用站点",
+    author: str = "Unknown",
+    title: str = "omnidown_media",
+    quality: str = "HD",
+    date: str | None = None,
+    ext: str = "mp4",
+    allow_subdirs: bool = False,
+) -> str:
+    """Format a Downie-style filename/path template safely without path traversal."""
+    from datetime import datetime, timezone
+
+    tpl = (template or "{author}_{title}").strip()
+    if not tpl:
+        tpl = "{author}_{title}"
+    date_val = (date or datetime.now(timezone.utc).strftime("%Y-%m-%d")).strip()
+    tokens = {
+        "{platform}": sanitize_filename(platform, 24),
+        "{author}": sanitize_filename(author, 32),
+        "{title}": sanitize_filename(title, 56),
+        "{quality}": sanitize_filename(quality, 16),
+        "{date}": sanitize_filename(date_val, 16),
+    }
+    rendered = tpl
+    for k, v in tokens.items():
+        rendered = rendered.replace(k, v)
+
+    clean_ext = re.sub(r"[^a-zA-Z0-9]+", "", ext or "mp4").lower() or "mp4"
+
+    if allow_subdirs:
+        raw_parts = re.split(r"[\\/]+", rendered)
+        safe_parts = [
+            sanitize_filename(p, 80)
+            for p in raw_parts
+            if p.strip() and p.strip() not in (".", "..")
+        ]
+        if not safe_parts:
+            safe_parts = ["omnidown_media"]
+        return "/".join(safe_parts) + f".{clean_ext}"
+
+    return f"{sanitize_filename(rendered, 96)}.{clean_ext}"
+

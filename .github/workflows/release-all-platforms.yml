@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   backend-tests:
-    name: Backend Tests (pytest)
+    name: Backend Tests & Browser Extension
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,12 +21,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg zip
       - name: Install Python dependencies
         run: pip install -r backend/requirements.txt
-      - name: Run pytest
+      - name: Run pytest (v2.0 suite)
         working-directory: backend
         run: pytest -v
+      - name: Package Chrome/Edge Manifest V3 Browser Extension
+        run: zip -r OmniDown-Browser-Extension.zip browser_extension/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OmniDown-Browser-Extension
+          path: OmniDown-Browser-Extension.zip
 
   build-android:
     name: Build Android APK
@@ -40,7 +46,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - name: Flutter pub get & test
+      - name: Flutter pub get, analyze & test
         working-directory: client_flutter
         run: |
           flutter pub get
@@ -57,10 +63,24 @@ jobs:
           path: OmniDown-Android.apk
 
   build-macos:
-    name: Build macOS (.dmg)
+    name: Build macOS (.dmg + Sidecar)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build standalone backend Sidecar (omnidown-server)
+        run: |
+          pip install -r backend/requirements.txt pyinstaller
+          pyinstaller --noconfirm --onefile \
+            --name omnidown-server \
+            --paths backend \
+            --add-data "backend/web:web" \
+            --add-data "browser_extension:browser_extension" \
+            --collect-submodules uvicorn \
+            --collect-all curl_cffi \
+            backend/sidecar_entry.py
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -70,10 +90,13 @@ jobs:
           flutter config --enable-macos-desktop
           flutter pub get
           flutter build macos --release
-      - name: Package DMG
+      - name: Embed Sidecar & Package DMG
         run: |
           mkdir -p dmg_staging
           cp -R client_flutter/build/macos/Build/Products/Release/*.app dmg_staging/
+          APP_BUNDLE=$(ls -d dmg_staging/*.app | head -n 1)
+          cp dist/omnidown-server "$APP_BUNDLE/Contents/MacOS/omnidown-server"
+          chmod +x "$APP_BUNDLE/Contents/MacOS/omnidown-server"
           ln -s /Applications dmg_staging/Applications
           hdiutil create -volname "OmniDown" -srcfolder dmg_staging -ov -format UDZO OmniDown-macOS.dmg
       - uses: actions/upload-artifact@v4
@@ -82,10 +105,25 @@ jobs:
           path: OmniDown-macOS.dmg
 
   build-windows:
-    name: Build Windows (x64)
+    name: Build Windows (x64 + Sidecar)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build standalone backend Sidecar (omnidown-server.exe)
+        shell: pwsh
+        run: |
+          pip install -r backend/requirements.txt pyinstaller
+          pyinstaller --noconfirm --onefile `
+            --name omnidown-server `
+            --paths backend `
+            --add-data "backend/web;web" `
+            --add-data "browser_extension;browser_extension" `
+            --collect-submodules uvicorn `
+            --collect-all curl_cffi `
+            backend/sidecar_entry.py
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -95,9 +133,10 @@ jobs:
           flutter config --enable-windows-desktop
           flutter pub get
           flutter build windows --release
-      - name: Package ZIP
+      - name: Embed Sidecar & Package ZIP
         shell: pwsh
         run: |
+          Copy-Item dist/omnidown-server.exe -Destination client_flutter/build/windows/x64/runner/Release/omnidown-server.exe
           Compress-Archive -Path client_flutter/build/windows/x64/runner/Release/* -DestinationPath OmniDown-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:

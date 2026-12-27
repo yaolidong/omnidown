@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>OmniDown — 全平台无水印视频与图文下载器</title>
-  <meta name="description" content="受 Downie 与 Cobalt 启发的跨平台无水印视频与图文下载器，支持 X (Twitter)、抖音、小红书及 1000+ 站点，覆盖 macOS、Windows、Android 与 PWA。" />
+  <title>OmniDown v2 — 全平台无水印视频与图文下载器</title>
+  <meta name="description" content="受 Downie 4 与 Cobalt 启发的跨平台无水印视频与图文下载器，支持 X (Twitter)、抖音、小红书、播放列表、SRT 字幕、ID3 封面与 UGE 媒体流嗅探。" />
   <meta name="theme-color" content="#131518" />
   <link rel="icon" type="image/png" href="/icons/favicon.png" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
@@ -24,7 +24,7 @@
         <line x1="12" y1="15" x2="12" y2="3" />
       </svg>
       <p class="drop-title">松开鼠标，立即识别并加入下载队列</p>
-      <p class="drop-sub">支持拖拽 X、抖音、小红书链接或包含口令的任意文本</p>
+      <p class="drop-sub">支持拖拽 X、抖音、小红书、播放列表或包含口令的任意文本</p>
     </div>
   </div>
 
@@ -34,7 +34,7 @@
       <div class="brand-group">
         <img src="/icons/icon-192.png" alt="OmniDown Logo" class="brand-logo" />
         <div class="brand-text">
-          <span class="brand-name">OmniDown</span>
+          <span class="brand-name">OmniDown <small class="ver-pill">v2.0</small></span>
           <span class="brand-meta" id="engine-status">正在连接解析引擎…</span>
         </div>
       </div>
@@ -43,7 +43,7 @@
         <span class="plat-chip">X / Twitter</span>
         <span class="plat-chip">抖音</span>
         <span class="plat-chip">小红书</span>
-        <span class="plat-chip">YouTube · B站 · 1000+</span>
+        <span class="plat-chip">播放列表 · 字幕 · UGE</span>
       </div>
 
       <nav class="topbar-actions" aria-label="工具操作">
@@ -53,7 +53,15 @@
             <line x1="8" y1="21" x2="16" y2="21" />
             <line x1="12" y1="17" x2="12" y2="21" />
           </svg>
-          <span>全平台客户端</span>
+          <span>客户端与扩展</span>
+        </button>
+
+        <button id="btn-open-prefs" type="button" class="tool-btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+          <span>下载偏好</span>
         </button>
 
         <button id="btn-open-cookies" type="button" class="tool-btn">
@@ -61,7 +69,7 @@
             <rect x="3" y="11" width="18" height="11" rx="2" />
             <path d="M7 11V7a5 5 0 0 1 10 0v4" />
           </svg>
-          <span>Cookie 设置</span>
+          <span>Cookie</span>
         </button>
 
         <button id="btn-theme-toggle" type="button" class="icon-btn" title="切换深色/浅色主题" aria-label="切换深色/浅色主题">
@@ -89,7 +97,7 @@
     <section class="omnibox-section" aria-label="链接输入区">
       <div class="hero-copy">
         <h1>粘贴即下，纯净无水印</h1>
-        <p class="hero-sub">自动清洗抖音与小红书分享口令，支持 X、B站、YouTube 等批量解析与音频提取。将链接拖入窗口即可入队。</p>
+        <p class="hero-sub">自动清洗抖音与小红书分享口令，支持播放列表/多P选集、SRT 字幕、ID3 音乐封面、断点续传及 UGE 深度媒体流嗅探。</p>
       </div>
 
       <form id="extract-form" class="omnibox-card">
@@ -97,7 +105,7 @@
           <textarea
             id="url-input"
             rows="2"
-            placeholder="粘贴视频链接、抖音/小红书分享口令，或多行批量链接…（支持 Cmd/Ctrl + V 直接粘贴）"
+            placeholder="粘贴视频链接、抖音/小红书分享口令、播放列表或多行批量链接…（支持 Cmd/Ctrl + V 直接粘贴）"
             aria-label="视频链接或分享口令"
             autocomplete="off"
             spellcheck="false"
@@ -113,11 +121,25 @@
               </svg>
               <span>粘贴剪贴板</span>
             </button>
-            <button id="btn-sample" type="button" class="ghost-btn">
+            <button id="btn-playlist" type="button" class="ghost-btn" title="识别播放列表、多P合集或多视频推文并勾选分集">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                <line x1="8" y1="6" x2="21" y2="6" />
+                <line x1="8" y1="12" x2="21" y2="12" />
+                <line x1="8" y1="18" x2="21" y2="18" />
+                <line x1="3" y1="6" x2="3.01" y2="6" />
+                <line x1="3" y1="12" x2="3.01" y2="12" />
+                <line x1="3" y1="18" x2="3.01" y2="18" />
               </svg>
+              <span>播放列表/多P</span>
+            </button>
+            <button id="btn-uge" type="button" class="ghost-btn" title="对标 Downie UGE：使用无头浏览器渲染任意冷门视频页并嗅探 mp4/m3u8 媒体流">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <span>UGE 嗅探</span>
+            </button>
+            <button id="btn-sample" type="button" class="ghost-btn">
               <span>试试示例链接</span>
             </button>
             <button id="btn-clear-input" type="button" class="ghost-btn" hidden>清空</button>
@@ -155,7 +177,6 @@
       </div>
 
       <div id="queue-list" class="queue-list">
-        <!-- Empty State -->
         <div id="queue-empty" class="empty-state">
           <div class="empty-glyph">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -164,7 +185,7 @@
             </svg>
           </div>
           <p class="empty-title">队列空闲中</p>
-          <p class="empty-desc">复制任意 X、抖音、小红书或 YouTube 链接，按 <kbd>Cmd/Ctrl</kbd> + <kbd>V</kbd> 粘贴或直接拖进窗口即可开始。</p>
+          <p class="empty-desc">复制任意 X、抖音、小红书或播放列表链接，按 <kbd>Cmd/Ctrl</kbd> + <kbd>V</kbd> 粘贴或直接拖进窗口即可开始。</p>
         </div>
       </div>
     </section>
@@ -183,6 +204,12 @@
       </div>
 
       <div class="preset-actions">
+        <label class="switch-control" for="toggle-h264" title="遇到 H.265/VP9/AV1 编码自动转为剪映/QuickTime 兼容的 H.264 MP4">
+          <input id="toggle-h264" type="checkbox" />
+          <span class="switch-track"><span class="switch-thumb"></span></span>
+          <span class="switch-label">强制 H.264</span>
+        </label>
+
         <label class="switch-control" for="toggle-auto-download">
           <input id="toggle-auto-download" type="checkbox" />
           <span class="switch-track"><span class="switch-thumb"></span></span>
@@ -196,18 +223,104 @@
     </div>
   </footer>
 
-  <!-- Native Clients Modal -->
+  <!-- Native Clients & Browser Extension Modal -->
   <div id="modal-clients" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-clients-title" hidden>
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h3 id="modal-clients-title">全平台客户端下载</h3>
-          <p class="modal-sub">共享同一套解析引擎，三端规则云端同步生效</p>
+          <h3 id="modal-clients-title">全平台客户端与浏览器扩展</h3>
+          <p class="modal-sub">支持 Chrome/Edge 一键带 Cookie 扩展、Android APK、macOS .dmg 与 Windows 桌面端</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-clients" aria-label="关闭窗口">✕</button>
       </div>
       <div id="clients-body" class="modal-body">
         <p class="loading-copy">正在获取各平台构建状态…</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Download Preferences & Naming Template Modal (P0 + P1) -->
+  <div id="modal-prefs" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-prefs-title" hidden>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-prefs-title">下载偏好与动态命名模板</h3>
+          <p class="modal-sub">对标 Downie 4：自定义文件命名规则、并发任务队列与大文件流式分流</p>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close="modal-prefs" aria-label="关闭窗口">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="cookie-item">
+          <div class="cookie-head">
+            <strong>动态文件命名模板</strong>
+            <span class="cookie-status">可用变量：{platform} {author} {title} {quality} {date}</span>
+          </div>
+          <div class="cookie-input-row">
+            <input id="input-naming-tpl" type="text" placeholder="{author}_{title}" />
+          </div>
+          <div class="tpl-presets">
+            <button type="button" class="ghost-btn" data-tpl="{author}_{title}">{author}_{title}</button>
+            <button type="button" class="ghost-btn" data-tpl="[{platform}] {author} - {title} ({quality})">[{platform}] {author} - {title} ({quality})</button>
+            <button type="button" class="ghost-btn" data-tpl="{date}_{author}_{title}">{date}_{author}_{title}</button>
+          </div>
+          <div id="naming-preview" class="client-meta" style="margin-top:8px;">预览：小木同学_TRAE宝跨年成长动画.mp4</div>
+        </div>
+
+        <div class="cookie-item">
+          <div class="cookie-head">
+            <strong>同时下载并发上限</strong>
+            <span class="cookie-status">超出上限的任务自动排队等待</span>
+          </div>
+          <div class="segmented" id="concurrency-group">
+            <button type="button" class="seg-btn" data-conc="1">1 个</button>
+            <button type="button" class="seg-btn active" data-conc="2">2 个</button>
+            <button type="button" class="seg-btn" data-conc="3">3 个</button>
+            <button type="button" class="seg-btn" data-conc="5">5 个</button>
+          </div>
+        </div>
+
+        <div class="cookie-item">
+          <div class="cookie-head">
+            <strong>大文件内存保护阈值</strong>
+            <span class="cookie-status">超过阈值自动直连浏览器原生流式落盘（避免 4K 视频占满内存）</span>
+          </div>
+          <div class="segmented" id="threshold-group">
+            <button type="button" class="seg-btn" data-thresh="40">40 MB</button>
+            <button type="button" class="seg-btn active" data-thresh="80">80 MB (推荐)</button>
+            <button type="button" class="seg-btn" data-thresh="200">200 MB</button>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;">
+          <button id="btn-save-prefs" type="button" class="primary-btn">保存偏好设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Playlist / Multi-Part Selection Modal (P1) -->
+  <div id="modal-playlist" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-playlist-title" hidden>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-playlist-title">选择要下载的分集 / 列表内容</h3>
+          <p id="modal-playlist-sub" class="modal-sub">勾选需要加入下载队列的视频分集</p>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close="modal-playlist" aria-label="关闭窗口">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="playlist-toolbar">
+          <div style="display:flex;gap:8px;">
+            <button id="btn-pl-all" type="button" class="ghost-btn">全选</button>
+            <button id="btn-pl-invert" type="button" class="ghost-btn">反选</button>
+          </div>
+          <span id="pl-selected-count" class="cookie-status">已选 0 项</span>
+        </div>
+        <div id="playlist-entries" class="playlist-entries"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="ghost-btn" data-close="modal-playlist">取消</button>
+          <button id="btn-pl-confirm" type="button" class="primary-btn">批量加入队列</button>
+        </div>
       </div>
     </div>
   </div>
@@ -218,13 +331,11 @@
       <div class="modal-header">
         <div>
           <h3 id="modal-cookies-title">Cookie 与风控设置</h3>
-          <p class="modal-sub">仅保存在本地服务端 (0600 权限)，用于解锁受限内容或绕过网页风控</p>
+          <p class="modal-sub">也可安装「OmniDown 浏览器扩展」免手动复制、自动携带当前站点登录 Cookie</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-cookies" aria-label="关闭窗口">✕</button>
       </div>
-      <div id="cookies-body" class="modal-body cookie-list">
-        <!-- Populated dynamically -->
-      </div>
+      <div id="cookies-body" class="modal-body cookie-list"></div>
     </div>
   </div>
 

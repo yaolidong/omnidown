@@ -1,13 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_service.dart';
 import 'models.dart';
+import 'sidecar_manager.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -113,6 +115,22 @@ class _QueueEntry {
         id = 'err_${DateTime.now().microsecondsSinceEpoch}';
 }
 
+class _QueuedDownloadTask {
+  final ExtractedMedia item;
+  final String url;
+  final String suffix;
+  final String quality;
+  final bool isVideo;
+
+  const _QueuedDownloadTask({
+    required this.item,
+    required this.url,
+    required this.suffix,
+    required this.quality,
+    required this.isVideo,
+  });
+}
+
 class HomePage extends StatefulWidget {
   final bool isDark;
   final VoidCallback onToggleTheme;
@@ -129,21 +147,43 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _shareChannel = MethodChannel('com.omnidown.app/share');
+  static const _desktopChannel = MethodChannel('com.omnidown.app/desktop');
+
   static const _prefServerKey = 'omnidown_server_url';
+  static const _prefSaveDirKey = 'omnidown_save_dir';
+  static const _prefTemplateKey = 'omnidown_naming_tpl';
+  static const _prefOrganizeKey = 'omnidown_organize_platform';
   static const _prefPresetKey = 'omnidown_preset';
   static const _prefAutoDlKey = 'omnidown_auto_download';
+  static const _prefH264Key = 'omnidown_force_h264';
+  static const _prefConcurrencyKey = 'omnidown_max_concurrency';
+  static const _prefHistoryKey = 'omnidown_history_v2';
 
   final TextEditingController _inputCtrl = TextEditingController();
+  final OmniDownSidecarManager _sidecar = OmniDownSidecarManager();
   late OmniDownApiService _api;
 
   final List<_QueueEntry> _queue = [];
-  String _preset = 'best'; // best | audio | manual
+  final Map<String, DownloadCancelToken> _activeTokens = {};
+  final List<_QueuedDownloadTask> _waitQueue = [];
+  int _runningDownloads = 0;
+
+  String _preset = 'best';
   bool _autoDownload = false;
+  bool _forceH264 = false;
+  String _namingTemplate = '{author}_{title}';
+  bool _organizeByPlatform = false;
+  int _maxConcurrency = 2;
+  bool _alwaysOnTop = false;
+  bool _compactMode = false;
+
   bool _isExtracting = false;
   String _healthStatus = '正在连接解析引擎…';
   bool _healthOk = false;
   String? _clipboardSuggestion;
   String _lastSeenClipboard = '';
+
+  bool get _isDesktop => OmniDownSidecarManager.isDesktop;
 
   @override
   void initState() {
@@ -156,6 +196,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final tok in _activeTokens.values) {
+      tok.cancel();
+    }
+    _sidecar.dispose();
     _inputCtrl.dispose();
     super.dispose();
   }
@@ -170,27 +214,70 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _initStateAsync() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString(_prefServerKey);
+    final savedDir = prefs.getString(_prefSaveDirKey);
+    final savedTpl = prefs.getString(_prefTemplateKey);
+    final savedOrg = prefs.getBool(_prefOrganizeKey);
     final savedPreset = prefs.getString(_prefPresetKey);
     final savedAuto = prefs.getBool(_prefAutoDlKey);
+    final savedH264 = prefs.getBool(_prefH264Key);
+    final savedConc = prefs.getInt(_prefConcurrencyKey);
+    final savedHistory = prefs.getString(_prefHistoryKey);
+
+    final loadedItems = <_QueueEntry>[];
+    if (savedHistory != null && savedHistory.isNotEmpty) {
+      try {
+        final rawList = jsonDecode(savedHistory) as List<dynamic>;
+        for (final entry in rawList) {
+          if (entry is Map<String, dynamic>) {
+            loadedItems.add(_QueueEntry.media(ExtractedMedia.fromJson(entry)));
+          }
+        }
+      } catch (_) {}
+    }
 
     if (mounted) {
       setState(() {
         if (savedUrl != null && savedUrl.trim().isNotEmpty) {
-          _api = OmniDownApiService(savedUrl.trim());
+          _api = OmniDownApiService(savedUrl.trim(), customSaveDir: savedDir);
+        } else {
+          _api.customSaveDir = savedDir;
         }
+        if (savedTpl != null && savedTpl.trim().isNotEmpty) {
+          _namingTemplate = savedTpl.trim();
+        }
+        if (savedOrg != null) _organizeByPlatform = savedOrg;
         if (savedPreset != null &&
             ['best', 'audio', 'manual'].contains(savedPreset)) {
           _preset = savedPreset;
         }
-        if (savedAuto != null) {
-          _autoDownload = savedAuto;
+        if (savedAuto != null) _autoDownload = savedAuto;
+        if (savedH264 != null) _forceH264 = savedH264;
+        if (savedConc != null && savedConc >= 1 && savedConc <= 5) {
+          _maxConcurrency = savedConc;
         }
+        _queue.addAll(loadedItems);
       });
     }
 
     _setupAndroidShareChannel();
+    _setupDesktopChannel();
+
+    // Auto-start embedded local sidecar on macOS/Windows/Linux if needed
+    await _sidecar.ensureLocalBackendIfNeeded(_api.baseUrl);
     await _refreshHealth();
     await _checkClipboardForLinks();
+  }
+
+  Future<void> _persistHistory() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final mediaJson = _queue
+          .where((e) => e.media != null)
+          .take(60)
+          .map((e) => e.media!.toJson())
+          .toList();
+      await prefs.setString(_prefHistoryKey, jsonEncode(mediaJson));
+    } catch (_) {}
   }
 
   void _setupAndroidShareChannel() {
@@ -199,20 +286,57 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (call.method == 'onSharedText') {
         final text = call.arguments?.toString();
         if (text != null && text.trim().isNotEmpty) {
-          _handleIncomingSharedText(text.trim());
+          _handleIncomingExternalText(text.trim(), '已接收系统分享链接，正在解析…');
         }
       }
     });
     _shareChannel.invokeMethod<String>('getInitialSharedText').then((text) {
       if (text != null && text.trim().isNotEmpty) {
-        _handleIncomingSharedText(text.trim());
+        _handleIncomingExternalText(text.trim(), '已接收系统分享链接，正在解析…');
       }
     }).catchError((_) {});
   }
 
-  void _handleIncomingSharedText(String text) {
+  void _setupDesktopChannel() {
+    if (!_isDesktop) return;
+    _desktopChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onDroppedText') {
+        final text = call.arguments?.toString();
+        if (text != null && text.trim().isNotEmpty) {
+          _handleIncomingExternalText(text.trim(), '已捕获拖入链接，正在解析…');
+        }
+      } else if (call.method == 'onMenuPasteExtract') {
+        final data = await Clipboard.getData(Clipboard.kTextPlain);
+        final text = (data?.text ?? '').trim();
+        if (text.isNotEmpty) {
+          _handleIncomingExternalText(text, '菜单栏剪贴板极速解析中…');
+        }
+      }
+    });
+  }
+
+  Future<void> _toggleAlwaysOnTop() async {
+    if (!_isDesktop) return;
+    final next = !_alwaysOnTop;
+    try {
+      await _desktopChannel.invokeMethod('setAlwaysOnTop', next);
+      setState(() => _alwaysOnTop = next);
+      _showSnack(next ? '已开启窗口置顶' : '已取消窗口置顶');
+    } catch (_) {}
+  }
+
+  Future<void> _toggleCompactMode() async {
+    if (!_isDesktop) return;
+    final next = !_compactMode;
+    try {
+      await _desktopChannel.invokeMethod('setCompactMode', next);
+      setState(() => _compactMode = next);
+    } catch (_) {}
+  }
+
+  void _handleIncomingExternalText(String text, String toastMsg) {
     _inputCtrl.text = text;
-    _showSnack('已接收系统分享链接，正在解析…');
+    _showSnack(toastMsg);
     _runExtract(text);
   }
 
@@ -222,7 +346,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final text = (data?.text ?? '').trim();
       if (text.isEmpty || text == _lastSeenClipboard) return;
       final hasSupported = RegExp(
-        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|www\.xiaohongshu\.com|rednote\.com|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|b23\.tv)',
+        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|b23\.tv)',
         caseSensitive: false,
       ).hasMatch(text);
       if (hasSupported && mounted) {
@@ -240,13 +364,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '已连接 · yt-dlp ${info['yt_dlp_version'] ?? ''}${info['ffmpeg_available'] == true ? ' · FFmpeg' : ''}';
+            'v${info['version'] ?? '2.0'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _healthOk = false;
-        _healthStatus = '引擎离线 · 请检查服务器地址';
+        _healthStatus = '引擎离线 · 请检查服务器设置';
       });
     }
   }
@@ -254,8 +378,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _savePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefServerKey, _api.baseUrl);
+    await prefs.setString(_prefSaveDirKey, _api.customSaveDir ?? '');
+    await prefs.setString(_prefTemplateKey, _namingTemplate);
+    await prefs.setBool(_prefOrganizeKey, _organizeByPlatform);
     await prefs.setString(_prefPresetKey, _preset);
     await prefs.setBool(_prefAutoDlKey, _autoDownload);
+    await prefs.setBool(_prefH264Key, _forceH264);
+    await prefs.setInt(_prefConcurrencyKey, _maxConcurrency);
   }
 
   void _showSnack(String message, {bool isError = false}) {
@@ -283,7 +412,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
 
     try {
-      final result = await _api.extract(text, preset: _preset);
+      final result =
+          await _api.extract(text, preset: _preset, forceH264: _forceH264);
       if (!mounted) return;
       setState(() {
         for (final err in result.errors) {
@@ -293,6 +423,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _queue.insert(0, _QueueEntry.media(item));
         }
       });
+      await _persistHistory();
 
       if (result.items.isNotEmpty) {
         _inputCtrl.clear();
@@ -303,7 +434,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
         }
       } else if (result.errors.isNotEmpty) {
-        _showSnack('解析失败，请查看卡片提示', isError: true);
+        _showSnack('常规解析受限，可点击卡片上的「UGE 深度嗅探」', isError: true);
       }
     } catch (e) {
       _showSnack('解析请求出错: $e', isError: true);
@@ -316,13 +447,164 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _runUgeSniff([String? overrideUrl]) async {
+    final target = (overrideUrl ?? _inputCtrl.text).trim();
+    if (target.isEmpty) {
+      _showSnack('请先输入需要嗅探的网页地址', isError: true);
+      return;
+    }
+    setState(() => _isExtracting = true);
+    _showSnack('正在启动 UGE 无头浏览器嗅探页面媒体流…');
+    try {
+      final media = await _api.ugeSniff(target);
+      if (!mounted) return;
+      setState(() {
+        _queue.insert(0, _QueueEntry.media(media));
+      });
+      await _persistHistory();
+      _showSnack('UGE 嗅探成功，捕获到 ${media.variants.length} 条流');
+    } catch (e) {
+      _showSnack('UGE 嗅探失败: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _isExtracting = false);
+    }
+  }
+
+  Future<void> _openPlaylistInspector() async {
+    final target = _inputCtrl.text.trim();
+    if (target.isEmpty) {
+      _showSnack('请先粘贴播放列表、B站多P或多视频链接', isError: true);
+      return;
+    }
+    setState(() => _isExtracting = true);
+    try {
+      final res = await _api.inspectPlaylist(target);
+      if (!mounted) return;
+      if (!res.isPlaylist && res.entries.length == 1) {
+        _showSnack('该链接为单个视频，已转入直接解析');
+        await _runExtract(res.entries.first.url);
+        return;
+      }
+
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (ctx) {
+          return StatefulBuilder(
+            builder: (ctx, setSheetState) {
+              final selCount =
+                  res.entries.where((e) => e.selected).length;
+              return SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        res.playlistTitle,
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          TextButton(
+                            onPressed: () {
+                              setSheetState(() {
+                                for (final e in res.entries) {
+                                  e.selected = true;
+                                }
+                              });
+                            },
+                            child: const Text('全选'),
+                          ),
+                          TextButton(
+                            onPressed: () {
+                              setSheetState(() {
+                                for (final e in res.entries) {
+                                  e.selected = !e.selected;
+                                }
+                              });
+                            },
+                            child: const Text('反选'),
+                          ),
+                          const Spacer(),
+                          Text('已选 $selCount / ${res.entries.length}'),
+                        ],
+                      ),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 340),
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: res.entries.length,
+                          itemBuilder: (_, idx) {
+                            final entry = res.entries[idx];
+                            return CheckboxListTile(
+                              dense: true,
+                              value: entry.selected,
+                              title: Text(
+                                '${entry.index}. ${entry.title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              onChanged: (v) {
+                                setSheetState(
+                                    () => entry.selected = v ?? false);
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton(
+                        onPressed: selCount == 0
+                            ? null
+                            : () {
+                                final urls = res.entries
+                                    .where((e) => e.selected)
+                                    .map((e) => e.url)
+                                    .join('\n');
+                                Navigator.pop(ctx);
+                                _runExtract(urls);
+                              },
+                        child: Text('批量加入队列 ($selCount)'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+    } catch (e) {
+      _showSnack('读取播放列表失败: $e', isError: true);
+    } finally {
+      if (mounted) setState(() => _isExtracting = false);
+    }
+  }
+
   void _downloadDefault(ExtractedMedia item) {
     if (_preset == 'audio' && item.audioExtractUrl != null) {
-      _startDownload(item, item.audioExtractUrl!, '.mp3');
+      _enqueueDownload(
+        item,
+        item.audioExtractUrl!,
+        '.mp3',
+        quality: 'MP3',
+        isVideo: false,
+      );
       return;
     }
     if (item.mediaKind == 'gallery' && item.zipDownloadUrl != null) {
-      _startDownload(item, item.zipDownloadUrl!, '_gallery.zip');
+      _enqueueDownload(
+        item,
+        item.zipDownloadUrl!,
+        '_gallery.zip',
+        quality: 'ZIP',
+        isVideo: false,
+      );
       return;
     }
     if (item.variants.isNotEmpty) {
@@ -330,32 +612,100 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         (x) => !x.isAudioOnly,
         orElse: () => item.variants.first,
       );
-      _startDownload(item, v.downloadUrl, '.${v.format}');
+      _enqueueDownload(
+        item,
+        v.downloadUrl,
+        '.${v.format}',
+        quality: v.quality,
+        isVideo: !v.isAudioOnly,
+      );
     }
   }
 
-  Future<void> _startDownload(
+  void _enqueueDownload(
     ExtractedMedia item,
     String relativeUrl,
-    String suffix,
-  ) async {
+    String suffix, {
+    String quality = 'HD',
+    bool isVideo = true,
+  }) {
     if (kIsWeb) {
       _showSnack('Web 版请直接使用内置 Web/PWA 界面下载');
       return;
     }
-    final filename =
-        '${item.title.replaceAll(RegExp(r'[\\/:*?"<>|\r\n]+'), '_').trim()}$suffix';
+    item.activeDownloadUrl = relativeUrl;
+    item.activeSuffix = suffix;
+    item.activeQuality = quality;
+
+    if (_runningDownloads >= _maxConcurrency) {
+      setState(() {
+        item.isQueued = true;
+        item.isPaused = false;
+        item.statusText = '排队等待中（并发上限 $_maxConcurrency）…';
+      });
+      _waitQueue.removeWhere((q) => q.item.taskId == item.taskId);
+      _waitQueue.add(_QueuedDownloadTask(
+        item: item,
+        url: relativeUrl,
+        suffix: suffix,
+        quality: quality,
+        isVideo: isVideo,
+      ));
+      return;
+    }
+
+    _executeDownload(item, relativeUrl, suffix,
+        quality: quality, isVideo: isVideo);
+  }
+
+  void _pumpWaitQueue() {
+    while (_runningDownloads < _maxConcurrency && _waitQueue.isNotEmpty) {
+      final next = _waitQueue.removeAt(0);
+      if (next.item.isQueued) {
+        _executeDownload(
+          next.item,
+          next.url,
+          next.suffix,
+          quality: next.quality,
+          isVideo: next.isVideo,
+        );
+      }
+    }
+  }
+
+  Future<void> _executeDownload(
+    ExtractedMedia item,
+    String relativeUrl,
+    String suffix, {
+    required String quality,
+    required bool isVideo,
+  }) async {
+    _runningDownloads += 1;
+    final token = DownloadCancelToken();
+    _activeTokens[item.taskId] = token;
+
+    final relativePath = OmniDownApiService.formatRelativePathFromTemplate(
+      template: _namingTemplate,
+      item: item,
+      suffix: suffix,
+      quality: quality,
+      organizeByPlatform: _organizeByPlatform,
+    );
 
     setState(() {
+      item.isQueued = false;
+      item.isPaused = false;
       item.isDownloading = true;
-      item.progress = 0;
-      item.statusText = '准备下载…';
+      item.statusText = item.progress > 0 ? '断点续传中…' : '连接媒体流…';
     });
 
     try {
       final saved = await _api.downloadToDevice(
         relativeOrFullUrl: relativeUrl,
-        suggestedFilename: filename,
+        relativeTargetPath: relativePath,
+        cancelToken: token,
+        forceH264: _forceH264,
+        isVideo: isVideo,
         onProgress: (p, label) {
           if (!mounted) return;
           setState(() {
@@ -367,12 +717,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         item.isDownloading = false;
+        item.isPaused = false;
         item.isCompleted = true;
         item.progress = 1;
         item.savedPath = saved;
         item.statusText = '已保存：$saved';
       });
+      await _persistHistory();
       _showSnack('下载完成：$saved');
+    } on DownloadPausedException catch (p) {
+      if (!mounted) return;
+      setState(() {
+        item.isDownloading = false;
+        item.isPaused = true;
+        item.statusText = '已暂停（已落盘 ${(p.bytesSaved / 1024).round()} KB，可随时续传）';
+      });
+    } on DownloadCanceledException {
+      if (!mounted) return;
+      setState(() {
+        item.isDownloading = false;
+        item.isPaused = false;
+        item.progress = 0;
+        item.statusText = '已取消';
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -380,14 +747,64 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         item.statusText = '下载失败：$e';
       });
       _showSnack('下载失败：$e', isError: true);
+    } finally {
+      _activeTokens.remove(item.taskId);
+      _runningDownloads = (_runningDownloads - 1).clamp(0, 99);
+      _pumpWaitQueue();
+    }
+  }
+
+  void _pauseItem(ExtractedMedia item) {
+    if (item.isQueued) {
+      _waitQueue.removeWhere((q) => q.item.taskId == item.taskId);
+      setState(() {
+        item.isQueued = false;
+        item.isPaused = true;
+        item.statusText = '已暂停排队';
+      });
+      return;
+    }
+    _activeTokens[item.taskId]?.pause();
+  }
+
+  void _resumeItem(ExtractedMedia item) {
+    if (item.activeDownloadUrl == null) {
+      _downloadDefault(item);
+      return;
+    }
+    _enqueueDownload(
+      item,
+      item.activeDownloadUrl!,
+      item.activeSuffix ?? '.mp4',
+      quality: item.activeQuality ?? 'HD',
+    );
+  }
+
+  void _cancelItem(ExtractedMedia item) {
+    _waitQueue.removeWhere((q) => q.item.taskId == item.taskId);
+    final tok = _activeTokens[item.taskId];
+    if (tok != null) {
+      tok.cancel();
+    } else {
+      setState(() {
+        item.isQueued = false;
+        item.isPaused = false;
+        item.isDownloading = false;
+        item.progress = 0;
+        item.statusText = '';
+      });
     }
   }
 
   Future<void> _openSettingsDialog() async {
     final serverCtrl = TextEditingController(text: _api.baseUrl);
+    final saveDirCtrl = TextEditingController(text: _api.customSaveDir ?? '');
+    final tplCtrl = TextEditingController(text: _namingTemplate);
     final douyinCookieCtrl = TextEditingController();
     final xhsCookieCtrl = TextEditingController();
     final xCookieCtrl = TextEditingController();
+    var orgPlatform = _organizeByPlatform;
+    var conc = _maxConcurrency;
 
     Map<String, dynamic> cookieStatus = {};
     try {
@@ -401,104 +818,169 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) {
-        return Padding(
-          padding: EdgeInsets.only(
-            left: 20,
-            right: 20,
-            top: 8,
-            bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text(
-                  '服务端与 Cookie 设置',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 20,
+                right: 20,
+                top: 8,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      '下载偏好、命名模板与服务端设置',
+                      style:
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: tplCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '动态文件命名模板（支持 / 创建子文件夹）',
+                        helperText:
+                            '变量: {platform} {author} {title} {quality} {date}',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('按来源平台自动分文件夹归档',
+                          style: TextStyle(fontSize: 13.5)),
+                      value: orgPlatform,
+                      onChanged: (v) => setSheetState(() => orgPlatform = v),
+                    ),
+                    TextField(
+                      controller: saveDirCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '自定义保存目录（留空使用系统 Downloads/OmniDown）',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        const Text('同时下载并发数：'),
+                        const SizedBox(width: 10),
+                        SegmentedButton<int>(
+                          segments: const [
+                            ButtonSegment(value: 1, label: Text('1')),
+                            ButtonSegment(value: 2, label: Text('2')),
+                            ButtonSegment(value: 3, label: Text('3')),
+                            ButtonSegment(value: 5, label: Text('5')),
+                          ],
+                          selected: {conc},
+                          onSelectionChanged: (s) =>
+                              setSheetState(() => conc = s.first),
+                        ),
+                      ],
+                    ),
+                    const Divider(height: 24),
+                    TextField(
+                      controller: serverCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'OmniDown 后端地址',
+                        hintText: 'http://127.0.0.1:8080 或你的云端域名',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: douyinCookieCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: '抖音 Cookie（可选）',
+                        hintText:
+                            (cookieStatus['douyin']?['configured'] == true)
+                                ? '已配置（留空保持不变）'
+                                : '粘贴 Cookie 字符串',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: xhsCookieCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: '小红书 Cookie（可选）',
+                        hintText:
+                            (cookieStatus['xiaohongshu']?['configured'] == true)
+                                ? '已配置（留空保持不变）'
+                                : '粘贴 Cookie 字符串',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: xCookieCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: 'X / Twitter Cookie（可选）',
+                        hintText:
+                            (cookieStatus['twitter_x']?['configured'] == true)
+                                ? '已配置（留空保持不变）'
+                                : '粘贴 Cookie 字符串',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    FilledButton.icon(
+                      onPressed: () async {
+                        final newUrl = serverCtrl.text.trim();
+                        setState(() {
+                          if (newUrl.isNotEmpty) {
+                            _api = OmniDownApiService(
+                              newUrl,
+                              customSaveDir: saveDirCtrl.text.trim().isEmpty
+                                  ? null
+                                  : saveDirCtrl.text.trim(),
+                            );
+                          } else {
+                            _api.customSaveDir = saveDirCtrl.text.trim().isEmpty
+                                ? null
+                                : saveDirCtrl.text.trim();
+                          }
+                          _namingTemplate = tplCtrl.text.trim().isEmpty
+                              ? '{author}_{title}'
+                              : tplCtrl.text.trim();
+                          _organizeByPlatform = orgPlatform;
+                          _maxConcurrency = conc;
+                        });
+                        await _savePrefs();
+                        _pumpWaitQueue();
+
+                        try {
+                          if (douyinCookieCtrl.text.trim().isNotEmpty) {
+                            await _api.saveCookie(
+                                'douyin', douyinCookieCtrl.text.trim());
+                          }
+                          if (xhsCookieCtrl.text.trim().isNotEmpty) {
+                            await _api.saveCookie(
+                                'xiaohongshu', xhsCookieCtrl.text.trim());
+                          }
+                          if (xCookieCtrl.text.trim().isNotEmpty) {
+                            await _api.saveCookie(
+                                'twitter_x', xCookieCtrl.text.trim());
+                          }
+                        } catch (e) {
+                          _showSnack('同步 Cookie 失败: $e', isError: true);
+                        }
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        await _refreshHealth();
+                      },
+                      icon: const Icon(Icons.check),
+                      label: const Text('保存设置并测试连接'),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: serverCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'OmniDown 后端地址',
-                    hintText: 'http://10.0.2.2:8080 或你的云端域名',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: douyinCookieCtrl,
-                  obscureText: true,
-                  decoration: InputDecoration(
-                    labelText: '抖音 Cookie（可选）',
-                    hintText: (cookieStatus['douyin']?['configured'] == true)
-                        ? '已配置（留空保持不变）'
-                        : '粘贴 Cookie 字符串',
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: xhsCookieCtrl,
-                  obscureText: true,
-                  decoration: InputDecoration(
-                    labelText: '小红书 Cookie（可选）',
-                    hintText:
-                        (cookieStatus['xiaohongshu']?['configured'] == true)
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: xCookieCtrl,
-                  obscureText: true,
-                  decoration: InputDecoration(
-                    labelText: 'X / Twitter Cookie（可选）',
-                    hintText:
-                        (cookieStatus['twitter_x']?['configured'] == true)
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                    border: const OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: () async {
-                    final newUrl = serverCtrl.text.trim();
-                    if (newUrl.isNotEmpty) {
-                      setState(() {
-                        _api = OmniDownApiService(newUrl);
-                      });
-                      await _savePrefs();
-                    }
-                    try {
-                      if (douyinCookieCtrl.text.trim().isNotEmpty) {
-                        await _api.saveCookie(
-                            'douyin', douyinCookieCtrl.text.trim());
-                      }
-                      if (xhsCookieCtrl.text.trim().isNotEmpty) {
-                        await _api.saveCookie(
-                            'xiaohongshu', xhsCookieCtrl.text.trim());
-                      }
-                      if (xCookieCtrl.text.trim().isNotEmpty) {
-                        await _api.saveCookie(
-                            'twitter_x', xCookieCtrl.text.trim());
-                      }
-                    } catch (e) {
-                      _showSnack('同步 Cookie 失败: $e', isError: true);
-                    }
-                    if (ctx.mounted) Navigator.pop(ctx);
-                    await _refreshHealth();
-                  },
-                  icon: const Icon(Icons.check),
-                  label: const Text('保存并测试连接'),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -511,7 +993,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       case 'xiaohongshu':
         return const Color(0xFFFF5B6E);
       case 'twitter_x':
-        return widget.isDark ? const Color(0xFFE5E7EB) : const Color(0xFF181A1D);
+        return widget.isDark
+            ? const Color(0xFFE5E7EB)
+            : const Color(0xFF181A1D);
       default:
         return const Color(0xFFE0A64B);
     }
@@ -539,32 +1023,52 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   color: Color(0xFFE0822B), size: 20),
             ),
             const SizedBox(width: 10),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'OmniDown',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                ),
-                Text(
-                  _healthStatus,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: _healthOk ? const Color(0xFF22A05B) : cs.outline,
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'OmniDown',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                   ),
-                ),
-              ],
+                  Text(
+                    _healthStatus,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: _healthOk ? const Color(0xFF22A05B) : cs.outline,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
         actions: [
+          if (_isDesktop) ...[
+            IconButton(
+              tooltip: _alwaysOnTop ? '取消窗口置顶' : '窗口置顶 (Downie 悬浮)',
+              onPressed: _toggleAlwaysOnTop,
+              icon: Icon(
+                _alwaysOnTop ? Icons.push_pin : Icons.push_pin_outlined,
+                color: _alwaysOnTop ? const Color(0xFFE0822B) : null,
+              ),
+            ),
+            IconButton(
+              tooltip: _compactMode ? '展开完整窗口' : '迷你拖拽悬浮窗',
+              onPressed: _toggleCompactMode,
+              icon: Icon(_compactMode
+                  ? Icons.open_in_full_rounded
+                  : Icons.close_fullscreen_rounded),
+            ),
+          ],
           IconButton(
             tooltip: '刷新连接',
             onPressed: _refreshHealth,
             icon: const Icon(Icons.refresh_rounded),
           ),
           IconButton(
-            tooltip: '服务器与 Cookie 设置',
+            tooltip: '下载偏好与命名设置',
             onPressed: _openSettingsDialog,
             icon: const Icon(Icons.tune_rounded),
           ),
@@ -581,7 +1085,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       body: SafeArea(
         child: Center(
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: isWide ? 940 : double.infinity),
+            constraints:
+                BoxConstraints(maxWidth: isWide ? 940 : double.infinity),
             child: Column(
               children: [
                 Expanded(
@@ -606,7 +1111,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               const SizedBox(width: 10),
                               const Expanded(
                                 child: Text(
-                                  '检测到剪贴板中有视频链接',
+                                  '检测到剪贴板中有媒体链接',
                                   style: TextStyle(
                                       fontSize: 13,
                                       fontWeight: FontWeight.w600),
@@ -632,7 +1137,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 maxLines: 4,
                                 decoration: const InputDecoration(
                                   hintText:
-                                      '粘贴 X、抖音、小红书分享口令或视频链接（支持多行批量）…',
+                                      '粘贴 X、抖音、小红书口令、播放列表或拖入链接（支持多行批量）…',
                                   border: OutlineInputBorder(),
                                 ),
                               ),
@@ -645,6 +1150,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 children: [
                                   Wrap(
                                     spacing: 8,
+                                    runSpacing: 8,
                                     children: [
                                       OutlinedButton.icon(
                                         onPressed: () async {
@@ -657,6 +1163,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         icon: const Icon(Icons.paste_rounded,
                                             size: 16),
                                         label: const Text('粘贴'),
+                                      ),
+                                      OutlinedButton.icon(
+                                        onPressed: _isExtracting
+                                            ? null
+                                            : _openPlaylistInspector,
+                                        icon: const Icon(
+                                            Icons.playlist_play_rounded,
+                                            size: 18),
+                                        label: const Text('列表/多P'),
+                                      ),
+                                      OutlinedButton.icon(
+                                        onPressed: _isExtracting
+                                            ? null
+                                            : () => _runUgeSniff(),
+                                        icon: const Icon(
+                                            Icons.travel_explore_rounded,
+                                            size: 16),
+                                        label: const Text('UGE 嗅探'),
                                       ),
                                       OutlinedButton.icon(
                                         onPressed: () {
@@ -682,7 +1206,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                           )
                                         : const Icon(Icons.download_rounded,
                                             size: 18),
-                                    label: Text(_isExtracting ? '解析中…' : '立即解析'),
+                                    label:
+                                        Text(_isExtracting ? '解析中…' : '立即解析'),
                                   ),
                                 ],
                               ),
@@ -701,8 +1226,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                           if (_queue.isNotEmpty)
                             TextButton(
-                              onPressed: () => setState(() => _queue.clear()),
-                              child: const Text('清空'),
+                              onPressed: () {
+                                for (final e in _queue) {
+                                  if (e.media != null) _cancelItem(e.media!);
+                                }
+                                setState(() => _queue.clear());
+                                _persistHistory();
+                              },
+                              child: const Text('清空历史'),
                             ),
                         ],
                       ),
@@ -725,7 +1256,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  '在抖音、小红书或 X 点击「分享 → OmniDown」即可直接加入队列',
+                                  _isDesktop
+                                      ? '直接将浏览器链接拖入窗口，或使用菜单栏「从剪贴板立即解析」'
+                                      : '在抖音、小红书或 X 点击「分享 → OmniDown」即可直接加入队列',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
                                       fontSize: 12.5, color: cs.outline),
@@ -741,8 +1274,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
                 // Sticky Bottom Downie Preset Bar
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 16, vertical: 10),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                   decoration: BoxDecoration(
                     color: Theme.of(context).colorScheme.surfaceContainer,
                     border: Border(
@@ -753,7 +1286,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   child: Wrap(
                     alignment: WrapAlignment.spaceBetween,
                     crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 10,
+                    spacing: 12,
                     runSpacing: 8,
                     children: [
                       SegmentedButton<String>(
@@ -768,17 +1301,39 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           _savePrefs();
                         },
                       ),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
+                      Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
                         children: [
-                          const Text('自动下载', style: TextStyle(fontSize: 12.5)),
-                          const SizedBox(width: 6),
-                          Switch(
-                            value: _autoDownload,
-                            onChanged: (v) {
-                              setState(() => _autoDownload = v);
-                              _savePrefs();
-                            },
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text('H.264',
+                                  style: TextStyle(fontSize: 12.5)),
+                              const SizedBox(width: 4),
+                              Switch(
+                                value: _forceH264,
+                                onChanged: (v) {
+                                  setState(() => _forceH264 = v);
+                                  _savePrefs();
+                                },
+                              ),
+                            ],
+                          ),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text('自动下载',
+                                  style: TextStyle(fontSize: 12.5)),
+                              const SizedBox(width: 4),
+                              Switch(
+                                value: _autoDownload,
+                                onChanged: (v) {
+                                  setState(() => _autoDownload = v);
+                                  _savePrefs();
+                                },
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -803,9 +1358,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(err.error,
-                  style: const TextStyle(
-                      color: Color(0xFFD94F4F), fontWeight: FontWeight.w600)),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      err.error,
+                      style: const TextStyle(
+                          color: Color(0xFFD94F4F),
+                          fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close, size: 17),
+                    onPressed: () => setState(() => _queue.remove(entry)),
+                  ),
+                ],
+              ),
               const SizedBox(height: 4),
               Text(err.url,
                   style: TextStyle(
@@ -815,6 +1384,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 const SizedBox(height: 4),
                 Text(err.hint!, style: const TextStyle(fontSize: 12)),
               ],
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _isExtracting ? null : () => _runUgeSniff(err.url),
+                icon: const Icon(Icons.travel_explore_rounded, size: 15),
+                label: const Text('尝试 UGE 深度嗅探提取'),
+              ),
             ],
           ),
         ),
@@ -880,8 +1455,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           IconButton(
                             visualDensity: VisualDensity.compact,
                             icon: const Icon(Icons.close, size: 17),
-                            onPressed: () =>
-                                setState(() => _queue.remove(entry)),
+                            onPressed: () {
+                              _cancelItem(item);
+                              setState(() => _queue.remove(entry));
+                              _persistHistory();
+                            },
                           ),
                         ],
                       ),
@@ -915,8 +1493,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   (v) => FilledButton.tonalIcon(
                     onPressed: item.isDownloading
                         ? null
-                        : () =>
-                            _startDownload(item, v.downloadUrl, '.${v.format}'),
+                        : () => _enqueueDownload(
+                              item,
+                              v.downloadUrl,
+                              '.${v.format}',
+                              quality: v.quality,
+                              isVideo: !v.isAudioOnly,
+                            ),
                     icon: Icon(
                       v.isAudioOnly
                           ? Icons.music_note_rounded
@@ -931,40 +1514,209 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   OutlinedButton.icon(
                     onPressed: item.isDownloading
                         ? null
-                        : () =>
-                            _startDownload(item, item.audioExtractUrl!, '.mp3'),
+                        : () => _enqueueDownload(
+                              item,
+                              item.audioExtractUrl!,
+                              '.mp3',
+                              quality: 'MP3',
+                              isVideo: false,
+                            ),
                     icon: const Icon(Icons.audiotrack_rounded, size: 15),
-                    label: const Text('提取 MP3'),
+                    label: const Text('MP3 (含封面)'),
                   ),
                 if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
                   FilledButton.icon(
                     onPressed: item.isDownloading
                         ? null
-                        : () => _startDownload(
-                            item, item.zipDownloadUrl!, '_gallery.zip'),
+                        : () => _enqueueDownload(
+                              item,
+                              item.zipDownloadUrl!,
+                              '_gallery.zip',
+                              quality: 'ZIP',
+                              isVideo: false,
+                            ),
                     icon: const Icon(Icons.folder_zip_outlined, size: 15),
                     label: Text('打包 ZIP (${item.gallery.length})'),
                   ),
+                ...item.subtitles.map(
+                  (sub) => OutlinedButton.icon(
+                    onPressed: item.isDownloading
+                        ? null
+                        : () => _enqueueDownload(
+                              item,
+                              sub.downloadUrl,
+                              '.${sub.lang}.srt',
+                              quality: sub.lang,
+                              isVideo: false,
+                            ),
+                    icon: const Icon(Icons.subtitles_outlined, size: 15),
+                    label: Text('CC ${sub.label}'),
+                  ),
+                ),
               ],
             ),
-            if (item.isDownloading || item.statusText.isNotEmpty) ...[
+            // 9-Grid Gallery & LivePhoto Preview (P0 Parity)
+            if (item.gallery.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: item.gallery.length,
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: 120,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 1,
+                ),
+                itemBuilder: (_, idx) {
+                  final g = item.gallery[idx];
+                  return ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.network(
+                          _api.resolveUrl(g.previewUrl),
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => Container(
+                            color: Colors.black26,
+                            child: const Icon(Icons.image_outlined),
+                          ),
+                        ),
+                        Positioned(
+                          right: 4,
+                          bottom: 4,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (g.liveVideoUrl != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: InkWell(
+                                    onTap: () => _enqueueDownload(
+                                      item,
+                                      g.liveVideoUrl!,
+                                      '_live_${g.index}.mp4',
+                                      quality: 'Live',
+                                      isVideo: true,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 5, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black87,
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: const Text('实况',
+                                          style: TextStyle(
+                                              fontSize: 10,
+                                              color: Colors.white)),
+                                    ),
+                                  ),
+                                ),
+                              InkWell(
+                                onTap: () => _enqueueDownload(
+                                  item,
+                                  g.downloadUrl,
+                                  '_${g.index.toString().padLeft(2, '0')}.jpg',
+                                  quality: 'IMG${g.index}',
+                                  isVideo: false,
+                                ),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.9),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: const Text('保存',
+                                      style: TextStyle(
+                                          fontSize: 10,
+                                          color: Colors.black,
+                                          fontWeight: FontWeight.w600)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ],
+            // Pause / Resume / Cancel Progress & Open File / Folder Controls
+            if (item.isDownloading ||
+                item.isPaused ||
+                item.isQueued ||
+                item.statusText.isNotEmpty) ...[
               const SizedBox(height: 10),
               LinearProgressIndicator(
-                value: item.isDownloading && item.progress > 0
+                value: (item.isDownloading || item.isPaused) &&
+                        item.progress > 0
                     ? item.progress
                     : (item.isCompleted ? 1 : null),
                 color: item.isCompleted ? const Color(0xFF22A05B) : null,
                 borderRadius: BorderRadius.circular(99),
               ),
-              const SizedBox(height: 4),
-              Text(
-                item.statusText,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: item.isCompleted
-                      ? const Color(0xFF22A05B)
-                      : Theme.of(context).colorScheme.outline,
-                ),
+              const SizedBox(height: 6),
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  Text(
+                    item.statusText,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: item.isCompleted
+                          ? const Color(0xFF22A05B)
+                          : Theme.of(context).colorScheme.outline,
+                    ),
+                  ),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (item.isDownloading || item.isQueued) ...[
+                        TextButton(
+                          onPressed: () => _pauseItem(item),
+                          child: const Text('暂停'),
+                        ),
+                        TextButton(
+                          onPressed: () => _cancelItem(item),
+                          child: const Text('取消'),
+                        ),
+                      ] else if (item.isPaused) ...[
+                        TextButton(
+                          onPressed: () => _resumeItem(item),
+                          child: const Text('继续续传'),
+                        ),
+                        TextButton(
+                          onPressed: () => _cancelItem(item),
+                          child: const Text('取消'),
+                        ),
+                      ] else if (item.isCompleted &&
+                          item.savedPath != null &&
+                          !kIsWeb) ...[
+                        TextButton.icon(
+                          onPressed: () =>
+                              OmniDownApiService.openSavedFile(item.savedPath!),
+                          icon: const Icon(Icons.play_circle_outline, size: 16),
+                          label: const Text('打开文件'),
+                        ),
+                        if (_isDesktop)
+                          TextButton.icon(
+                            onPressed: () => OmniDownApiService.revealInFolder(
+                                item.savedPath!),
+                            icon: const Icon(Icons.folder_open_outlined,
+                                size: 16),
+                            label: const Text('所在文件夹'),
+                          ),
+                      ],
+                    ],
+                  ),
+                ],
               ),
             ],
           ],
