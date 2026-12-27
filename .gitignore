@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets & runtime state
+backend/data/cookies.json
+backend/data/*.tmp
+.env
+
+# Large build artifacts
+dist/*.apk
+dist/*.dmg
+dist/*.zip
+client_flutter/build/
+client_flutter/.dart_tool/
+client_flutter/.flutter-plugins*
+client_flutter/.packages
+client_flutter/android/.gradle/
+client_flutter/android/local.properties
+client_flutter/macos/Pods/
+client_flutter/windows/flutter/ephemeral/
+client_flutter/linux/flutter/ephemeral/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.log

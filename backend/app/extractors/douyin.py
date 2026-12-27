@@ -1,0 +1,416 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from curl_cffi.requests import AsyncSession
+
+from app.cookies import get_cookie
+from app.extractors.universal_ytdlp import extract_with_ytdlp
+from app.models import ExtractedMedia, GalleryImage, MediaVariant
+from app.proxy import register_proxy_token, register_task_media
+from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+
+_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+)
+_DESKTOP_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+)
+
+_AWEME_ID_PATTERNS = (
+    re.compile(r"/(?:video|note|slides)/(\d{10,25})"),
+    re.compile(r"/share/(?:video|note|slides)/(\d{10,25})"),
+)
+_ROUTER_DATA_RE = re.compile(
+    r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>", re.DOTALL
+)
+_RENDER_DATA_RE = re.compile(
+    r'<script[^>]*id="RENDER_DATA"[^>]*>(.*?)</script>', re.DOTALL
+)
+
+
+def extract_aweme_id(url: str) -> str | None:
+    for pat in _AWEME_ID_PATTERNS:
+        m = pat.search(url)
+        if m:
+            return m.group(1)
+    qs = parse_qs(urlparse(url).query)
+    for key in ("modal_id", "aweme_id", "vid"):
+        vals = qs.get(key)
+        if vals and vals[0].isdigit():
+            return vals[0]
+    return None
+
+
+def _find_aweme_item(obj: Any, depth: int = 0) -> dict[str, Any] | None:
+    """Recursively locate a Douyin aweme item dict inside _ROUTER_DATA / RENDER_DATA."""
+    if depth > 14:
+        return None
+    if isinstance(obj, dict):
+        if ("aweme_id" in obj or "desc" in obj) and (
+            isinstance(obj.get("video"), dict) or isinstance(obj.get("images"), list)
+        ):
+            if obj.get("video") or obj.get("images"):
+                return obj
+        # Prioritize common keys
+        for key in ("item_list", "aweme_detail", "videoInfoRes", "loaderData", "detail"):
+            if key in obj:
+                found = _find_aweme_item(obj[key], depth + 1)
+                if found:
+                    return found
+        for val in obj.values():
+            found = _find_aweme_item(val, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_aweme_item(item, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _to_no_watermark_url(url: str) -> str:
+    return url.replace("/playwm/", "/play/").replace("watermark=1", "watermark=0")
+
+
+def _extract_json_from_html(html: str) -> dict[str, Any] | None:
+    m = _ROUTER_DATA_RE.search(html)
+    if m:
+        raw = m.group(1).strip()
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    m2 = _RENDER_DATA_RE.search(html)
+    if m2:
+        from urllib.parse import unquote
+
+        raw = unquote(m2.group(1).strip())
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def build_media_from_aweme(
+    aweme: dict[str, Any],
+    *,
+    source_url: str,
+    resolved_url: str,
+    engine: str,
+) -> ExtractedMedia:
+    task_id = uuid.uuid4().hex[:16]
+    title = (aweme.get("desc") or "").strip() or f"抖音作品_{aweme.get('aweme_id', task_id)}"
+    author_info = aweme.get("author") or {}
+    author = (author_info.get("nickname") or "抖音用户").strip()
+    author_handle = author_info.get("unique_id") or author_info.get("short_id")
+    safe_base = sanitize_filename(f"{author}_{title[:40]}")
+    headers = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": "https://www.iesdouyin.com/",
+    }
+
+    # Cover thumbnail
+    video = aweme.get("video") or {}
+    cover_candidates = (
+        (video.get("cover") or {}).get("url_list")
+        or (video.get("origin_cover") or {}).get("url_list")
+        or []
+    )
+    cover_raw = cover_candidates[0] if cover_candidates else None
+    cover_url = None
+    if cover_raw and str(cover_raw).startswith("http"):
+        ctok = register_proxy_token(
+            str(cover_raw), headers=headers, filename=f"{safe_base}_cover.jpg", content_type="image/jpeg"
+        )
+        cover_url = f"/api/v1/thumb?token={ctok}"
+
+    duration_ms = video.get("duration") or 0
+    duration_seconds = round(float(duration_ms) / 1000.0, 2) if duration_ms else None
+
+    images = aweme.get("images") or []
+    gallery: list[GalleryImage] = []
+    variants: list[MediaVariant] = []
+    audio_extract_url: str | None = None
+
+    if isinstance(images, list) and images:
+        for idx, img in enumerate(images, start=1):
+            url_list = img.get("url_list") or []
+            if not url_list:
+                continue
+            hd_url = str(url_list[-1])
+            preview_raw = str(url_list[0])
+            ptok = register_proxy_token(
+                preview_raw, headers=headers, filename=f"{safe_base}_{idx:02d}.jpg", content_type="image/jpeg"
+            )
+            dtok = register_proxy_token(
+                hd_url, headers=headers, filename=f"{safe_base}_{idx:02d}.jpg", content_type="image/jpeg"
+            )
+            live_url = None
+            live_urls = ((img.get("video") or {}).get("play_addr") or {}).get("url_list") or []
+            if live_urls:
+                l_clean = _to_no_watermark_url(str(live_urls[0]))
+                ltok = register_proxy_token(
+                    l_clean, headers=headers, filename=f"{safe_base}_{idx:02d}_live.mp4", content_type="video/mp4"
+                )
+                live_url = f"/api/v1/stream?token={ltok}"
+            gallery.append(
+                GalleryImage(
+                    index=idx,
+                    preview_url=f"/api/v1/thumb?token={ptok}",
+                    download_url=f"/api/v1/stream?token={dtok}",
+                    live_video_url=live_url,
+                )
+            )
+        if not cover_url and gallery:
+            cover_url = gallery[0].preview_url
+
+    # Video streams
+    play_addr = video.get("play_addr") or {}
+    seen_urls: set[str] = set()
+    raw_play_urls = list(play_addr.get("url_list") or [])
+    vid_uri = play_addr.get("uri")
+    width = video.get("width")
+    height = video.get("height")
+    ratio_label = f"{height}p" if height else "HD"
+
+    for i, u in enumerate(raw_play_urls):
+        clean_u = _to_no_watermark_url(str(u))
+        if not clean_u.startswith("http") or clean_u in seen_urls:
+            continue
+        seen_urls.add(clean_u)
+        vtok = register_proxy_token(
+            clean_u, headers=headers, filename=f"{safe_base}.mp4", content_type="video/mp4"
+        )
+        variants.append(
+            MediaVariant(
+                id=f"dy_mp4_{i}",
+                label=f"{ratio_label} 无水印 MP4" if i == 0 else f"备用线路 {i} ({ratio_label} MP4)",
+                format="mp4",
+                quality=ratio_label,
+                width=width,
+                height=height,
+                download_url=f"/api/v1/stream?token={vtok}",
+            )
+        )
+        if audio_extract_url is None and i == 0:
+            audio_extract_url = f"/api/v1/audio?token={vtok}"
+
+    if vid_uri and not str(vid_uri).startswith("http"):
+        snssdk_url = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={vid_uri}&ratio=1080p&line=0"
+        if snssdk_url not in seen_urls:
+            stok = register_proxy_token(
+                snssdk_url, headers=headers, filename=f"{safe_base}_1080p.mp4", content_type="video/mp4"
+            )
+            variants.append(
+                MediaVariant(
+                    id="dy_snssdk_1080p",
+                    label="1080p 原画线路 (MP4)",
+                    format="mp4",
+                    quality="1080p",
+                    width=width,
+                    height=height,
+                    download_url=f"/api/v1/stream?token={stok}",
+                )
+            )
+            if audio_extract_url is None:
+                audio_extract_url = f"/api/v1/audio?token={stok}"
+
+    # BGM audio
+    music_urls = ((aweme.get("music") or {}).get("play_url") or {}).get("url_list") or []
+    if music_urls:
+        m_url = str(music_urls[0])
+        if m_url.startswith("http"):
+            mtok = register_proxy_token(
+                m_url, headers=headers, filename=f"{safe_base}_bgm.mp3", content_type="audio/mpeg"
+            )
+            variants.append(
+                MediaVariant(
+                    id="dy_bgm",
+                    label="原声 BGM (MP3)",
+                    format="mp3",
+                    quality="Original",
+                    is_audio_only=True,
+                    download_url=f"/api/v1/stream?token={mtok}",
+                )
+            )
+            if audio_extract_url is None:
+                audio_extract_url = f"/api/v1/stream?token={mtok}"
+
+    media_kind = "gallery" if gallery else ("video" if variants else "audio")
+    media = ExtractedMedia(
+        task_id=task_id,
+        platform="douyin",
+        platform_label=PLATFORM_LABELS["douyin"],
+        source_url=source_url,
+        resolved_url=resolved_url,
+        title=title,
+        author=author,
+        author_handle=str(author_handle) if author_handle else None,
+        cover_url=cover_url,
+        duration_seconds=duration_seconds,
+        media_kind=media_kind,
+        variants=variants,
+        gallery=gallery,
+        audio_extract_url=audio_extract_url,
+        zip_download_url=f"/api/v1/zip?task_id={task_id}" if gallery else None,
+        extractor_engine=engine,
+        created_at=datetime.now(timezone.utc).isoformat(),
+        raw_metadata={
+            "aweme_id": aweme.get("aweme_id"),
+            "statistics": aweme.get("statistics", {}),
+            "image_count": len(gallery),
+        },
+    )
+    register_task_media(media)
+    return media
+
+
+def parse_douyin_router_data(html_or_data: str | dict[str, Any], source_url: str, resolved_url: str) -> ExtractedMedia | None:
+    """Parse Douyin _ROUTER_DATA / RENDER_DATA HTML or JSON into ExtractedMedia."""
+    data = _extract_json_from_html(html_or_data) if isinstance(html_or_data, str) else html_or_data
+    if not data:
+        return None
+    aweme = _find_aweme_item(data)
+    if not aweme:
+        return None
+    return build_media_from_aweme(
+        aweme,
+        source_url=source_url,
+        resolved_url=resolved_url,
+        engine="douyin_router_data",
+    )
+
+
+async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None) -> ExtractedMedia | None:
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None
+
+    captured_aweme: dict[str, Any] = {}
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            context = await browser.new_context(
+                user_agent=_MOBILE_UA,
+                viewport={"width": 390, "height": 844},
+                is_mobile=True,
+                has_touch=True,
+            )
+            if cookie:
+                cookies_list = []
+                for pair in cookie.split(";"):
+                    if "=" in pair:
+                        k, v = pair.strip().split("=", 1)
+                        cookies_list.append(
+                            {"name": k.strip(), "value": v.strip(), "domain": ".iesdouyin.com", "path": "/"}
+                        )
+                        cookies_list.append(
+                            {"name": k.strip(), "value": v.strip(), "domain": ".douyin.com", "path": "/"}
+                        )
+                if cookies_list:
+                    await context.add_cookies(cookies_list)
+
+            page = await context.new_page()
+
+            async def _on_response(resp):
+                if captured_aweme:
+                    return
+                if any(k in resp.url for k in ("/aweme/v1/web/aweme/detail", "/iteminfo/", "/slidesinfo/")):
+                    try:
+                        payload = await resp.json()
+                        found = _find_aweme_item(payload)
+                        if found:
+                            captured_aweme.update(found)
+                    except Exception:
+                        pass
+
+            page.on("response", _on_response)
+            await page.goto(share_url, wait_until="domcontentloaded", timeout=12000)
+            await page.wait_for_timeout(2000)
+
+            if not captured_aweme:
+                router_data = await page.evaluate("() => window._ROUTER_DATA || null")
+                if router_data:
+                    found = _find_aweme_item(router_data)
+                    if found:
+                        captured_aweme.update(found)
+            final_url = page.url or share_url
+        finally:
+            await browser.close()
+
+    if captured_aweme:
+        return build_media_from_aweme(
+            captured_aweme,
+            source_url=source_url,
+            resolved_url=final_url,
+            engine="douyin_playwright",
+        )
+    return None
+
+
+async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> ExtractedMedia:
+    validate_public_url(url)
+    cookie = get_cookie("douyin", cookies)
+    headers = {"User-Agent": _MOBILE_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
+    if cookie:
+        headers["Cookie"] = cookie
+
+    resolved_url = url
+    aweme_id = extract_aweme_id(url)
+
+    # Tier 1: Follow short-link & inspect iesdouyin share HTML
+    try:
+        async with AsyncSession(impersonate="chrome") as session:
+            resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
+            resolved_url = str(resp.url)
+            validate_public_url(resolved_url)
+            aweme_id = aweme_id or extract_aweme_id(resolved_url)
+
+            # Try direct HTML first
+            parsed = parse_douyin_router_data(resp.text, url, resolved_url)
+            if parsed and (parsed.variants or parsed.gallery):
+                return parsed
+
+            if aweme_id:
+                for kind in ("video", "note"):
+                    share_url = f"https://www.iesdouyin.com/share/{kind}/{aweme_id}/"
+                    sresp = await session.get(share_url, headers=headers, allow_redirects=True, timeout=15)
+                    parsed = parse_douyin_router_data(sresp.text, url, share_url)
+                    if parsed and (parsed.variants or parsed.gallery):
+                        return parsed
+    except Exception:
+        pass
+
+    # Tier 2: Playwright mobile hydration fallback
+    target_for_pw = (
+        f"https://www.iesdouyin.com/share/video/{aweme_id}/" if aweme_id else resolved_url
+    )
+    try:
+        pw_media = await _tier2_playwright(target_for_pw, url, cookie)
+        if pw_media and (pw_media.variants or pw_media.gallery):
+            return pw_media
+    except Exception:
+        pass
+
+    # Tier 3: yt-dlp fallback
+    try:
+        return await extract_with_ytdlp(url, platform="douyin", cookies=cookies)
+    except Exception as exc:
+        raise RuntimeError(
+            f"抖音链接解析失败（可能触发了网页风控，请在「Cookie 与风控设置」中添加抖音 Cookie 后重试）：{exc}"
+        ) from exc

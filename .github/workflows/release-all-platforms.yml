@@ -1,0 +1,120 @@
+name: OmniDown CI & Cross-Platform Release
+
+on:
+  push:
+    branches: [main, feat/*]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  backend-tests:
+    name: Backend Tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install Python dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Run pytest
+        working-directory: backend
+        run: pytest -v
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Flutter pub get & test
+        working-directory: client_flutter
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Build Android Release APK
+        working-directory: client_flutter
+        run: flutter build apk --release
+      - name: Stage artifact
+        run: cp client_flutter/build/app/outputs/flutter-apk/app-release.apk OmniDown-Android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OmniDown-Android
+          path: OmniDown-Android.apk
+
+  build-macos:
+    name: Build macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Flutter pub get & build macOS
+        working-directory: client_flutter
+        run: |
+          flutter config --enable-macos-desktop
+          flutter pub get
+          flutter build macos --release
+      - name: Package DMG
+        run: |
+          mkdir -p dmg_staging
+          cp -R client_flutter/build/macos/Build/Products/Release/*.app dmg_staging/
+          ln -s /Applications dmg_staging/Applications
+          hdiutil create -volname "OmniDown" -srcfolder dmg_staging -ov -format UDZO OmniDown-macOS.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OmniDown-macOS
+          path: OmniDown-macOS.dmg
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Flutter pub get & build Windows
+        working-directory: client_flutter
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+      - name: Package ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path client_flutter/build/windows/x64/runner/Release/* -DestinationPath OmniDown-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OmniDown-Windows-x64
+          path: OmniDown-Windows-x64.zip
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [backend-tests, build-android, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true

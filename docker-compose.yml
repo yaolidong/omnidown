@@ -1,0 +1,12 @@
+services:
+  omnidown:
+    build: .
+    container_name: omnidown
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - OMNIDOWN_GITHUB_REPO=${OMNIDOWN_GITHUB_REPO:-yaolidong/omnidown}
+    volumes:
+      - ./backend/data:/app/backend/data
+      - ./dist:/app/dist:ro

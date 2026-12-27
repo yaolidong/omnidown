@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+from app.models import PlatformType
+
+_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+_COOKIE_FILE = _DATA_DIR / "cookies.json"
+_LOCK = threading.Lock()
+_PLATFORMS: tuple[PlatformType, ...] = ("douyin", "xiaohongshu", "twitter_x", "universal")
+
+
+def _read_raw() -> dict[str, str]:
+    if not _COOKIE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(_COOKIE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {k: str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {}
+
+
+def _write_raw(data: dict[str, str]) -> None:
+    _DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    fd, tmp_path = tempfile.mkstemp(dir=_DATA_DIR, prefix=".cookies_", suffix=".tmp")
+    try:
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, _COOKIE_FILE)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def get_cookie(platform: PlatformType, overrides: dict[str, str] | None = None) -> str | None:
+    if overrides and overrides.get(platform, "").strip():
+        return overrides[platform].strip()
+    with _LOCK:
+        return _read_raw().get(platform)
+
+
+def set_cookie(platform: PlatformType, cookie: str) -> None:
+    cleaned = cookie.strip()
+    with _LOCK:
+        data = _read_raw()
+        if cleaned:
+            data[platform] = cleaned
+        else:
+            data.pop(platform, None)
+        _write_raw(data)
+
+
+def delete_cookie(platform: PlatformType) -> None:
+    with _LOCK:
+        data = _read_raw()
+        data.pop(platform, None)
+        _write_raw(data)
+
+
+def _mask_cookie(value: str) -> str:
+    if len(value) <= 10:
+        return "*" * len(value)
+    return f"{value[:4]}…{value[-4:]} ({len(value)} chars)"
+
+
+def list_cookie_status() -> dict[str, dict[str, Any]]:
+    with _LOCK:
+        data = _read_raw()
+    status: dict[str, dict[str, Any]] = {}
+    for p in _PLATFORMS:
+        val = data.get(p, "")
+        status[p] = {
+            "configured": bool(val),
+            "preview": _mask_cookie(val) if val else None,
+            "length": len(val),
+        }
+    return status
+
+
+def write_netscape_cookie_tempfile(cookie_header: str, domain: str) -> str:
+    """Convert a Cookie header string into a temporary Netscape cookies.txt file for yt-dlp."""
+    fd, path = tempfile.mkstemp(prefix="omnidown_ck_", suffix=".txt")
+    lines = ["# Netscape HTTP Cookie File\n"]
+    for part in cookie_header.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k:
+            continue
+        d = domain if domain.startswith(".") else f".{domain}"
+        lines.append(f"{d}\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n")
+    try:
+        os.write(fd, "".join(lines).encode("utf-8"))
+        os.close(fd)
+        os.chmod(path, 0o600)
+        return path
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if os.path.exists(path):
+            os.unlink(path)
+        raise

@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import ipaddress
+import re
+import socket
+from urllib.parse import urlparse
+
+from app.models import PlatformType
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？；）》】]+", re.IGNORECASE)
+_TRAILING_PUNCT = ".,;!?)】》'\"]。"
+
+PLATFORM_LABELS: dict[PlatformType, str] = {
+    "douyin": "抖音",
+    "xiaohongshu": "小红书",
+    "twitter_x": "X / Twitter",
+    "universal": "通用站点",
+}
+
+
+def extract_urls_from_text(text: str) -> list[str]:
+    """Extract clean, deduplicated HTTP(S) URLs from messy share text or batch input."""
+    if not text:
+        return []
+    seen: set[str] = set()
+    urls: list[str] = []
+    for match in _URL_RE.findall(text):
+        cleaned = match.strip().rstrip(_TRAILING_PUNCT)
+        # Handle occasional balanced parentheses stripped or trailing full-width punctuation
+        while cleaned and cleaned[-1] in _TRAILING_PUNCT:
+            cleaned = cleaned[:-1]
+        if not cleaned.lower().startswith(("http://", "https://")):
+            continue
+        parsed = urlparse(cleaned)
+        if not parsed.netloc:
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+    return urls
+
+
+def detect_platform(url: str) -> PlatformType:
+    """Identify the target platform from a URL hostname."""
+    host = (urlparse(url).hostname or "").lower()
+    if any(host == d or host.endswith(f".{d}") for d in ("douyin.com", "iesdouyin.com")):
+        return "douyin"
+    if any(
+        host == d or host.endswith(f".{d}")
+        for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")
+    ):
+        return "xiaohongshu"
+    if any(
+        host == d or host.endswith(f".{d}")
+        for d in ("x.com", "twitter.com", "t.co", "vxtwitter.com", "fxtwitter.com", "fixvx.com")
+    ):
+        return "twitter_x"
+    return "universal"
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
+    """SSRF guard: allow only public HTTP/HTTPS URLs."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL is missing a hostname")
+
+    host_lower = host.lower().strip("[]")
+    if host_lower in ("localhost", "localhost.localdomain") or host_lower.endswith(".local"):
+        raise ValueError("Localhost URLs are not permitted")
+
+    # Literal IP check (skip cleanly if host_lower is a domain name)
+    literal_ip = None
+    try:
+        literal_ip = ipaddress.ip_address(host_lower)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_forbidden_ip(host_lower):
+            raise ValueError(f"Private or reserved IP is not permitted: {host_lower}")
+        return url
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host_lower, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise ValueError(f"Unable to resolve host: {host_lower}") from exc
+        if not infos:
+            raise ValueError(f"Host resolved to no addresses: {host_lower}")
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_forbidden_ip(sockaddr[0]):
+                raise ValueError(f"Host resolves to private/reserved IP: {sockaddr[0]}")
+    return url
+
+
+def sanitize_filename(name: str, max_len: int = 80) -> str:
+    """Return a cross-platform filesystem-safe basename."""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" ._")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return "omnidown_media"
+    return cleaned[:max_len].strip(" ._") or "omnidown_media"
