@@ -1,30 +1,25 @@
-/* OmniDown Browser Extension Background Service Worker (Manifest V3) */
+/* OmniDown Browser Extension Background Service Worker (Manifest V3 · v3.1) */
 
 const DEFAULT_SERVER = "http://localhost:8080";
+
+function matchesDomain(host, domains) {
+  return domains.some((d) => host === d || host.endsWith(`.${d}`));
+}
 
 function detectPlatformFromUrl(rawUrl) {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
-    if (host.endsWith("douyin.com") || host.endsWith("iesdouyin.com")) return "douyin";
-    if (
-      host.endsWith("xiaohongshu.com") ||
-      host.endsWith("xhslink.com") ||
-      host.endsWith("xhslink.cn") ||
-      host.endsWith("rednote.com")
-    ) {
+    if (matchesDomain(host, ["douyin.com", "iesdouyin.com"])) return "douyin";
+    if (matchesDomain(host, ["xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com"])) {
       return "xiaohongshu";
     }
-    if (host.endsWith("kuaishou.com") || host.endsWith("chenzhongtech.com")) {
+    if (matchesDomain(host, ["kuaishou.com", "chenzhongtech.com", "gifshow.com"])) {
       return "kuaishou";
     }
-    if (host.endsWith("weibo.com") || host.endsWith("weibo.cn")) {
+    if (matchesDomain(host, ["weibo.com", "weibo.cn"])) {
       return "weibo";
     }
-    if (
-      host.endsWith("x.com") ||
-      host.endsWith("twitter.com") ||
-      host.endsWith("t.co")
-    ) {
+    if (matchesDomain(host, ["x.com", "twitter.com", "t.co", "vxtwitter.com", "fxtwitter.com"])) {
       return "twitter_x";
     }
   } catch (_) {}
@@ -34,14 +29,23 @@ function detectPlatformFromUrl(rawUrl) {
 async function getPrefs() {
   const res = await chrome.storage.local.get({
     serverUrl: DEFAULT_SERVER,
+    apiKey: "",
     autoCookie: true,
     syncCookieToServer: true,
   });
   return {
     serverUrl: String(res.serverUrl || DEFAULT_SERVER).replace(/\/+$/, ""),
+    apiKey: String(res.apiKey || "").trim(),
     autoCookie: Boolean(res.autoCookie),
     syncCookieToServer: Boolean(res.syncCookieToServer),
   };
+}
+
+function buildHeaders(apiKey, json = true) {
+  const headers = {};
+  if (json) headers["Content-Type"] = "application/json";
+  if (apiKey) headers["X-OmniDown-Key"] = apiKey;
+  return headers;
 }
 
 async function captureCookiesForUrl(targetUrl) {
@@ -66,7 +70,7 @@ async function sendUrlToOmniDown(targetUrl) {
       if (prefs.syncCookieToServer) {
         fetch(`${prefs.serverUrl}/api/v1/settings/cookies`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: buildHeaders(prefs.apiKey, true),
           body: JSON.stringify({ platform, cookie: cookieStr }),
         }).catch(() => {});
       }
@@ -75,7 +79,7 @@ async function sendUrlToOmniDown(targetUrl) {
 
   const resp = await fetch(`${prefs.serverUrl}/api/v1/extract`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildHeaders(prefs.apiKey, true),
     body: JSON.stringify({
       text: targetUrl,
       quality_preset: "best",
@@ -86,14 +90,21 @@ async function sendUrlToOmniDown(targetUrl) {
   if (!resp.ok) {
     throw new Error(data.detail || `HTTP ${resp.status}`);
   }
-  return { serverUrl: prefs.serverUrl, platform, cookieAttached: Boolean(cookiesMap[platform]), data };
+  return {
+    serverUrl: prefs.serverUrl,
+    platform,
+    cookieAttached: Boolean(cookiesMap[platform]),
+    data,
+  };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: "omnidown-send-page",
-    title: "使用 OmniDown 无水印下载此页面/链接",
-    contexts: ["page", "link", "video"],
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "omnidown-send-page",
+      title: "使用 OmniDown 无水印下载此页面/链接",
+      contexts: ["page", "link", "video"],
+    });
   });
 });
 
@@ -102,14 +113,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const target = info.linkUrl || info.srcUrl || info.pageUrl || (tab && tab.url);
   if (!target) return;
   const prefs = await getPrefs();
-  // Open OmniDown Web UI with shared param + sync cookies in background
   if (prefs.autoCookie) {
     const plat = detectPlatformFromUrl(target);
     const ck = await captureCookiesForUrl(target);
     if (ck) {
       fetch(`${prefs.serverUrl}/api/v1/settings/cookies`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildHeaders(prefs.apiKey, true),
         body: JSON.stringify({ platform: plat, cookie: ck }),
       }).catch(() => {});
     }

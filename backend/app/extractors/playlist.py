@@ -291,6 +291,18 @@ async def _scrape_cn_profile_links_playwright(
                 if cks:
                     await context.add_cookies(cks)
 
+            async def _ssrf_route_guard(route):
+                req_url = route.request.url
+                if req_url.startswith(("data:", "blob:", "about:")):
+                    await route.continue_()
+                    return
+                try:
+                    validate_public_url(req_url)
+                    await route.continue_()
+                except ValueError:
+                    await route.abort("blockedbyclient")
+
+            await context.route("**/*", _ssrf_route_guard)
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=18000)
             await page.wait_for_timeout(3000)

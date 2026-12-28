@@ -16,6 +16,11 @@ _IP_BUCKETS: dict[str, collections.deque[float]] = {}
 _EXEMPT_API_PATHS = {
     "/api/v1/health",
 }
+_HOST_SENSITIVE_PATHS = {
+    "/api/v1/settings/browser-cookies/import",
+    "/api/v1/system/update-ytdlp",
+}
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 _HEAVY_API_PREFIXES = (
     "/api/v1/extract",
     "/api/v1/playlist/inspect",
@@ -23,6 +28,7 @@ _HEAVY_API_PREFIXES = (
     "/api/v1/jobs",
     "/api/v1/system/update-ytdlp",
 )
+_MAX_TRACKED_IPS = 4096
 
 
 def get_configured_api_key() -> str:
@@ -31,6 +37,10 @@ def get_configured_api_key() -> str:
 
 def is_auth_required() -> bool:
     return bool(get_configured_api_key())
+
+
+def _trust_proxy_headers() -> bool:
+    return os.environ.get("OMNIDOWN_TRUST_PROXY", "").strip().lower() in ("1", "true", "yes")
 
 
 def get_rate_limit_per_min() -> int:
@@ -61,14 +71,20 @@ def _extract_client_key(request: Request) -> str:
 
 
 def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for", "").strip()
-    if xff:
-        return xff.split(",")[0].strip() or "unknown"
-    return (request.client.host if request.client else None) or "unknown"
+    direct_host = (request.client.host if request.client else None) or "unknown"
+    if _trust_proxy_headers():
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip() or direct_host
+    return direct_host
+
+
+def is_loopback_request(request: Request) -> bool:
+    return _client_ip(request).lower() in _LOOPBACK_HOSTS
 
 
 class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
-    """Enforces optional OMNIDOWN_API_KEY auth and per-IP sliding-window rate limiting."""
+    """Enforces optional OMNIDOWN_API_KEY auth, host-local endpoint isolation, and per-IP rate limiting."""
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
@@ -87,6 +103,14 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
                         "auth_required": True,
                     },
                 )
+        elif not expected_key and path in _HOST_SENSITIVE_PATHS and not is_loopback_request(request):
+            # Defense-in-depth: never let unauthenticated LAN/WAN clients read host browser cookies or mutate kernel
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "出于安全保护，远程访问本机浏览器 Cookie 导入或内核热更新需先在服务端配置 OMNIDOWN_API_KEY。",
+                },
+            )
 
         # 2. Sliding-window per-IP rate limit on heavy compute/network endpoints
         if any(path.startswith(p) for p in _HEAVY_API_PREFIXES):
@@ -95,6 +119,15 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
             now = time.monotonic()
             window = 60.0
             with _RATE_LOCK:
+                if len(_IP_BUCKETS) > _MAX_TRACKED_IPS:
+                    stale_ips = [
+                        k for k, v in _IP_BUCKETS.items() if not v or (now - v[-1] > window)
+                    ]
+                    for k in stale_ips:
+                        _IP_BUCKETS.pop(k, None)
+                    if len(_IP_BUCKETS) > _MAX_TRACKED_IPS:
+                        _IP_BUCKETS.pop(next(iter(_IP_BUCKETS)), None)
+
                 dq = _IP_BUCKETS.get(ip)
                 if dq is None:
                     dq = collections.deque()
@@ -113,3 +146,4 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
                 dq.append(now)
 
         return await call_next(request)
+

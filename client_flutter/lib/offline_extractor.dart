@@ -28,26 +28,30 @@ class OfflineExtractor {
     return out;
   }
 
+  static bool _matchesDomain(String host, List<String> domains) {
+    for (final d in domains) {
+      if (host == d || host.endsWith('.$d')) return true;
+    }
+    return false;
+  }
+
   static String detectPlatform(String url) {
     final host = (Uri.tryParse(url)?.host ?? '').toLowerCase();
-    if (host.contains('douyin.com') || host.contains('iesdouyin.com')) {
+    if (_matchesDomain(host, ['douyin.com', 'iesdouyin.com'])) {
       return 'douyin';
     }
-    if (host.contains('xiaohongshu.com') ||
-        host.contains('xhslink.') ||
-        host.contains('rednote.com')) {
+    if (_matchesDomain(
+        host, ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com'])) {
       return 'xiaohongshu';
     }
-    if (host == 'x.com' ||
-        host.endsWith('.x.com') ||
-        host.contains('twitter.com') ||
-        host == 't.co') {
+    if (_matchesDomain(
+        host, ['x.com', 'twitter.com', 't.co', 'vxtwitter.com', 'fxtwitter.com'])) {
       return 'twitter_x';
     }
-    if (host.contains('kuaishou.com') || host.contains('chenzhongtech.com')) {
+    if (_matchesDomain(host, ['kuaishou.com', 'chenzhongtech.com', 'gifshow.com'])) {
       return 'kuaishou';
     }
-    if (host.contains('weibo.com') || host.contains('weibo.cn')) {
+    if (_matchesDomain(host, ['weibo.com', 'weibo.cn'])) {
       return 'weibo';
     }
     return 'universal';
@@ -71,6 +75,8 @@ class OfflineExtractor {
           media = await _extractDouyinOffline(url);
         } else if (platform == 'xiaohongshu') {
           media = await _extractXhsOffline(url);
+        } else if (platform == 'kuaishou') {
+          media = await _extractKuaishouOffline(url);
         } else if (platform == 'weibo') {
           media = await _extractWeiboOffline(url);
         }
@@ -395,9 +401,196 @@ class OfflineExtractor {
     );
   }
 
+  static Map<String, dynamic>? _extractBalancedJson(String html, String marker) {
+    final idx = html.indexOf(marker);
+    if (idx < 0) return null;
+    var start = idx + marker.length;
+    while (start < html.length && html[start] != '{') {
+      if (!' \t\r\n='.contains(html[start])) return null;
+      start++;
+    }
+    if (start >= html.length) return null;
+
+    var depth = 0;
+    var inStr = false;
+    var esc = false;
+    for (var pos = start; pos < html.length; pos++) {
+      final ch = html[pos];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch == r'\') {
+          esc = true;
+        } else if (ch == '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inStr = true;
+      } else if (ch == '{') {
+        depth++;
+      } else if (ch == '}') {
+        depth--;
+        if (depth == 0) {
+          var raw = html.substring(start, pos + 1);
+          raw = raw.replaceAll(RegExp(r'\bundefined\b'), 'null');
+          try {
+            return jsonDecode(raw) as Map<String, dynamic>;
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  static ExtractedMedia? parseKuaishouHtml(
+      String html, String sourceUrl, String resolvedUrl) {
+    final state = _extractBalancedJson(html, 'window.__APOLLO_STATE__') ??
+        _extractBalancedJson(html, 'window.INIT_STATE');
+    if (state == null) return null;
+
+    final photoNode = _findFirstMapWithKey(state, 'photoUrl') ??
+        _findFirstMapWithKey(state, 'mainMvUrls') ??
+        _findFirstMapWithKey(state, 'manifest') ??
+        _findFirstMapWithKey(state, 'atlas');
+    if (photoNode == null) return null;
+
+    final photoId = (photoNode['id'] ?? photoNode['photoId'] ?? 'ks').toString();
+    final title = (photoNode['caption'] ?? '快手无水印作品').toString();
+    final authorNode = _findFirstMapWithKey(state, 'name');
+    final author = (authorNode?['name'] ?? '快手创作者').toString();
+
+    final variants = <MediaVariant>[];
+    final gallery = <GalleryItem>[];
+    String? cover = photoNode['coverUrl']?.toString();
+
+    final manifest = photoNode['manifest'] as Map<String, dynamic>?;
+    final adaptList = manifest?['adaptationSet'] as List<dynamic>? ?? [];
+    for (final a in adaptList.whereType<Map<String, dynamic>>()) {
+      final reps = a['representation'] as List<dynamic>? ?? [];
+      for (final r in reps.whereType<Map<String, dynamic>>()) {
+        final u = (r['url'] ?? '').toString();
+        if (u.startsWith('http')) {
+          final h = r['height'] is int ? r['height'] as int : null;
+          final q = (r['qualityLabel'] ?? (h != null ? '${h}p' : 'HD')).toString();
+          variants.add(MediaVariant(
+            id: 'off_ks_${variants.length + 1}',
+            label: '$q 无水印 MP4',
+            format: 'mp4',
+            quality: q,
+            height: h,
+            isAudioOnly: false,
+            downloadUrl: u,
+          ));
+        }
+      }
+    }
+
+    if (variants.isEmpty) {
+      final pUrl = (photoNode['photoUrl'] ?? '').toString();
+      if (pUrl.startsWith('http')) {
+        variants.add(MediaVariant(
+          id: 'off_ks_1',
+          label: '高清无水印 MP4',
+          format: 'mp4',
+          quality: 'HD',
+          isAudioOnly: false,
+          downloadUrl: pUrl,
+        ));
+      } else {
+        final mvList = photoNode['mainMvUrls'] as List<dynamic>? ?? [];
+        for (final m in mvList.whereType<Map<String, dynamic>>()) {
+          final u = (m['url'] ?? '').toString();
+          if (u.startsWith('http')) {
+            variants.add(MediaVariant(
+              id: 'off_ks_1',
+              label: '高清无水印 MP4',
+              format: 'mp4',
+              quality: 'HD',
+              isAudioOnly: false,
+              downloadUrl: u,
+            ));
+            break;
+          }
+        }
+      }
+    }
+
+    final atlas = photoNode['atlas'] as Map<String, dynamic>?;
+    if (atlas != null) {
+      final cdns = (atlas['cdn'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      final host = cdns.isNotEmpty ? cdns.first : 'tx2.a.kwimgs.com';
+      final list = atlas['list'] as List<dynamic>? ?? [];
+      var idx = 0;
+      for (final rel in list) {
+        final p = rel.toString();
+        if (p.isEmpty) continue;
+        final full = p.startsWith('http')
+            ? p
+            : 'https://$host${p.startsWith('/') ? '' : '/'}$p';
+        idx++;
+        gallery.add(GalleryItem(index: idx, previewUrl: full, downloadUrl: full));
+        cover ??= full;
+      }
+    }
+
+    if (variants.isEmpty && gallery.isEmpty) return null;
+
+    return ExtractedMedia(
+      taskId: 'off_ks_$photoId',
+      platform: 'kuaishou',
+      platformLabel: '快手 · 离线直连',
+      sourceUrl: sourceUrl,
+      resolvedUrl: resolvedUrl,
+      title: title.length > 80 ? title.substring(0, 80) : title,
+      author: author,
+      coverUrl: cover,
+      mediaKind: variants.isNotEmpty ? 'video' : 'gallery',
+      variants: variants,
+      subtitles: const [],
+      gallery: gallery,
+      extractorEngine: 'offline_dart_kuaishou',
+      directHeaders: const {
+        'User-Agent': _mobileUa,
+        'Referer': 'https://www.kuaishou.com/',
+      },
+    );
+  }
+
+  static Future<ExtractedMedia> _extractKuaishouOffline(String url) async {
+    final resp = await http.get(
+      Uri.parse(url),
+      headers: {
+        'User-Agent': _mobileUa,
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+      },
+    ).timeout(const Duration(seconds: 15));
+    final resolved = resp.request?.url.toString() ?? url;
+    final html = utf8.decode(resp.bodyBytes, allowMalformed: true);
+    final parsed = parseKuaishouHtml(html, url, resolved);
+    if (parsed == null) {
+      throw Exception('快手页面触发滑块风控，建议连接已同步 Cookie 的服务端');
+    }
+    return parsed;
+  }
+
   static Future<ExtractedMedia> _extractWeiboOffline(String url) async {
-    final idMatch = RegExp(r'(?:detail|status)/(\d+)|weibo\.com/\d+/([A-Za-z0-9]+)')
-        .firstMatch(url);
+    var resolved = url;
+    final idRe = RegExp(r'(?:detail|status)/(\d+)|weibo\.com/\d+/([A-Za-z0-9]+)');
+    var idMatch = idRe.firstMatch(resolved);
+    if (idMatch == null) {
+      final r = await http
+          .get(Uri.parse(url), headers: {'User-Agent': _mobileUa})
+          .timeout(const Duration(seconds: 10));
+      resolved = r.request?.url.toString() ?? url;
+      idMatch = idRe.firstMatch(resolved);
+    }
     final id = idMatch?.group(1) ?? idMatch?.group(2);
     if (id == null) throw Exception('无法识别微博作品 ID');
 
@@ -421,34 +614,59 @@ class OfflineExtractor {
             mediaInfo['stream_url'] ??
             '')
         .toString();
-    if (!streamUrl.startsWith('http')) {
-      throw Exception('未找到微博视频直链');
+
+    final variants = <MediaVariant>[];
+    if (streamUrl.startsWith('http')) {
+      variants.add(MediaVariant(
+        id: 'off_wb_1',
+        label: '高清 MP4',
+        format: 'mp4',
+        quality: 'HD',
+        isAudioOnly: false,
+        downloadUrl: streamUrl,
+      ));
+    }
+
+    final gallery = <GalleryItem>[];
+    final pics = data['pics'] as List<dynamic>? ?? [];
+    var pIdx = 0;
+    for (final p in pics.whereType<Map<String, dynamic>>()) {
+      final large = (p['large'] as Map<String, dynamic>?)?['url']?.toString();
+      final thumb = p['url']?.toString() ?? large;
+      final dl = large ?? thumb;
+      if (dl != null && dl.startsWith('http')) {
+        pIdx++;
+        gallery.add(GalleryItem(
+          index: pIdx,
+          previewUrl: thumb ?? dl,
+          downloadUrl: dl,
+        ));
+      }
+    }
+
+    if (variants.isEmpty && gallery.isEmpty) {
+      throw Exception('未找到微博视频或图集直链');
     }
 
     final user = data['user'] as Map<String, dynamic>? ?? {};
-    final rawTitle = (data['text'] ?? '微博视频').toString().replaceAll(RegExp(r'<[^>]+>'), '');
+    final rawTitle =
+        (data['text'] ?? '微博作品').toString().replaceAll(RegExp(r'<[^>]+>'), '');
+    final cover = (pageInfo['page_pic'] as Map<String, dynamic>?)?['url']
+            ?.toString() ??
+        (gallery.isNotEmpty ? gallery.first.previewUrl : null);
     return ExtractedMedia(
       taskId: 'off_wb_$id',
       platform: 'weibo',
       platformLabel: '微博 · 离线直连',
       sourceUrl: url,
-      resolvedUrl: url,
+      resolvedUrl: resolved,
       title: rawTitle.length > 70 ? rawTitle.substring(0, 70) : rawTitle,
       author: (user['screen_name'] ?? '微博用户').toString(),
-      coverUrl: (pageInfo['page_pic'] as Map<String, dynamic>?)?['url']?.toString(),
-      mediaKind: 'video',
-      variants: [
-        MediaVariant(
-          id: 'off_wb_1',
-          label: '高清 MP4',
-          format: 'mp4',
-          quality: 'HD',
-          isAudioOnly: false,
-          downloadUrl: streamUrl,
-        )
-      ],
+      coverUrl: cover,
+      mediaKind: variants.isNotEmpty ? 'video' : 'gallery',
+      variants: variants,
       subtitles: const [],
-      gallery: const [],
+      gallery: gallery,
       extractorEngine: 'offline_dart_weibo',
       directHeaders: const {'User-Agent': _mobileUa, 'Referer': 'https://m.weibo.cn/'},
     );

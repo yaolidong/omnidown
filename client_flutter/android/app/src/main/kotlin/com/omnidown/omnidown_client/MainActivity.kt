@@ -4,16 +4,20 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -69,6 +73,19 @@ class MainActivity : FlutterActivity() {
                             mimes
                         ) { _, _ -> }
                         result.success(true)
+                    }
+                }
+                "exportToPublicMediaStore" -> {
+                    val path = call.argument<String>("path")
+                    if (path.isNullOrBlank()) {
+                        result.success(null)
+                    } else {
+                        Thread {
+                            val exported = exportFileToPublicStore(path)
+                            runOnUiThread {
+                                result.success(exported)
+                            }
+                        }.start()
                     }
                 }
                 "requestNotificationPermission" -> {
@@ -193,6 +210,102 @@ class MainActivity : FlutterActivity() {
             }
             wakeLock = null
         } catch (_: Exception) {
+        }
+    }
+
+    private fun mimeTypeForExtension(ext: String): String {
+        return when (ext.lowercase()) {
+            "mp4" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "mp3" -> "audio/mpeg"
+            "m4a", "aac" -> "audio/mp4"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "opus" -> "audio/ogg"
+            "zip" -> "application/zip"
+            "srt" -> "application/x-subrip"
+            "vtt" -> "text/vtt"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun exportFileToPublicStore(rawPath: String): String {
+        val srcFile = File(rawPath)
+        if (!srcFile.exists() || srcFile.length() <= 0L) {
+            return rawPath
+        }
+        val mime = mimeTypeForExtension(srcFile.extension)
+        val absPath = srcFile.absolutePath
+
+        // If already in public shared storage outside app-private /Android/data/, just trigger MediaScanner
+        val isAppPrivate = absPath.contains("/Android/data/") || absPath.startsWith(filesDir.parent ?: "/data/")
+        if (!isAppPrivate || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            MediaScannerConnection.scanFile(applicationContext, arrayOf(absPath), arrayOf(mime)) { _, _ -> }
+            return absPath
+        }
+
+        return try {
+            val (collection, relDir) = when {
+                mime.startsWith("video/") -> Pair(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MOVIES}/OmniDown"
+                )
+                mime.startsWith("image/") -> Pair(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_PICTURES}/OmniDown"
+                )
+                mime.startsWith("audio/") -> Pair(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MUSIC}/OmniDown"
+                )
+                else -> Pair(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_DOWNLOADS}/OmniDown"
+                )
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, srcFile.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = applicationContext.contentResolver
+            val uri = resolver.insert(collection, values)
+            if (uri == null) {
+                MediaScannerConnection.scanFile(applicationContext, arrayOf(absPath), arrayOf(mime)) { _, _ -> }
+                return absPath
+            }
+
+            var copiedOk = false
+            srcFile.inputStream().use { input ->
+                resolver.openOutputStream(uri)?.use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
+                    copiedOk = true
+                }
+            }
+
+            if (!copiedOk) {
+                resolver.delete(uri, null, null)
+                return absPath
+            }
+
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, doneValues, null, null)
+            srcFile.delete()
+            "/storage/emulated/0/$relDir/${srcFile.name}"
+        } catch (_: Exception) {
+            MediaScannerConnection.scanFile(applicationContext, arrayOf(absPath), arrayOf(mime)) { _, _ -> }
+            absPath
         }
     }
 

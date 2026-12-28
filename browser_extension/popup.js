@@ -1,4 +1,4 @@
-/* OmniDown Browser Extension Popup Controller */
+/* OmniDown Browser Extension Popup Controller (v3.1) */
 (() => {
   const DEFAULT_SERVER = "http://localhost:8080";
   const statusLine = document.getElementById("status-line");
@@ -10,10 +10,12 @@
   const btnOpenPanel = document.getElementById("btn-open-panel");
   const resultBox = document.getElementById("result-box");
   const inputServer = document.getElementById("input-server");
+  const inputApiKey = document.getElementById("input-api-key");
   const btnSaveServer = document.getElementById("btn-save-server");
 
   let activeTab = null;
   let serverUrl = DEFAULT_SERVER;
+  let apiKey = "";
 
   function esc(s) {
     return String(s || "")
@@ -23,12 +25,26 @@
       .replace(/"/g, "&quot;");
   }
 
+  function buildAuthDownloadUrl(pathOrUrl) {
+    const full = pathOrUrl.startsWith("http") ? pathOrUrl : serverUrl + pathOrUrl;
+    if (!apiKey) return full;
+    try {
+      const u = new URL(full);
+      u.searchParams.set("api_key", apiKey);
+      return u.toString();
+    } catch (_) {
+      return full;
+    }
+  }
+
   async function checkServer() {
     try {
-      const r = await fetch(`${serverUrl}/api/v1/health`);
+      const hdrs = apiKey ? { "X-OmniDown-Key": apiKey } : {};
+      const r = await fetch(`${serverUrl}/api/v1/health`, { headers: hdrs });
       const d = await r.json();
-      statusLine.textContent = `已连接 · v${d.version}`;
-      statusLine.className = "status ok";
+      const lockNote = d.auth_required ? (apiKey ? " · 已填密钥" : " · 需填密钥") : "";
+      statusLine.textContent = `已连接 · v${d.version}${lockNote}`;
+      statusLine.className = d.auth_required && !apiKey ? "status err" : "status ok";
     } catch (_) {
       statusLine.textContent = "未连接后端，请检查地址";
       statusLine.className = "status err";
@@ -40,22 +56,22 @@
     const links = [];
     (item.variants || []).forEach((v, idx) => {
       links.push(
-        `<a class="dl-link${idx === 0 ? " primary" : ""}" href="${esc(serverUrl + v.download_url)}" target="_blank">↓ ${esc(v.label)}</a>`
+        `<a class="dl-link${idx === 0 ? " primary" : ""}" href="${esc(buildAuthDownloadUrl(v.download_url))}" target="_blank">↓ ${esc(v.label)}</a>`
       );
     });
     if (item.audio_extract_url) {
       links.push(
-        `<a class="dl-link" href="${esc(serverUrl + item.audio_extract_url)}" target="_blank">♪ MP3</a>`
+        `<a class="dl-link" href="${esc(buildAuthDownloadUrl(item.audio_extract_url))}" target="_blank">♪ MP3</a>`
       );
     }
     if (item.zip_download_url) {
       links.push(
-        `<a class="dl-link primary" href="${esc(serverUrl + item.zip_download_url)}" target="_blank">打包 ZIP</a>`
+        `<a class="dl-link primary" href="${esc(buildAuthDownloadUrl(item.zip_download_url))}" target="_blank">打包 ZIP</a>`
       );
     }
     (item.subtitles || []).slice(0, 3).forEach((sub) => {
       links.push(
-        `<a class="dl-link" href="${esc(serverUrl + sub.download_url)}" target="_blank">CC ${esc(sub.label)}</a>`
+        `<a class="dl-link" href="${esc(buildAuthDownloadUrl(sub.download_url))}" target="_blank">CC ${esc(sub.label)}</a>`
       );
     });
     resultBox.innerHTML = `
@@ -104,10 +120,13 @@
   async function init() {
     const prefs = await chrome.storage.local.get({
       serverUrl: DEFAULT_SERVER,
+      apiKey: "",
       autoCookie: true,
     });
     serverUrl = String(prefs.serverUrl || DEFAULT_SERVER).replace(/\/+$/, "");
+    apiKey = String(prefs.apiKey || "").trim();
     inputServer.value = serverUrl;
+    if (inputApiKey) inputApiKey.value = apiKey;
     chkAutoCookie.checked = Boolean(prefs.autoCookie);
 
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -130,8 +149,10 @@
 
   btnSaveServer.addEventListener("click", async () => {
     const v = (inputServer.value || "").trim().replace(/\/+$/, "") || DEFAULT_SERVER;
+    const k = inputApiKey ? (inputApiKey.value || "").trim() : "";
     serverUrl = v;
-    await chrome.storage.local.set({ serverUrl: v });
+    apiKey = k;
+    await chrome.storage.local.set({ serverUrl: v, apiKey: k });
     await checkServer();
   });
 
@@ -184,9 +205,11 @@
       const ckRes = await new Promise((resolve) =>
         chrome.runtime.sendMessage({ type: "OMNIDOWN_CAPTURE_COOKIES", url: activeTab.url }, resolve)
       );
+      const hdrs = { "Content-Type": "application/json" };
+      if (apiKey) hdrs["X-OmniDown-Key"] = apiKey;
       const resp = await fetch(`${serverUrl}/api/v1/uge/import`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: hdrs,
         body: JSON.stringify({
           page_url: payload.pageUrl,
           title: payload.title,

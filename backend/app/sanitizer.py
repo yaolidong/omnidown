@@ -85,6 +85,17 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
+import threading
+import time
+from typing import Any
+
+import httpx
+
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_OK_CACHE: dict[tuple[str, int], float] = {}
+_DNS_CACHE_TTL = 120.0
+
+
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     """SSRF guard: allow only public HTTP/HTTPS URLs."""
     parsed = urlparse(url)
@@ -95,8 +106,11 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
         raise ValueError("URL is missing a hostname")
 
     host_lower = host.lower().strip("[]")
-    if host_lower in ("localhost", "localhost.localdomain") or host_lower.endswith(".local"):
-        raise ValueError("Localhost URLs are not permitted")
+    if (
+        host_lower in ("localhost", "localhost.localdomain")
+        or host_lower.endswith((".local", ".internal", ".localhost"))
+    ):
+        raise ValueError("Localhost or internal URLs are not permitted")
 
     # Literal IP check (skip cleanly if host_lower is a domain name)
     literal_ip = None
@@ -111,8 +125,16 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
         return url
 
     if resolve_dns:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        cache_key = (host_lower, port)
+        now = time.monotonic()
+        with _DNS_CACHE_LOCK:
+            exp = _DNS_OK_CACHE.get(cache_key)
+            if exp is not None and now < exp:
+                return url
+
         try:
-            infos = socket.getaddrinfo(host_lower, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host_lower, port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
             raise ValueError(f"Unable to resolve host: {host_lower}") from exc
         if not infos:
@@ -121,7 +143,28 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
             sockaddr = info[4]
             if sockaddr and _is_forbidden_ip(sockaddr[0]):
                 raise ValueError(f"Host resolves to private/reserved IP: {sockaddr[0]}")
+
+        with _DNS_CACHE_LOCK:
+            if len(_DNS_OK_CACHE) > 2048:
+                _DNS_OK_CACHE.clear()
+            _DNS_OK_CACHE[cache_key] = now + _DNS_CACHE_TTL
     return url
+
+
+async def _ssrf_request_event_hook(request: httpx.Request) -> None:
+    """Validate every outbound httpx request AND every 30x redirect target before connecting."""
+    validate_public_url(str(request.url))
+
+
+def build_safe_async_client(**kwargs: Any) -> httpx.AsyncClient:
+    """Create an httpx.AsyncClient with redirect-hop SSRF protection pre-installed."""
+    hooks = dict(kwargs.pop("event_hooks", None) or {})
+    req_hooks = list(hooks.get("request") or [])
+    req_hooks.insert(0, _ssrf_request_event_hook)
+    hooks["request"] = req_hooks
+    kwargs.setdefault("follow_redirects", True)
+    return httpx.AsyncClient(event_hooks=hooks, **kwargs)
+
 
 
 def sanitize_filename(name: str, max_len: int = 80) -> str:

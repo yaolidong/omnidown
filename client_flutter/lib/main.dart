@@ -725,11 +725,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }).catchError((_) {});
   }
 
-  void _scanAndroidGallery(String savedPath) {
-    if (!_isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) return;
-    _mediaChannel
-        .invokeMethod('scanMediaFile', {'path': savedPath})
-        .catchError((_) {});
+  Future<String> _exportAndScanAndroidMedia(String savedPath) async {
+    if (!_isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) {
+      return savedPath;
+    }
+    try {
+      final exported = await _mediaChannel.invokeMethod<String>(
+        'exportToPublicMediaStore',
+        {'path': savedPath},
+      );
+      if (exported != null && exported.trim().isNotEmpty) {
+        return exported;
+      }
+    } catch (_) {
+      _mediaChannel
+          .invokeMethod('scanMediaFile', {'path': savedPath})
+          .catchError((_) {});
+    }
+    return savedPath;
   }
 
   Future<void> _executeDownload(
@@ -762,7 +775,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     var lastNotifMs = 0;
     try {
-      final saved = await _api.downloadToDevice(
+      final rawSaved = await _api.downloadToDevice(
         relativeOrFullUrl: relativeUrl,
         relativeTargetPath: relativePath,
         cancelToken: token,
@@ -784,8 +797,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
         },
       );
-      _scanAndroidGallery(saved);
-      _notifyAndroidProgress('下载完成：${item.title}', '已写入下载目录与系统相册', 100, false);
+      final saved = await _exportAndScanAndroidMedia(rawSaved);
+      _notifyAndroidProgress('下载完成：${item.title}', '已写入公共媒体库与系统相册', 100, false);
       if (!mounted) return;
       setState(() {
         item.isDownloading = false;
@@ -793,7 +806,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         item.isCompleted = true;
         item.progress = 1;
         item.savedPath = saved;
-        item.statusText = _isAndroid ? '已保存并刷新至系统相册：$saved' : '已保存：$saved';
+        item.statusText = _isAndroid ? '已保存至系统公共相册/媒体库：$saved' : '已保存：$saved';
       });
       await _persistHistory();
       _showSnack('下载完成：$saved');

@@ -36,7 +36,7 @@ from app.models import (
     TranscodeJobCreateRequest,
     TranscodeJobStatus,
 )
-from app.sanitizer import sanitize_filename, validate_public_url
+from app.sanitizer import build_safe_async_client, sanitize_filename, validate_public_url
 from app.sponsorblock import compute_keep_intervals
 from app.storage import (
     enforce_temp_cache_quota,
@@ -52,6 +52,9 @@ router = APIRouter(prefix="/api/v1", tags=["stream"])
 
 _MAX_ENTRIES = 3000
 _TTL_SECONDS = 14400  # 4 hours
+_FFMPEG_JOB_SEM = asyncio.Semaphore(
+    max(1, min(8, int(os.environ.get("OMNIDOWN_FFMPEG_CONCURRENCY", "2") or "2")))
+)
 
 
 @dataclass
@@ -310,7 +313,15 @@ def _content_disposition(filename: str) -> str:
 
 
 def _ffmpeg_headers_arg(headers: dict[str, str]) -> str:
-    return "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k.lower() != "host")
+    lines: list[str] = []
+    for k, v in headers.items():
+        if k.lower() == "host":
+            continue
+        clean_k = re.sub(r"[\r\n:]+", "", str(k)).strip()
+        clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
+        if clean_k and clean_v:
+            lines.append(f"{clean_k}: {clean_v}\r\n")
+    return "".join(lines)
 
 
 def _cleanup_dir(path: str) -> None:
@@ -371,11 +382,21 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
     if not entry:
         raise HTTPException(status_code=404, detail="Thumbnail token expired or not found")
     if entry.target_url.startswith("localfile://"):
-        local_path = entry.target_url[len("localfile://") :]
-        if not os.path.exists(local_path):
+        raw_local = entry.target_url[len("localfile://") :]
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        try:
+            resolved_local = Path(raw_local).resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="Invalid preview path") from exc
+        if (
+            not resolved_local.is_relative_to(tmp_root)
+            or "uge_shot" not in resolved_local.name
+            or resolved_local.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp")
+            or not resolved_local.is_file()
+        ):
             raise HTTPException(status_code=404, detail="Preview screenshot expired")
         return FileResponse(
-            path=local_path,
+            path=str(resolved_local),
             media_type="image/jpeg",
             headers={"Cache-Control": "public, max-age=1800"},
         )
@@ -384,10 +405,10 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+    async with build_safe_async_client(timeout=15.0) as client:
         try:
             resp = await client.get(entry.target_url, headers=entry.headers)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=f"Thumbnail fetch failed: {exc}") from exc
 
     if resp.status_code >= 400:
@@ -406,7 +427,7 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
 
 async def _fetch_subtitle_srt_text(sub_entry: ProxyEntry) -> str:
     validate_public_url(sub_entry.target_url)
-    async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+    async with build_safe_async_client(timeout=20.0) as client:
         resp = await client.get(sub_entry.target_url, headers=sub_entry.headers)
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail="Upstream rejected subtitle")
@@ -427,10 +448,10 @@ async def download_subtitle(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+    async with build_safe_async_client(timeout=20.0) as client:
         try:
             resp = await client.get(entry.target_url, headers=entry.headers)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=f"Subtitle fetch failed: {exc}") from exc
 
     if resp.status_code >= 400:
@@ -620,14 +641,13 @@ async def proxy_stream(
     if range_header:
         req_headers["Range"] = range_header
 
-    client = httpx.AsyncClient(
-        follow_redirects=True,
+    client = build_safe_async_client(
         timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
     )
     try:
         upstream_req = client.build_request("GET", entry.target_url, headers=req_headers)
         upstream_resp = await client.send(upstream_req, stream=True)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"Upstream connection error: {exc}") from exc
 
@@ -670,7 +690,7 @@ async def _fetch_cover_jpeg(cover_url: str | None, headers: dict[str, str], tmp_
         return None
     try:
         validate_public_url(cover_url)
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+        async with build_safe_async_client(timeout=10.0) as client:
             resp = await client.get(cover_url, headers=headers)
             if resp.status_code >= 400 or not resp.content:
                 return None
@@ -680,6 +700,17 @@ async def _fetch_cover_jpeg(cover_url: str | None, headers: dict[str, str], tmp_
         return cover_path
     except Exception:
         return None
+
+
+def _input_seek_args(start_sec: float | None, end_sec: float | None) -> list[str]:
+    """Build synchronized FFmpeg input seek flags (-ss / -t) safe for multi-input DASH muxing."""
+    args: list[str] = []
+    st = start_sec if (start_sec is not None and start_sec > 0) else 0.0
+    if st > 0:
+        args += ["-ss", f"{st:.3f}"]
+    if end_sec is not None and end_sec > st:
+        args += ["-t", f"{(end_sec - st):.3f}"]
+    return args
 
 
 def _build_audio_ffmpeg_cmd(
@@ -699,10 +730,7 @@ def _build_audio_ffmpeg_cmd(
     cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
     if with_progress:
         cmd += ["-progress", "pipe:1", "-nostats"]
-    if start_sec is not None and start_sec > 0:
-        cmd += ["-ss", f"{start_sec:.3f}"]
-    if end_sec is not None and end_sec > 0:
-        cmd += ["-to", f"{end_sec:.3f}"]
+    cmd += _input_seek_args(start_sec, end_sec)
     if hdr and input_target.startswith(("http://", "https://")):
         cmd += ["-headers", hdr]
     cmd += ["-i", input_target]
@@ -784,6 +812,10 @@ async def _build_audio_file(
     ffmpeg_bin = resolve_ffmpeg()
     if not ffmpeg_bin:
         raise HTTPException(status_code=503, detail="ffmpeg is not installed on the server")
+    audio_source = entry.audio_url_for_mux or entry.target_url
+    if entry.audio_url_for_mux and entry.audio_url_for_mux.startswith(("http://", "https://")):
+        validate_public_url(entry.audio_url_for_mux)
+
     out_path = os.path.join(tmp_dir, out_name)
     cover_path = (
         await _fetch_cover_jpeg(entry.cover_target_url, entry.headers, tmp_dir)
@@ -797,7 +829,7 @@ async def _build_audio_file(
 
     cmd = _build_audio_ffmpeg_cmd(
         ffmpeg_bin,
-        input_target=entry.target_url,
+        input_target=audio_source,
         hdr=hdr,
         audio_fmt=audio_fmt,
         out_path=out_path,
@@ -813,7 +845,7 @@ async def _build_audio_file(
     if proc.returncode != 0 and cover_path:
         cmd_nocover = _build_audio_ffmpeg_cmd(
             ffmpeg_bin,
-            input_target=entry.target_url,
+            input_target=audio_source,
             hdr=hdr,
             audio_fmt=audio_fmt,
             out_path=out_path,
@@ -995,266 +1027,283 @@ async def _run_async_ffmpeg_job(
         job.error = "ffmpeg is not installed"
         return
 
-    tmp_dir = tempfile.mkdtemp(prefix="omnidown_job_")
-    job.tmp_dir = tmp_dir
-    job.status = "running"
-    hdr = _ffmpeg_headers_arg(entry.headers)
-    mode = req.mode
-    out_path = os.path.join(tmp_dir, job.filename)
+    job.stage = "排队等待转码槽位…"
+    async with _FFMPEG_JOB_SEM:
+        tmp_dir = tempfile.mkdtemp(prefix="omnidown_job_")
+        job.tmp_dir = tmp_dir
+        job.status = "running"
+        hdr = _ffmpeg_headers_arg(entry.headers)
+        mode = req.mode
+        out_path = os.path.join(tmp_dir, job.filename)
 
-    effective_duration = entry.duration_seconds or 0.0
-    if start_sec is not None or end_sec is not None:
-        s0 = start_sec or 0.0
-        s1 = end_sec if (end_sec is not None and end_sec > s0) else max(s0 + 10.0, effective_duration)
-        effective_duration = max(1.0, s1 - s0)
-    total_us = int(effective_duration * 1_000_000)
+        effective_duration = entry.duration_seconds or 0.0
+        if start_sec is not None or end_sec is not None:
+            s0 = start_sec or 0.0
+            s1 = end_sec if (end_sec is not None and end_sec > s0) else max(s0 + 10.0, effective_duration)
+            effective_duration = max(1.0, s1 - s0)
+        total_us = int(effective_duration * 1_000_000)
 
-    try:
-        input_target = entry.target_url
-        audio_mux_target = entry.audio_url_for_mux
-        is_clip = start_sec is not None or end_sec is not None
-        is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
+        try:
+            input_target = entry.target_url
+            audio_mux_target = entry.audio_url_for_mux
+            if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
+                validate_public_url(audio_mux_target)
 
-        # High-speed pre-fetch (Aria2 multi-connection or concurrent HLS) for full-stream jobs
-        if not is_clip and req.use_aria2:
-            if is_hls and not audio_mux_target:
-                job.stage = "HLS 多协程并发拉取分片…"
-                joined = await concurrent_hls_prefetch_ts(
-                    entry.target_url,
-                    entry.headers,
-                    tmp_dir,
-                    on_segment_progress=lambda done, tot: setattr(
-                        job, "progress_pct", max(1, min(45, int((done / max(1, tot)) * 45)))
-                    ),
-                )
-                if joined:
-                    input_target = joined
-            elif input_target.startswith(("http://", "https://")):
-                job.stage = "Aria2 多线程高速预拉流…"
-                local_in = await aria2_prefetch_file(
-                    input_target, entry.headers, tmp_dir, "prefetch_video.bin"
-                )
-                if local_in:
-                    input_target = local_in
-                    job.progress_pct = 35
-                if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
-                    validate_public_url(audio_mux_target)
+            is_clip = start_sec is not None or end_sec is not None
+            is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
+            is_audio_mode = mode in _AUDIO_FORMAT_META
+
+            # High-speed pre-fetch (Aria2 multi-connection or concurrent HLS) for full-stream jobs
+            if not is_clip and req.use_aria2:
+                if is_audio_mode and audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
+                    job.stage = "Aria2 多线程高速预拉纯音频流…"
                     local_aud = await aria2_prefetch_file(
                         audio_mux_target, entry.headers, tmp_dir, "prefetch_audio.bin"
                     )
                     if local_aud:
                         audio_mux_target = local_aud
-
-        if mode in _AUDIO_FORMAT_META:
-            audio_fmt: AudioFormatType = mode  # type: ignore[assignment]
-            _, mtype = _AUDIO_FORMAT_META[audio_fmt]
-            job.media_type = mtype
-            job.stage = f"提取 {audio_fmt.upper()} 音频并写入元数据封面…"
-            cover_path = (
-                await _fetch_cover_jpeg(entry.cover_target_url, entry.headers, tmp_dir)
-                if audio_fmt in ("mp3", "m4a", "flac")
-                else None
-            )
-            cmd = _build_audio_ffmpeg_cmd(
-                ffmpeg_bin,
-                input_target=input_target,
-                hdr=hdr,
-                audio_fmt=audio_fmt,
-                out_path=out_path,
-                title_tag=entry.meta_title or Path(entry.filename).stem,
-                author_tag=entry.meta_author or "OmniDown",
-                cover_path=cover_path,
-                start_sec=start_sec,
-                end_sec=end_sec,
-                with_progress=True,
-            )
-        elif mode == "gif":
-            job.media_type = "image/gif"
-            job.stage = "生成调色板并渲染高清真 GIF…"
-            cmd = _build_gif_ffmpeg_cmd(
-                ffmpeg_bin,
-                input_target=input_target,
-                hdr=hdr,
-                out_path=out_path,
-                start_sec=start_sec,
-                end_sec=end_sec,
-                with_progress=True,
-            )
-        else:
-            # Video MP4 modes: h264_mp4 | mux_mp4 | mute_mp4
-            job.media_type = "video/mp4"
-            sub_srt_path: str | None = None
-            sub_lang = "und"
-            if req.subtitle_token:
-                sub_entry = store.get(req.subtitle_token)
-                if sub_entry:
-                    job.stage = "下载并转换内封软字幕…"
-                    srt_content = await _fetch_subtitle_srt_text(sub_entry)
-                    if srt_content.strip():
-                        sub_srt_path = os.path.join(tmp_dir, "embed_sub.srt")
-                        Path(sub_srt_path).write_text(srt_content, encoding="utf-8")
-                        sub_lang = (sub_entry.subtitle_lang or "chi")[:3]
-
-            vcodec, has_audio = await _probe_streams_info(input_target, entry.headers)
-            mute_video = mode == "mute_mp4"
-
-            # SponsorBlock multi-interval cut calculation
-            keep_intervals: list[tuple[float, float]] | None = None
-            if req.remove_sponsor and req.sponsor_segments and (entry.duration_seconds or end_sec):
-                dur_bound = entry.duration_seconds or (end_sec or 3600.0)
-                intervals = compute_keep_intervals(
-                    dur_bound, req.sponsor_segments, clip_start=start_sec, clip_end=end_sec
-                )
-                if len(intervals) > 1:
-                    keep_intervals = intervals
-                elif len(intervals) == 1:
-                    start_sec, end_sec = intervals[0]
-
-            need_reencode = (
-                (mode == "h264_mp4" and vcodec not in ("h264", "avc1"))
-                or keep_intervals is not None
-            )
-
-            cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
-
-            if keep_intervals is None:
-                if start_sec is not None and start_sec > 0:
-                    cmd += ["-ss", f"{start_sec:.3f}"]
-                if end_sec is not None and end_sec > 0:
-                    cmd += ["-to", f"{end_sec:.3f}"]
-
-            if hdr and input_target.startswith(("http://", "https://")):
-                cmd += ["-headers", hdr]
-            cmd += ["-i", input_target]
-
-            next_input_idx = 1
-            audio_input_idx = 0
-            if audio_mux_target and not mute_video:
-                if audio_mux_target.startswith(("http://", "https://")):
-                    validate_public_url(audio_mux_target)
-                    if hdr:
-                        cmd += ["-headers", hdr]
-                cmd += ["-i", audio_mux_target]
-                audio_input_idx = next_input_idx
-                next_input_idx += 1
-                has_audio = True
-
-            sub_input_idx: int | None = None
-            if sub_srt_path:
-                if keep_intervals is None and start_sec is not None and start_sec > 0:
-                    cmd += ["-ss", f"{start_sec:.3f}"]
-                cmd += ["-i", sub_srt_path]
-                sub_input_idx = next_input_idx
-                next_input_idx += 1
-
-            if keep_intervals is not None:
-                job.stage = f"SponsorBlock 智能剪除广告段（保留 {len(keep_intervals)} 段正片）…"
-                n_seg = len(keep_intervals)
-                f_parts: list[str] = []
-                concat_ins: list[str] = []
-                use_aud = has_audio and not mute_video
-                for idx, (kst, ked) in enumerate(keep_intervals):
-                    f_parts.append(
-                        f"[0:v:0]trim=start={kst}:end={ked},setpts=PTS-STARTPTS[v{idx}]"
+                        job.progress_pct = 35
+                elif is_hls and not audio_mux_target:
+                    job.stage = "HLS 多协程并发拉取分片…"
+                    joined = await concurrent_hls_prefetch_ts(
+                        entry.target_url,
+                        entry.headers,
+                        tmp_dir,
+                        on_segment_progress=lambda done, tot: setattr(
+                            job, "progress_pct", max(1, min(45, int((done / max(1, tot)) * 45)))
+                        ),
                     )
-                    if use_aud:
-                        f_parts.append(
-                            f"[{audio_input_idx}:a:0]atrim=start={kst}:end={ked},asetpts=PTS-STARTPTS[a{idx}]"
+                    if joined:
+                        input_target = joined
+                elif input_target.startswith(("http://", "https://")):
+                    job.stage = "Aria2 多线程高速预拉流…"
+                    local_in = await aria2_prefetch_file(
+                        input_target, entry.headers, tmp_dir, "prefetch_video.bin"
+                    )
+                    if local_in:
+                        input_target = local_in
+                        job.progress_pct = 35
+                    if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
+                        local_aud = await aria2_prefetch_file(
+                            audio_mux_target, entry.headers, tmp_dir, "prefetch_audio.bin"
                         )
-                        concat_ins.append(f"[v{idx}][a{idx}]")
+                        if local_aud:
+                            audio_mux_target = local_aud
+
+            if is_audio_mode:
+                audio_fmt: AudioFormatType = mode  # type: ignore[assignment]
+                _, mtype = _AUDIO_FORMAT_META[audio_fmt]
+                job.media_type = mtype
+                job.stage = f"提取 {audio_fmt.upper()} 音频并写入元数据封面…"
+                cover_path = (
+                    await _fetch_cover_jpeg(entry.cover_target_url, entry.headers, tmp_dir)
+                    if audio_fmt in ("mp3", "m4a", "flac")
+                    else None
+                )
+                audio_source = audio_mux_target or input_target
+                cmd = _build_audio_ffmpeg_cmd(
+                    ffmpeg_bin,
+                    input_target=audio_source,
+                    hdr=hdr,
+                    audio_fmt=audio_fmt,
+                    out_path=out_path,
+                    title_tag=entry.meta_title or Path(entry.filename).stem,
+                    author_tag=entry.meta_author or "OmniDown",
+                    cover_path=cover_path,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    with_progress=True,
+                )
+            elif mode == "gif":
+                job.media_type = "image/gif"
+                job.stage = "生成调色板并渲染高清真 GIF…"
+                cmd = _build_gif_ffmpeg_cmd(
+                    ffmpeg_bin,
+                    input_target=input_target,
+                    hdr=hdr,
+                    out_path=out_path,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    with_progress=True,
+                )
+            else:
+                # Video MP4 modes: h264_mp4 | mux_mp4 | mute_mp4
+                job.media_type = "video/mp4"
+                sub_srt_path: str | None = None
+                sub_lang = "und"
+                if req.subtitle_token:
+                    sub_entry = store.get(req.subtitle_token)
+                    if sub_entry:
+                        job.stage = "下载并转换内封软字幕…"
+                        srt_content = await _fetch_subtitle_srt_text(sub_entry)
+                        if srt_content.strip():
+                            sub_srt_path = os.path.join(tmp_dir, "embed_sub.srt")
+                            Path(sub_srt_path).write_text(srt_content, encoding="utf-8")
+                            sub_lang = (sub_entry.subtitle_lang or "chi")[:3]
+
+                vcodec, has_audio = await _probe_streams_info(input_target, entry.headers)
+                mute_video = mode == "mute_mp4"
+
+                # SponsorBlock multi-interval cut calculation
+                keep_intervals: list[tuple[float, float]] | None = None
+                if req.remove_sponsor and req.sponsor_segments and (entry.duration_seconds or end_sec):
+                    dur_bound = entry.duration_seconds or (end_sec or 3600.0)
+                    intervals = compute_keep_intervals(
+                        dur_bound, req.sponsor_segments, clip_start=start_sec, clip_end=end_sec
+                    )
+                    if len(intervals) > 1:
+                        keep_intervals = intervals
+                    elif len(intervals) == 1:
+                        start_sec, end_sec = intervals[0]
+
+                need_reencode = (
+                    (mode == "h264_mp4" and vcodec not in ("h264", "avc1"))
+                    or keep_intervals is not None
+                )
+
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-progress",
+                    "pipe:1",
+                    "-nostats",
+                ]
+                seek_flags = _input_seek_args(start_sec, end_sec) if keep_intervals is None else []
+
+                cmd += seek_flags
+                if hdr and input_target.startswith(("http://", "https://")):
+                    cmd += ["-headers", hdr]
+                cmd += ["-i", input_target]
+
+                next_input_idx = 1
+                audio_input_idx = 0
+                if audio_mux_target and not mute_video:
+                    cmd += seek_flags
+                    if audio_mux_target.startswith(("http://", "https://")) and hdr:
+                        cmd += ["-headers", hdr]
+                    cmd += ["-i", audio_mux_target]
+                    audio_input_idx = next_input_idx
+                    next_input_idx += 1
+                    has_audio = True
+
+                sub_input_idx: int | None = None
+                if sub_srt_path:
+                    cmd += seek_flags
+                    cmd += ["-i", sub_srt_path]
+                    sub_input_idx = next_input_idx
+                    next_input_idx += 1
+
+                if keep_intervals is not None:
+                    job.stage = f"SponsorBlock 智能剪除广告段（保留 {len(keep_intervals)} 段正片）…"
+                    n_seg = len(keep_intervals)
+                    f_parts: list[str] = []
+                    concat_ins: list[str] = []
+                    use_aud = has_audio and not mute_video
+                    for idx, (kst, ked) in enumerate(keep_intervals):
+                        f_parts.append(
+                            f"[0:v:0]trim=start={kst}:end={ked},setpts=PTS-STARTPTS[v{idx}]"
+                        )
+                        if use_aud:
+                            f_parts.append(
+                                f"[{audio_input_idx}:a:0]atrim=start={kst}:end={ked},asetpts=PTS-STARTPTS[a{idx}]"
+                            )
+                            concat_ins.append(f"[v{idx}][a{idx}]")
+                        else:
+                            concat_ins.append(f"[v{idx}]")
+
+                    if use_aud:
+                        f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=1[outv][outa]")
+                        cmd += ["-filter_complex", ";".join(f_parts), "-map", "[outv]", "-map", "[outa]"]
                     else:
-                        concat_ins.append(f"[v{idx}]")
-
-                if use_aud:
-                    f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=1[outv][outa]")
-                    cmd += ["-filter_complex", ";".join(f_parts), "-map", "[outv]", "-map", "[outa]"]
+                        f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=0[outv]")
+                        cmd += ["-filter_complex", ";".join(f_parts), "-map", "[outv]"]
                 else:
-                    f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=0[outv]")
-                    cmd += ["-filter_complex", ";".join(f_parts), "-map", "[outv]"]
-            else:
-                cmd += ["-map", "0:v:0"]
-                if mute_video:
-                    job.stage = "导出无声纯画面视频流…"
-                    cmd += ["-an"]
-                elif audio_mux_target:
-                    job.stage = "合并高清音视频流…"
-                    cmd += ["-map", f"{audio_input_idx}:a:0"]
-                elif has_audio:
-                    cmd += ["-map", "0:a:0?"]
+                    cmd += ["-map", "0:v:0"]
+                    if mute_video:
+                        job.stage = "导出无声纯画面视频流…"
+                        cmd += ["-an"]
+                    elif audio_mux_target:
+                        job.stage = "合并高清音视频流…"
+                        cmd += ["-map", f"{audio_input_idx}:a:0"]
+                    elif has_audio:
+                        cmd += ["-map", "0:a:0?"]
 
-            if sub_input_idx is not None:
-                cmd += [
-                    "-map",
-                    f"{sub_input_idx}:0",
-                    "-c:s",
-                    "mov_text",
-                    "-metadata:s:s:0",
-                    f"language={sub_lang}",
-                ]
+                if sub_input_idx is not None:
+                    cmd += [
+                        "-map",
+                        f"{sub_input_idx}:0",
+                        "-c:s",
+                        "mov_text",
+                        "-metadata:s:s:0",
+                        f"language={sub_lang}",
+                    ]
 
-            if need_reencode:
-                if not keep_intervals:
-                    job.stage = "转换为兼容 H.264 编码…"
-                cmd += [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "22",
-                    "-pix_fmt",
-                    "yuv420p",
-                ]
-                if not mute_video and has_audio:
-                    cmd += ["-c:a", "aac", "-b:a", "192k"]
-                cmd += ["-movflags", "+faststart", out_path]
-            else:
-                if not job.stage or job.stage.startswith(("排队", "Aria2", "HLS")):
-                    job.stage = "高速无损封装 MP4…"
-                cmd += ["-c:v", "copy"]
-                if not mute_video and has_audio:
-                    cmd += ["-c:a", "copy"]
-                cmd += ["-movflags", "+faststart", out_path]
+                if need_reencode:
+                    if not keep_intervals:
+                        job.stage = "转换为兼容 H.264 编码…"
+                    cmd += [
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "22",
+                        "-pix_fmt",
+                        "yuv420p",
+                    ]
+                    if not mute_video and has_audio:
+                        cmd += ["-c:a", "aac", "-b:a", "192k"]
+                    cmd += ["-movflags", "+faststart", out_path]
+                else:
+                    if not job.stage or job.stage.startswith(("排队", "Aria2", "HLS")):
+                        job.stage = "高速无损封装 MP4…"
+                    cmd += ["-c:v", "copy"]
+                    if not mute_video and has_audio:
+                        cmd += ["-c:a", "copy"]
+                    cmd += ["-movflags", "+faststart", out_path]
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert proc.stdout is not None
-        while True:
-            line_bytes = await proc.stdout.readline()
-            if not line_bytes:
-                break
-            line = line_bytes.decode("utf-8", errors="ignore").strip()
-            if line.startswith("out_time_us=") and total_us > 0:
-                try:
-                    cur_us = int(line.split("=", 1)[1])
-                    job.progress_pct = max(job.progress_pct, min(99, int((cur_us / total_us) * 100)))
-                except ValueError:
-                    pass
-            elif line == "progress=end":
-                job.progress_pct = 99
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert proc.stdout is not None
+            while True:
+                line_bytes = await proc.stdout.readline()
+                if not line_bytes:
+                    break
+                line = line_bytes.decode("utf-8", errors="ignore").strip()
+                if line.startswith("out_time_us=") and total_us > 0:
+                    try:
+                        cur_us = int(line.split("=", 1)[1])
+                        job.progress_pct = max(job.progress_pct, min(99, int((cur_us / total_us) * 100)))
+                    except ValueError:
+                        pass
+                elif line == "progress=end":
+                    job.progress_pct = 99
 
-        stderr_data = await proc.stderr.read() if proc.stderr else b""
-        rc = await proc.wait()
-        if rc != 0 or not os.path.exists(out_path):
+            stderr_data = await proc.stderr.read() if proc.stderr else b""
+            rc = await proc.wait()
+            if rc != 0 or not os.path.exists(out_path):
+                job.status = "failed"
+                job.error = stderr_data.decode("utf-8", errors="ignore")[:400] or f"FFmpeg exited {rc}"
+                _cleanup_dir(tmp_dir)
+                job.tmp_dir = None
+                return
+
+            _record_entry_archived(entry)
+            job.out_path = out_path
+            job.progress_pct = 100
+            job.stage = "处理完成"
+            job.status = "completed"
+        except Exception as exc:
             job.status = "failed"
-            job.error = stderr_data.decode("utf-8", errors="ignore")[:400] or f"FFmpeg exited {rc}"
+            job.error = str(exc)
             _cleanup_dir(tmp_dir)
             job.tmp_dir = None
-            return
-
-        _record_entry_archived(entry)
-        job.out_path = out_path
-        job.progress_pct = 100
-        job.stage = "处理完成"
-        job.status = "completed"
-    except Exception as exc:
-        job.status = "failed"
-        job.error = str(exc)
-        _cleanup_dir(tmp_dir)
-        job.tmp_dir = None
 
 
 def _job_ext_for_mode(mode: str) -> str:
@@ -1384,12 +1433,12 @@ async def download_gallery_zip(
         except ValueError:
             return None
         async with sem:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+            async with build_safe_async_client(timeout=30.0) as client:
                 try:
                     r = await client.get(entry.target_url, headers=entry.headers)
                     if r.status_code < 400 and r.content:
                         return r.content, _guess_ext(r.headers.get("content-type", ""), default_ext)
-                except httpx.HTTPError:
+                except (httpx.HTTPError, ValueError):
                     return None
         return None
 

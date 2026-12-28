@@ -58,15 +58,20 @@ def _write_raw(data: dict[str, str]) -> None:
         raise
 
 
+def _clean_cookie_str(raw: str) -> str:
+    return raw.replace("\r", "").replace("\n", "").replace("\t", " ").strip()
+
+
 def get_cookie(platform: PlatformType, overrides: dict[str, str] | None = None) -> str | None:
     if overrides and overrides.get(platform, "").strip():
-        return overrides[platform].strip()
+        return _clean_cookie_str(overrides[platform])
     with _LOCK:
-        return _read_raw().get(platform)
+        val = _read_raw().get(platform)
+        return _clean_cookie_str(val) if val else None
 
 
 def set_cookie(platform: PlatformType, cookie: str) -> None:
-    cleaned = cookie.strip()
+    cleaned = _clean_cookie_str(cookie)
     with _LOCK:
         data = _read_raw()
         if cleaned:
@@ -107,7 +112,8 @@ def write_netscape_cookie_tempfile(cookie_header: str, domain: str) -> str:
     """Convert a Cookie header string into a temporary Netscape cookies.txt file for yt-dlp."""
     fd, path = tempfile.mkstemp(prefix="omnidown_ck_", suffix=".txt")
     lines = ["# Netscape HTTP Cookie File\n"]
-    for part in cookie_header.split(";"):
+    clean_domain = _clean_cookie_str(domain).replace(" ", "")
+    for part in _clean_cookie_str(cookie_header).split(";"):
         part = part.strip()
         if "=" not in part:
             continue
@@ -116,12 +122,15 @@ def write_netscape_cookie_tempfile(cookie_header: str, domain: str) -> str:
         v = v.strip()
         if not k:
             continue
-        d = domain if domain.startswith(".") else f".{domain}"
+        d = clean_domain if clean_domain.startswith(".") else f".{clean_domain}"
         lines.append(f"{d}\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n")
     try:
         os.write(fd, "".join(lines).encode("utf-8"))
         os.close(fd)
-        os.chmod(path, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
         return path
     except Exception:
         try:

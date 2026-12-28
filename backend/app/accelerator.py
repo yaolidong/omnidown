@@ -8,7 +8,7 @@ from urllib.parse import urljoin
 import httpx
 
 from app.binaries import resolve_aria2c
-from app.sanitizer import validate_public_url
+from app.sanitizer import build_safe_async_client, validate_public_url
 
 _TIME_TOKEN_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$")
 
@@ -116,7 +116,7 @@ async def concurrent_hls_prefetch_ts(
     validate_public_url(m3u8_url)
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+        async with build_safe_async_client(timeout=20.0) as client:
             resp = await client.get(m3u8_url, headers=headers)
             if resp.status_code >= 400:
                 return None
@@ -137,11 +137,11 @@ async def concurrent_hls_prefetch_ts(
                     m = re.search(r'URI="([^"]+)"', line)
                     if m:
                         u = urljoin(base_url, m.group(1))
-                        validate_public_url(u, resolve_dns=False)
+                        validate_public_url(u)
                         init_map_url = u
                 elif not line.startswith("#"):
                     u = urljoin(base_url, line)
-                    validate_public_url(u, resolve_dns=False)
+                    validate_public_url(u)
                     seg_urls.append(u)
 
             if not seg_urls or len(seg_urls) > 350:

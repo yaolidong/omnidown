@@ -1118,6 +1118,23 @@
           const modeVal = card.querySelector(".studio-mode")?.value || "h264_mp4";
           const subTok = card.querySelector(".studio-sub")?.value || "";
           const rmSb = Boolean(card.querySelector(".studio-sb")?.checked);
+
+          const parseTimeSec = (t) => {
+            if (!t) return null;
+            if (!/^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$/.test(t)) return NaN;
+            return t.split(":").reduce((acc, part) => acc * 60 + Number(part), 0);
+          };
+          const stSec = parseTimeSec(stVal);
+          const edSec = parseTimeSec(edVal);
+          if (Number.isNaN(stSec) || Number.isNaN(edSec)) {
+            toast("时间格式无效，请使用 MM:SS 或 HH:MM:SS（如 00:10 ~ 00:35）", "error");
+            return;
+          }
+          if (stSec !== null && edSec !== null && edSec <= stSec) {
+            toast("截取结束时间必须大于开始时间", "error");
+            return;
+          }
+
           item._clipStart = stVal;
           item._clipEnd = edVal;
 
@@ -1167,6 +1184,7 @@
       const flags = [`yt-dlp ${data.yt_dlp_version}`];
       if (data.ffmpeg_available) flags.push("FFmpeg");
       if (data.aria2_available) flags.push("Aria2");
+      if (data.auth_required) flags.push("密钥保护");
       engineStatus.textContent = `引擎就绪 v${data.version} · ${flags.join(" · ")}`;
     } catch (_) {
       engineStatus.textContent = "解析引擎离线";
@@ -1187,7 +1205,7 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.0)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.1)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>

@@ -287,7 +287,7 @@ def test_browser_extension_zip_and_clients_v2_info():
     info_resp = client.get("/api/v1/clients/info")
     assert info_resp.status_code == 200
     info = info_resp.json()
-    assert info["version"] == "3.0.0"
+    assert info["version"] == "3.1.0"
     assert info["browser_extension"]["ready"] is True
     assert info["browser_extension"]["download_url"] == "/api/v1/clients/browser-extension.zip"
 

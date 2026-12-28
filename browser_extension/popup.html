@@ -35,9 +35,12 @@
   <section id="result-box" class="result-box" hidden></section>
 
   <details class="settings-box">
-    <summary>后端地址设置</summary>
+    <summary>后端地址与访问密钥设置</summary>
     <div class="server-row">
       <input id="input-server" type="url" placeholder="http://localhost:8080" />
+    </div>
+    <div class="server-row" style="margin-top:6px;">
+      <input id="input-api-key" type="password" placeholder="API Key（可选，远程/NAS 必填）" />
       <button id="btn-save-server" type="button" class="secondary-btn">保存</button>
     </div>
   </details>

@@ -94,13 +94,42 @@ void main() {
     expect(restored.directHeaders?['Referer'], 'https://m.weibo.cn/');
   });
 
-  test('OfflineExtractor detects all 6 platform types and cleans share copy', () {
+  test('OfflineExtractor enforces strict domain boundaries and parses Kuaishou Apollo HTML', () {
     final urls = OfflineExtractor.extractUrls(
       '快来看看 https://v.kuaishou.com/abc123，还有 https://m.weibo.cn/detail/123456！',
     );
     expect(urls.length, 2);
     expect(OfflineExtractor.detectPlatform(urls[0]), 'kuaishou');
     expect(OfflineExtractor.detectPlatform(urls[1]), 'weibo');
+    // Guard against suffix collisions like netflix.com matching x.com or reddit.co matching t.co
+    expect(OfflineExtractor.detectPlatform('https://www.netflix.com/watch/123'), 'universal');
+    expect(OfflineExtractor.detectPlatform('https://reddit.co/post/1'), 'universal');
+    expect(OfflineExtractor.detectPlatform('https://x.com/user/status/99'), 'twitter_x');
+
+    const sampleKsHtml = '''
+      <script>
+      window.__APOLLO_STATE__ = {
+        "defaultClient": {
+          "Author:1": {"name": "离线快手达人"},
+          "Photo:ks99": {
+            "id": "ks99",
+            "caption": "快手离线无水印实测",
+            "coverUrl": "https://tx2.a.kwimgs.com/cover.jpg",
+            "photoUrl": "https://txmov2.a.kwimgs.com/upic/hd.mp4"
+          }
+        }
+      };
+      </script>
+    ''';
+    final parsed = OfflineExtractor.parseKuaishouHtml(
+      sampleKsHtml,
+      'https://v.kuaishou.com/abc',
+      'https://www.kuaishou.com/short-video/ks99',
+    );
+    expect(parsed, isNotNull);
+    expect(parsed!.platform, 'kuaishou');
+    expect(parsed.author, '离线快手达人');
+    expect(parsed.variants.first.downloadUrl, 'https://txmov2.a.kwimgs.com/upic/hd.mp4');
   });
 
   test('Naming template engine formats variables and blocks path traversal', () {

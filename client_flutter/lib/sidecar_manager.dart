@@ -77,30 +77,49 @@ class OmniDownSidecarManager {
 
     final port = uri.hasPort ? uri.port : 8080;
     for (final cmd in _candidateCommands(port)) {
+      Process? proc;
       try {
-        final proc = await Process.start(
+        proc = await Process.start(
           cmd.first,
           cmd.sublist(1),
           mode: ProcessStartMode.normal,
         );
-        _process = proc;
-        _startedByUs = true;
+        // Always drain stdout/stderr pipes so Uvicorn logs never fill the 64KB OS buffer and deadlock
+        unawaited(proc.stdout.drain<void>().catchError((_) {}));
+        unawaited(proc.stderr.drain<void>().catchError((_) {}));
 
-        // Wait up to 8 seconds for sidecar health endpoint
-        for (var i = 0; i < 16; i++) {
+        var exitedEarly = false;
+        unawaited(proc.exitCode.then((_) {
+          exitedEarly = true;
+        }));
+
+        // Allow up to 18 seconds for PyInstaller --onefile first-run unpack (e.g. Windows Defender scan)
+        for (var i = 0; i < 36; i++) {
+          if (exitedEarly) break;
           await Future<void>.delayed(const Duration(milliseconds: 500));
           if (await _isBackendAlive(baseUrl)) {
+            _process = proc;
+            _startedByUs = true;
             return true;
           }
         }
-      } catch (_) {}
+        try {
+          proc.kill();
+        } catch (_) {}
+      } catch (_) {
+        try {
+          proc?.kill();
+        } catch (_) {}
+      }
     }
     return false;
   }
 
   void dispose() {
     if (_startedByUs && _process != null) {
-      _process!.kill(ProcessSignal.sigterm);
+      try {
+        _process!.kill();
+      } catch (_) {}
       _process = null;
       _startedByUs = false;
     }

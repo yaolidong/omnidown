@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -48,6 +48,7 @@ from app.security import (
     OmniDownSecurityMiddleware,
     get_rate_limit_per_min,
     is_auth_required,
+    is_loopback_request,
 )
 from app.sponsorblock import fetch_sponsor_segments
 from app.storage import (
@@ -62,7 +63,7 @@ from app.updater import current_ytdlp_version, hot_update_ytdlp, is_hot_patched
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _BACKEND_DIR.parent
 _WEB_DIR = _BACKEND_DIR / "web"
@@ -76,7 +77,7 @@ _BROWSER_EXT_DIR = (
 
 app = FastAPI(
     title="OmniDown API",
-    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v3.0).",
+    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v3.1).",
     version=APP_VERSION,
 )
 
@@ -123,22 +124,30 @@ async def health() -> dict[str, Any]:
     }
 
 
+def _redact_path(raw: str | Path | None, show_full: bool) -> str | None:
+    if not raw:
+        return None
+    s = str(raw)
+    return s if show_full else Path(s).name
+
+
 @app.get("/api/v1/system/engine")
-async def system_engine_status() -> dict[str, Any]:
+async def system_engine_status(request: Request) -> dict[str, Any]:
+    show_full = is_auth_required() or is_loopback_request(request)
     return {
         "version": APP_VERSION,
         "yt_dlp_version": current_ytdlp_version(),
         "yt_dlp_hot_patched": is_hot_patched(),
-        "ffmpeg_path": resolve_ffmpeg(),
-        "ffprobe_path": resolve_ffprobe(),
-        "aria2c_path": resolve_aria2c(),
-        "data_dir": str(get_data_dir()),
-        "hot_plugins_dir": str(get_hot_plugins_dir()),
+        "ffmpeg_path": _redact_path(resolve_ffmpeg(), show_full),
+        "ffprobe_path": _redact_path(resolve_ffprobe(), show_full),
+        "aria2c_path": _redact_path(resolve_aria2c(), show_full),
+        "data_dir": _redact_path(get_data_dir(), show_full),
+        "hot_plugins_dir": _redact_path(get_hot_plugins_dir(), show_full),
         "archive_count": count_archived(),
         "temp_cache_mb": get_temp_cache_usage_mb(),
         "auth_required": is_auth_required(),
         "rate_limit_per_min": get_rate_limit_per_min(),
-        "local_browsers": detect_local_browsers(),
+        "local_browsers": detect_local_browsers() if show_full else [],
     }
 
 

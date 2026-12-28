@@ -221,6 +221,18 @@ async def sniff_webpage_media(
                 if ck_list:
                     await context.add_cookies(ck_list)
 
+            async def _ssrf_route_guard(route):
+                req_url = route.request.url
+                if req_url.startswith(("data:", "blob:", "about:")):
+                    await route.continue_()
+                    return
+                try:
+                    validate_public_url(req_url)
+                    await route.continue_()
+                except ValueError:
+                    await route.abort("blockedbyclient")
+
+            await context.route("**/*", _ssrf_route_guard)
             page = await context.new_page()
 
             async def _on_response(resp):
