@@ -80,6 +80,7 @@ jobs:
             --add-data "browser_extension:browser_extension" \
             --collect-submodules uvicorn \
             --collect-all curl_cffi \
+            --collect-all imageio_ffmpeg \
             backend/sidecar_entry.py
       - uses: subosito/flutter-action@v2
         with:

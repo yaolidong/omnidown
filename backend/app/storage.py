@@ -1,0 +1,346 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from app.binaries import get_data_dir
+
+_DB_LOCK = threading.Lock()
+_CONN: sqlite3.Connection | None = None
+
+_TEMP_PREFIXES = (
+    "omnidown_mux_",
+    "omnidown_mp3_",
+    "omnidown_job_",
+    "omnidown_uge_shot_",
+    "omnidown_aria2_",
+    "omnidown_hls_",
+    "omnidown_gif_",
+)
+
+
+def _db_path() -> Path:
+    return get_data_dir() / "omnidown.db"
+
+
+def _get_conn() -> sqlite3.Connection:
+    global _CONN
+    if _CONN is not None:
+        return _CONN
+    path = _db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS proxy_tokens (
+            token TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_proxy_tokens_created ON proxy_tokens(created_at);
+
+        CREATE TABLE IF NOT EXISTS task_media (
+            task_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_media_created ON task_media(created_at);
+
+        CREATE TABLE IF NOT EXISTS download_archive (
+            archive_key TEXT PRIMARY KEY,
+            platform TEXT NOT NULL,
+            media_id TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_archive_created ON download_archive(created_at DESC);
+        """
+    )
+    conn.commit()
+    _CONN = conn
+    return conn
+
+
+def reset_db_connection_for_tests() -> None:
+    global _CONN
+    with _DB_LOCK:
+        if _CONN is not None:
+            try:
+                _CONN.close()
+            except Exception:
+                pass
+            _CONN = None
+
+
+def persist_proxy_token(token: str, payload: dict[str, Any], created_at: float) -> None:
+    with _DB_LOCK:
+        conn = _get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO proxy_tokens(token, payload_json, created_at) VALUES (?, ?, ?)",
+            (token, json.dumps(payload, ensure_ascii=False), created_at),
+        )
+        conn.commit()
+
+
+def load_proxy_token(token: str, ttl_seconds: float) -> dict[str, Any] | None:
+    now = time.time()
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = conn.execute(
+            "SELECT payload_json, created_at FROM proxy_tokens WHERE token = ?",
+            (token,),
+        ).fetchone()
+        if not row:
+            return None
+        if now - float(row["created_at"]) > ttl_seconds:
+            conn.execute("DELETE FROM proxy_tokens WHERE token = ?", (token,))
+            conn.commit()
+            return None
+        try:
+            data = json.loads(row["payload_json"])
+            data["created_at"] = float(row["created_at"])
+            return data
+        except Exception:
+            return None
+
+
+def persist_task_media(task_id: str, payload: dict[str, Any], created_at: float) -> None:
+    with _DB_LOCK:
+        conn = _get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO task_media(task_id, payload_json, created_at) VALUES (?, ?, ?)",
+            (task_id, json.dumps(payload, ensure_ascii=False), created_at),
+        )
+        conn.commit()
+
+
+def load_task_media(task_id: str, ttl_seconds: float) -> dict[str, Any] | None:
+    now = time.time()
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = conn.execute(
+            "SELECT payload_json, created_at FROM task_media WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if now - float(row["created_at"]) > ttl_seconds:
+            conn.execute("DELETE FROM task_media WHERE task_id = ?", (task_id,))
+            conn.commit()
+            return None
+        try:
+            return json.loads(row["payload_json"])
+        except Exception:
+            return None
+
+
+def prune_expired_sqlite_rows(ttl_seconds: float = 14400) -> None:
+    cutoff = time.time() - ttl_seconds
+    with _DB_LOCK:
+        conn = _get_conn()
+        conn.execute("DELETE FROM proxy_tokens WHERE created_at < ?", (cutoff,))
+        conn.execute("DELETE FROM task_media WHERE created_at < ?", (cutoff,))
+        conn.commit()
+
+
+_ID_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("douyin", re.compile(r"/(?:video|note)/(\d{15,22})")),
+    ("twitter_x", re.compile(r"/status(?:es)?/(\d+(?:/video/\d+)?)")),
+    ("xiaohongshu", re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{16,32})")),
+    ("kuaishou", re.compile(r"/(?:short-video|photo)/([A-Za-z0-9_-]{8,32})")),
+    ("weibo", re.compile(r"(?:1034:[0-9a-fA-F]{16,40}|/(?:detail|status)/(\d{12,22}))")),
+    ("bilibili", re.compile(r"/(BV[0-9A-Za-z]{10})")),
+]
+
+
+def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -> str:
+    if explicit_id and explicit_id.strip():
+        return f"{platform}:{explicit_id.strip()}"
+
+    for tag, pat in _ID_PATTERNS:
+        m = pat.search(url)
+        if m:
+            matched = m.group(1) if m.lastindex else m.group(0)
+            return f"{tag}:{matched}"
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    qs = parse_qs(parsed.query)
+    if "youtube.com" in host and qs.get("v"):
+        return f"youtube:{qs['v'][0]}"
+    if host == "youtu.be" and parsed.path.strip("/"):
+        return f"youtube:{parsed.path.strip('/')}"
+    if "weibo.com" in host and qs.get("fid"):
+        return f"weibo:{qs['fid'][0]}"
+
+    canonical = f"{host}{parsed.path}".rstrip("/").lower()
+    digest = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"{platform}:{digest}"
+
+
+def is_archived(platform: str, url: str, explicit_id: str | None = None) -> bool:
+    keys = {build_archive_key(platform, url, explicit_id), build_archive_key(platform, url, None)}
+    placeholders = ",".join("?" for _ in keys)
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = conn.execute(
+            f"SELECT 1 FROM download_archive WHERE archive_key IN ({placeholders}) LIMIT 1",
+            tuple(keys),
+        ).fetchone()
+        return row is not None
+
+
+def mark_archived(
+    *,
+    platform: str,
+    source_url: str,
+    title: str = "",
+    author: str = "",
+    media_id: str | None = None,
+) -> str:
+    key = build_archive_key(platform, source_url, media_id)
+    now = time.time()
+    with _DB_LOCK:
+        conn = _get_conn()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO download_archive
+            (archive_key, platform, media_id, source_url, title, author, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                key,
+                platform,
+                media_id or key,
+                source_url,
+                (title or "")[:200],
+                (author or "")[:80],
+                now,
+            ),
+        )
+        conn.commit()
+    return key
+
+
+def list_archived(limit: int = 100) -> list[dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _get_conn()
+        rows = conn.execute(
+            """
+            SELECT archive_key, platform, media_id, source_url, title, author, created_at
+            FROM download_archive
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 500)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def count_archived() -> int:
+    with _DB_LOCK:
+        conn = _get_conn()
+        row = conn.execute("SELECT COUNT(*) AS c FROM download_archive").fetchone()
+        return int(row["c"]) if row else 0
+
+
+def clear_archive() -> int:
+    with _DB_LOCK:
+        conn = _get_conn()
+        cur = conn.execute("DELETE FROM download_archive")
+        conn.commit()
+        return cur.rowcount or 0
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        for root, _, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def get_temp_cache_usage_mb() -> float:
+    tmp_root = Path(tempfile.gettempdir())
+    total_bytes = 0
+    try:
+        for child in tmp_root.iterdir():
+            if child.name.startswith(_TEMP_PREFIXES):
+                total_bytes += _dir_size_bytes(child)
+    except OSError:
+        pass
+    return round(total_bytes / (1024 * 1024), 2)
+
+
+def enforce_temp_cache_quota(max_mb: int = 1536, max_age_sec: int = 7200) -> dict[str, Any]:
+    """Prune stale or over-quota temporary transcode/mux directories in /tmp."""
+    tmp_root = Path(tempfile.gettempdir())
+    now = time.time()
+    candidates: list[tuple[float, int, Path]] = []
+    removed = 0
+
+    try:
+        for child in tmp_root.iterdir():
+            if not child.name.startswith(_TEMP_PREFIXES):
+                continue
+            try:
+                mtime = child.stat().st_mtime
+            except OSError:
+                continue
+            if now - mtime > max_age_sec:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+                removed += 1
+            else:
+                candidates.append((mtime, _dir_size_bytes(child), child))
+    except OSError:
+        pass
+
+    candidates.sort(key=lambda t: t[0])  # oldest first
+    total_bytes = sum(t[1] for t in candidates)
+    quota_bytes = max_mb * 1024 * 1024
+    while total_bytes > quota_bytes and candidates:
+        _, sz, victim = candidates.pop(0)
+        if victim.is_dir():
+            shutil.rmtree(victim, ignore_errors=True)
+        else:
+            try:
+                victim.unlink()
+            except OSError:
+                pass
+        total_bytes -= sz
+        removed += 1
+
+    return {"removed_entries": removed, "remaining_mb": round(max(0, total_bytes) / (1024 * 1024), 2)}

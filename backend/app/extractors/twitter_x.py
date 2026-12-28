@@ -69,6 +69,7 @@ def build_media_from_vxtwitter(
     gallery: list[GalleryImage] = []
     cover_url: str | None = None
     audio_extract_url: str | None = None
+    gif_convert_url: str | None = None
     duration_seconds: float | None = None
 
     vid_idx = 0
@@ -86,7 +87,7 @@ def build_media_from_vxtwitter(
             vid_idx += 1
             if duration_seconds is None and item.get("duration_millis"):
                 duration_seconds = round(float(item["duration_millis"]) / 1000.0, 2)
-            label_prefix = "GIF 动图" if mtype == "gif" else (f"高清 MP4 #{vid_idx}" if vid_idx > 1 else "高清 MP4")
+            label_prefix = "GIF 动图 (MP4)" if mtype == "gif" else (f"高清 MP4 #{vid_idx}" if vid_idx > 1 else "高清 MP4")
             q = f"{height}p" if height else "HD"
             vtok = register_proxy_token(
                 murl,
@@ -97,6 +98,8 @@ def build_media_from_vxtwitter(
                 meta_author=user_name,
                 cover_target_url=thumb if thumb.startswith("http") else None,
                 duration_seconds=duration_seconds,
+                platform="twitter_x",
+                source_page_url=source_url,
             )
             variants.append(
                 MediaVariant(
@@ -106,9 +109,12 @@ def build_media_from_vxtwitter(
                     quality=q,
                     width=width,
                     height=height,
+                    is_gif_source=(mtype == "gif"),
                     download_url=f"/api/v1/stream?token={vtok}",
                 )
             )
+            if gif_convert_url is None:
+                gif_convert_url = f"/api/v1/gif?token={vtok}"
             if audio_extract_url is None and mtype == "video":
                 audio_extract_url = f"/api/v1/audio?token={vtok}"
             if cover_url is None and thumb.startswith("http"):
@@ -126,7 +132,12 @@ def build_media_from_vxtwitter(
                 murl, headers=headers, filename=f"{safe_base}_{img_idx:02d}.jpg", content_type="image/jpeg"
             )
             dtok = register_proxy_token(
-                orig_url, headers=headers, filename=f"{safe_base}_{img_idx:02d}.jpg", content_type="image/jpeg"
+                orig_url,
+                headers=headers,
+                filename=f"{safe_base}_{img_idx:02d}.jpg",
+                content_type="image/jpeg",
+                platform="twitter_x",
+                source_page_url=source_url,
             )
             gallery.append(
                 GalleryImage(
@@ -137,6 +148,8 @@ def build_media_from_vxtwitter(
             )
             if cover_url is None:
                 cover_url = f"/api/v1/thumb?token={ptok}"
+
+    from app.storage import is_archived
 
     media_kind = "video" if variants else "gallery"
     media = ExtractedMedia(
@@ -154,7 +167,9 @@ def build_media_from_vxtwitter(
         variants=variants,
         gallery=gallery,
         audio_extract_url=audio_extract_url,
+        gif_convert_url=gif_convert_url,
         zip_download_url=f"/api/v1/zip?task_id={task_id}" if gallery else None,
+        already_downloaded=is_archived("twitter_x", source_url),
         extractor_engine="twitter_vxtwitter",
         created_at=datetime.now(timezone.utc).isoformat(),
         raw_metadata={

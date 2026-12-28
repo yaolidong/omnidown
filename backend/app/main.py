@@ -3,23 +3,35 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-import shutil
 import zipfile
 from pathlib import Path
 from typing import Any
 
-import yt_dlp
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from app.binaries import (
+    get_data_dir,
+    get_hot_plugins_dir,
+    prepend_hot_plugin_path,
+    resolve_aria2c,
+    resolve_ffmpeg,
+    resolve_ffprobe,
+)
+
+prepend_hot_plugin_path()
+
+from app.browser_cookies import detect_local_browsers, import_cookies_from_local_browser
 from app.cookies import delete_cookie, list_cookie_status, set_cookie
 from app.extractors import dispatch_extract
 from app.extractors.playlist import inspect_playlist
 from app.extractors.uge_sniffer import import_uge_streams, sniff_webpage_media
 from app.models import (
+    ArchiveMarkRequest,
     BatchExtractResponse,
+    BrowserCookieImportRequest,
     CookieUpdateRequest,
     ExtractedMedia,
     ExtractError,
@@ -32,10 +44,25 @@ from app.models import (
 )
 from app.proxy import router as proxy_router
 from app.sanitizer import detect_platform, extract_urls_from_text, validate_public_url
+from app.security import (
+    OmniDownSecurityMiddleware,
+    get_rate_limit_per_min,
+    is_auth_required,
+)
+from app.sponsorblock import fetch_sponsor_segments
+from app.storage import (
+    clear_archive,
+    count_archived,
+    enforce_temp_cache_quota,
+    get_temp_cache_usage_mb,
+    list_archived,
+    mark_archived,
+)
+from app.updater import current_ytdlp_version, hot_update_ytdlp, is_hot_patched
 
 os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "3.0.0"
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _BACKEND_DIR.parent
 _WEB_DIR = _BACKEND_DIR / "web"
@@ -49,10 +76,11 @@ _BROWSER_EXT_DIR = (
 
 app = FastAPI(
     title="OmniDown API",
-    description="Cross-platform watermark-free video & media extraction backend inspired by Downie 4 & Cobalt.",
+    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v3.0).",
     version=APP_VERSION,
 )
 
+app.add_middleware(OmniDownSecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -68,22 +96,86 @@ app.include_router(proxy_router)
 async def health() -> dict[str, Any]:
     apk_ready = _ANDROID_APK_PATH.exists() and _ANDROID_APK_PATH.stat().st_size > 0
     ext_ready = (_BROWSER_EXT_DIR / "manifest.json").exists()
+    ffmpeg_bin = resolve_ffmpeg()
+    aria2_bin = resolve_aria2c()
     return {
         "status": "ok",
         "version": APP_VERSION,
-        "ffmpeg_available": bool(shutil.which("ffmpeg")),
-        "aria2_available": bool(shutil.which("aria2c")),
-        "yt_dlp_version": yt_dlp.version.__version__,
+        "auth_required": is_auth_required(),
+        "rate_limit_per_min": get_rate_limit_per_min(),
+        "ffmpeg_available": bool(ffmpeg_bin),
+        "ffmpeg_bundled": bool(ffmpeg_bin and "imageio_ffmpeg" in ffmpeg_bin),
+        "aria2_available": bool(aria2_bin),
+        "yt_dlp_version": current_ytdlp_version(),
+        "yt_dlp_hot_patched": is_hot_patched(),
+        "archive_count": count_archived(),
         "playwright_browsers_path": os.environ.get("PLAYWRIGHT_BROWSERS_PATH"),
         "supported_platforms": [
-            {"id": "twitter_x", "label": "X / Twitter", "features": ["HD MP4", "多视频推文", "GIF", "Multi-Photo", "ID3 MP3"]},
-            {"id": "douyin", "label": "抖音", "features": ["无水印 MP4", "图文原图", "LivePhoto", "原声 BGM"]},
-            {"id": "xiaohongshu", "label": "小红书", "features": ["无水印 MP4", "多图 ZIP", "LivePhoto", "xsec_token"]},
-            {"id": "universal", "label": "通用站点 (1000+)", "features": ["YouTube/B站", "播放列表/多P", "SRT字幕", "UGE嗅探"]},
+            {"id": "twitter_x", "label": "X / Twitter", "features": ["HD MP4", "多视频推文", "真 GIF 转换", "Multi-Photo", "ID3 MP3/FLAC"]},
+            {"id": "douyin", "label": "抖音", "features": ["无水印 MP4", "博主主页/合集", "图文原图", "LivePhoto", "原声 BGM"]},
+            {"id": "xiaohongshu", "label": "小红书", "features": ["无水印 MP4", "博主主页", "多图 ZIP", "LivePhoto", "xsec_token"]},
+            {"id": "kuaishou", "label": "快手", "features": ["无水印 MP4", "多码率原画", "图集 ZIP", "博主主页"]},
+            {"id": "weibo", "label": "微博", "features": ["1080P/4K 视频", "九宫格原图", "LivePhoto", "博主主页追更"]},
+            {"id": "universal", "label": "通用站点 (1000+)", "features": ["YouTube/B站", "片段裁剪/SponsorBlock", "内封字幕", "Aria2加速/UGE"]},
         ],
         "android_apk_ready": apk_ready,
         "browser_extension_ready": ext_ready,
     }
+
+
+@app.get("/api/v1/system/engine")
+async def system_engine_status() -> dict[str, Any]:
+    return {
+        "version": APP_VERSION,
+        "yt_dlp_version": current_ytdlp_version(),
+        "yt_dlp_hot_patched": is_hot_patched(),
+        "ffmpeg_path": resolve_ffmpeg(),
+        "ffprobe_path": resolve_ffprobe(),
+        "aria2c_path": resolve_aria2c(),
+        "data_dir": str(get_data_dir()),
+        "hot_plugins_dir": str(get_hot_plugins_dir()),
+        "archive_count": count_archived(),
+        "temp_cache_mb": get_temp_cache_usage_mb(),
+        "auth_required": is_auth_required(),
+        "rate_limit_per_min": get_rate_limit_per_min(),
+        "local_browsers": detect_local_browsers(),
+    }
+
+
+@app.post("/api/v1/system/update-ytdlp")
+async def trigger_ytdlp_hot_update(force: bool = False) -> dict[str, Any]:
+    try:
+        return await hot_update_ytdlp(force=force)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"yt-dlp 在线热更新失败：{exc}") from exc
+
+
+@app.post("/api/v1/system/cleanup-cache")
+async def cleanup_temp_cache() -> dict[str, Any]:
+    return enforce_temp_cache_quota(max_mb=0, max_age_sec=0)
+
+
+@app.get("/api/v1/archive")
+async def get_download_archive(limit: int = 100) -> dict[str, Any]:
+    return {"count": count_archived(), "items": list_archived(limit=limit)}
+
+
+@app.post("/api/v1/archive/mark")
+async def mark_download_archive(req: ArchiveMarkRequest) -> dict[str, Any]:
+    key = mark_archived(
+        platform=req.platform,
+        source_url=req.source_url,
+        title=req.title,
+        author=req.author,
+        media_id=req.media_id,
+    )
+    return {"ok": True, "archive_key": key, "count": count_archived()}
+
+
+@app.delete("/api/v1/archive")
+async def clear_download_archive() -> dict[str, Any]:
+    deleted = clear_archive()
+    return {"ok": True, "deleted": deleted, "count": 0}
 
 
 def _platform_hint(platform: PlatformType, error_msg: str) -> str:
@@ -91,9 +183,13 @@ def _platform_hint(platform: PlatformType, error_msg: str) -> str:
     if "private" in low or "localhost" in low or "scheme" in low:
         return "仅支持公开访问的 HTTP/HTTPS 媒体链接。"
     if platform == "douyin":
-        return "支持 v.douyin.com 短链与带文案分享口令；若遇到风控，可安装浏览器扩展自动同步 Cookie 或点击「UGE 嗅探」。"
+        return "支持 v.douyin.com 短链与口令；若遇风控，可点击「本机浏览器导入 Cookie」、安装浏览器扩展或点击「UGE 嗅探」。"
     if platform == "xiaohongshu":
-        return "请复制包含 xsec_token 的完整链接或 xhslink.com 短链；必要时通过浏览器扩展同步 Cookie。"
+        return "请复制包含 xsec_token 的完整链接或 xhslink.com 短链；必要时导入浏览器 Cookie。"
+    if platform == "kuaishou":
+        return "支持 v.kuaishou.com 短链与 short-video 链接；如遇滑块拦截，请同步快手 Cookie 或尝试 UGE 嗅探。"
+    if platform == "weibo":
+        return "支持 weibo.com / m.weibo.cn 视频与多图博文；如遇访客限制请导入微博登录 Cookie。"
     if platform == "twitter_x":
         return "公开视频与动图可直接解析；私密或年龄限制推文可通过浏览器扩展自动携带 X Cookie。"
     return "确认链接可公开播放，或安装 OmniDown 浏览器扩展一键带 Cookie 解析 / 点击卡片「UGE 引导嗅探」兜底。"
@@ -135,6 +231,10 @@ async def extract_links(req: ExtractRequest) -> BatchExtractResponse:
         async with sem:
             try:
                 media = await dispatch_extract(url, platform, cookies=req.cookies)
+                if req.check_sponsorblock and media.media_kind == "video":
+                    segs = await fetch_sponsor_segments(media.resolved_url or url)
+                    if segs:
+                        media.sponsor_segments = segs
                 return _apply_h264_flag(media, req.force_h264), None
             except Exception as exc:
                 msg = str(exc)
@@ -156,11 +256,16 @@ async def inspect_playlist_route(req: PlaylistInspectRequest) -> PlaylistInspect
     urls = extract_urls_from_text(req.url)
     target = urls[0] if urls else req.url.strip()
     try:
-        return await inspect_playlist(target, cookies=req.cookies, limit=req.limit)
+        return await inspect_playlist(
+            target,
+            cookies=req.cookies,
+            limit=req.limit,
+            skip_downloaded=req.skip_downloaded,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"播放列表/多P解析失败：{exc}") from exc
+        raise HTTPException(status_code=502, detail=f"播放列表/博主主页解析失败：{exc}") from exc
 
 
 @app.post("/api/v1/uge/sniff", response_model=ExtractedMedia)
@@ -189,7 +294,7 @@ async def uge_import_route(req: UgeImportRequest) -> ExtractedMedia:
 
 @app.get("/api/v1/settings/cookies")
 async def get_cookie_settings() -> dict[str, Any]:
-    return {"cookies": list_cookie_status()}
+    return {"cookies": list_cookie_status(), "local_browsers": detect_local_browsers()}
 
 
 @app.post("/api/v1/settings/cookies")
@@ -202,6 +307,21 @@ async def update_cookie_setting(req: CookieUpdateRequest) -> dict[str, Any]:
 async def remove_cookie_setting(platform: PlatformType) -> dict[str, Any]:
     delete_cookie(platform)
     return {"ok": True, "cookies": list_cookie_status()}
+
+
+@app.get("/api/v1/settings/browser-cookies")
+async def list_local_browsers_route() -> dict[str, Any]:
+    return {"browsers": detect_local_browsers()}
+
+
+@app.post("/api/v1/settings/browser-cookies/import")
+async def import_browser_cookies_route(req: BrowserCookieImportRequest) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(
+            import_cookies_from_local_browser, req.browser, req.platforms
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/clients/info")
@@ -230,10 +350,10 @@ async def clients_info() -> dict[str, Any]:
             "size_bytes": apk_size,
             "size_mb": round(apk_size / (1024 * 1024), 2) if apk_size else None,
             "features": [
-                "系统分享菜单直达 (ACTION_SEND)",
-                "断点续传 / 暂停与取消队列",
-                "九宫格图集预览 + SRT 字幕 + MP3 封面",
-                "动态命名模板与历史持久化",
+                "系统分享菜单直达 + 自动刷新系统相册 (MediaScanner)",
+                "系统通知栏实时下载进度 + 唤醒锁后台保活",
+                "无后端纯本地离线直连解析兜底 (抖音/小红书/X/微博)",
+                "时间段裁剪 / 多格式音频 / 真 GIF 导出",
             ],
         },
         "macos": {
@@ -241,14 +361,14 @@ async def clients_info() -> dict[str, Any]:
             "filename": "OmniDown-macOS.dmg",
             "release_url": f"https://github.com/{github_repo}/releases",
             "actions_url": f"https://github.com/{github_repo}/actions",
-            "note": "内置 macOS 菜单栏常驻、窗口置顶、拖拽入队与本地 Sidecar 自启引擎（GitHub Actions 自动打包 .dmg）。",
+            "note": "内嵌静态 FFmpeg + Sidecar 零依赖双击即用、菜单栏常驻、置顶拖拽与本机浏览器 Cookie 直读。",
         },
         "windows": {
             "ready": False,
             "filename": "OmniDown-Windows-x64.zip",
             "release_url": f"https://github.com/{github_repo}/releases",
             "actions_url": f"https://github.com/{github_repo}/actions",
-            "note": "内置悬浮置顶窗口、断点续传、一键打开资源管理器与本地 Sidecar 自启引擎（GitHub Actions 自动打包 x64）。",
+            "note": "内嵌静态 FFmpeg + Sidecar 零依赖双击即用、置顶悬浮窗、Aria2 多线程加速与 yt-dlp 在线热更新。",
         },
         "pwa": {
             "ready": True,

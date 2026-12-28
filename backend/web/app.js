@@ -1,9 +1,9 @@
-/* OmniDown v2.0 Web / PWA Client */
+/* OmniDown v3.0 Web / PWA Client */
 (() => {
   "use strict";
 
-  const STORAGE_KEY = "omnidown_queue_v2";
-  const PREFS_KEY = "omnidown_prefs_v2";
+  const STORAGE_KEY = "omnidown_queue_v3";
+  const PREFS_KEY = "omnidown_prefs_v3";
   const SAMPLE_SHARE_TEXT =
     "https://x.com/CTVJLaidlaw/status/1600649710662213632";
 
@@ -16,6 +16,7 @@
     namingTemplate: "{author}_{title}",
     maxConcurrency: 2,
     largeFileMb: 80,
+    apiKey: "",
     theme: "dark",
     deferredInstallPrompt: null,
     dragDepth: 0,
@@ -23,7 +24,6 @@
     playlistEntries: [],
   };
 
-  // Runtime active/queued download tasks keyed by task_id
   const dlControllers = new Map();
   const dlWaitQueue = [];
   let activeDownloadsCount = 0;
@@ -44,7 +44,7 @@
 
   function loadPrefs() {
     try {
-      const raw = localStorage.getItem(PREFS_KEY);
+      const raw = localStorage.getItem(PREFS_KEY) || localStorage.getItem("omnidown_prefs_v2");
       if (!raw) return;
       const p = JSON.parse(raw);
       if (p.theme === "light" || p.theme === "dark") state.theme = p.theme;
@@ -59,6 +59,9 @@
       }
       if ([40, 80, 200].includes(Number(p.largeFileMb))) {
         state.largeFileMb = Number(p.largeFileMb);
+      }
+      if (typeof p.apiKey === "string") {
+        state.apiKey = p.apiKey;
       }
     } catch (_) {}
   }
@@ -75,21 +78,48 @@
           namingTemplate: state.namingTemplate,
           maxConcurrency: state.maxConcurrency,
           largeFileMb: state.largeFileMb,
+          apiKey: state.apiKey,
         })
       );
     } catch (_) {}
   }
 
+  function withAuthUrl(rawUrl) {
+    if (!rawUrl || !state.apiKey) return rawUrl;
+    if (!rawUrl.startsWith("/") && !rawUrl.startsWith(window.location.origin)) {
+      return rawUrl;
+    }
+    const u = new URL(rawUrl, window.location.origin);
+    u.searchParams.set("api_key", state.apiKey);
+    return u.pathname + u.search;
+  }
+
+  async function apiFetch(url, options = {}) {
+    const hdrs = { ...(options.headers || {}) };
+    if (state.apiKey) {
+      hdrs["X-OmniDown-Key"] = state.apiKey;
+    }
+    const resp = await fetch(url, { ...options, headers: hdrs });
+    if (resp.status === 401) {
+      toast("该服务启用了访问密钥保护，请在「偏好与引擎」中填写 API Key", "error");
+      openPrefsModal();
+      setTimeout(() => $("input-api-key") && $("input-api-key").focus(), 80);
+    }
+    return resp;
+  }
+
   function loadQueue() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("omnidown_queue_v1");
+      const raw =
+        localStorage.getItem(STORAGE_KEY) ||
+        localStorage.getItem("omnidown_queue_v2") ||
+        localStorage.getItem("omnidown_queue_v1");
       if (!raw) return;
       const list = JSON.parse(raw);
       if (Array.isArray(list)) {
         state.items = list
           .filter((it) => it && !it._skeleton)
           .map((it) => {
-            // Reset transient in-flight states on reload
             if (it._progress && it._progress.active) {
               it._progress = null;
             }
@@ -136,7 +166,7 @@
   }
 
   function applyPresetUI() {
-    document.querySelectorAll('.preset-bar .seg-btn').forEach((btn) => {
+    document.querySelectorAll(".preset-bar .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.preset === state.preset);
     });
     $("toggle-auto-download").checked = state.autoDownload;
@@ -144,8 +174,9 @@
   }
 
   function formatDuration(sec) {
-    if (!sec || Number.isNaN(Number(sec))) return "";
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "";
     const s = Math.floor(Number(sec));
+    if (s <= 0 && Number(sec) <= 0) return "0:00";
     const m = Math.floor(s / 60);
     const rem = s % 60;
     const h = Math.floor(m / 60);
@@ -175,10 +206,12 @@
   }
 
   function sanitizeSegment(s, maxLen = 60) {
-    return String(s || "")
-      .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
-      .trim()
-      .slice(0, maxLen) || "omnidown";
+    return (
+      String(s || "")
+        .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
+        .trim()
+        .slice(0, maxLen) || "omnidown"
+    );
   }
 
   function formatFilename(item, suffix = ".mp4", quality = "HD") {
@@ -199,6 +232,9 @@
     if (filename) u.searchParams.set("filename", filename);
     if (isVideo && state.forceH264 && u.pathname.endsWith("/stream")) {
       u.searchParams.set("h264", "true");
+    }
+    if (state.apiKey) {
+      u.searchParams.set("api_key", state.apiKey);
     }
     return u.pathname + u.search;
   }
@@ -251,6 +287,8 @@
       duration_seconds: item.duration_seconds,
       media_kind: item.media_kind,
       subtitles: item.subtitles,
+      chapters: item.chapters,
+      sponsor_segments: item.sponsor_segments,
       extractor_engine: item.extractor_engine,
       created_at: item.created_at,
       raw_metadata: item.raw_metadata,
@@ -260,19 +298,19 @@
     toast("已导出元数据 JSON", "success");
   }
 
-  // Concurrency Queue Scheduler + Pause / Resume / Cancel + Large File Direct Offload
   function enqueueDownload(item, rawUrl, filename, opts = {}) {
     if (item._progress && item._progress.active && !item._progress.paused) {
-      toast("该任务正在下载中", "info");
+      toast("该任务正在处理中", "info");
       return;
     }
 
-    // Reset partial buffer if URL changed
-    if (item._dlTargetUrl !== rawUrl) {
+    const jobSig = opts.jobPayload ? JSON.stringify(opts.jobPayload) : "";
+    if (item._dlTargetUrl !== rawUrl || item._dlJobSig !== jobSig) {
       item._chunks = [];
       item._receivedBytes = 0;
       item._totalBytes = 0;
       item._dlTargetUrl = rawUrl;
+      item._dlJobSig = jobSig;
       item._dlFilename = filename;
       item._dlOpts = opts;
     }
@@ -304,13 +342,13 @@
     }
   }
 
-  async function runAsyncFfmpegJob(item, token, mode, filename, controller) {
-    item._progress = { active: true, paused: false, pct: 5, label: "提交服务端转码/封装队列…" };
+  async function runAsyncFfmpegJob(item, jobPayload, controller) {
+    item._progress = { active: true, paused: false, pct: 5, label: "提交服务端高速处理队列…" };
     renderQueue();
-    const createResp = await fetch("/api/v1/jobs", {
+    const createResp = await apiFetch("/api/v1/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token, mode, filename }),
+      body: JSON.stringify(jobPayload),
       signal: controller.signal,
     });
     const job = await createResp.json();
@@ -318,8 +356,8 @@
 
     while (true) {
       if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      await new Promise((r) => setTimeout(r, 700));
-      const stResp = await fetch(`/api/v1/jobs/${job.job_id}`, { signal: controller.signal });
+      await new Promise((r) => setTimeout(r, 650));
+      const stResp = await apiFetch(`/api/v1/jobs/${job.job_id}`, { signal: controller.signal });
       const st = await stResp.json();
       if (!stResp.ok) throw new Error(st.detail || "查询进度失败");
       if (st.status === "failed") throw new Error(st.error || "FFmpeg 处理失败");
@@ -331,7 +369,7 @@
       };
       updateProgressDOM(item);
       if (st.status === "completed" && st.download_url) {
-        return st.download_url;
+        return withAuthUrl(st.download_url);
       }
     }
   }
@@ -345,12 +383,17 @@
     let fetchUrl = decorateStreamUrl(rawUrl, filename, isVideo);
     const thresholdBytes = state.largeFileMb * 1024 * 1024;
 
-    // Fast path: if known filesize exceeds RAM threshold, offload directly to browser native stream download!
-    if (opts.filesize && opts.filesize > thresholdBytes && !(state.forceH264 && isVideo)) {
+    if (
+      !opts.jobPayload &&
+      opts.filesize &&
+      opts.filesize > thresholdBytes &&
+      !(state.forceH264 && isVideo)
+    ) {
       activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
       dlControllers.delete(item.task_id);
       directBrowserDownload(fetchUrl, filename);
       item._completed = true;
+      item.already_downloaded = true;
       item._progress = {
         active: false,
         pct: 100,
@@ -363,11 +406,25 @@
     }
 
     try {
-      // Use Async FFmpeg Job API with real-time % progress when extracting MP3 or Force H.264!
       const tok = extractTokenFromUrl(rawUrl);
-      if (tok && (rawUrl.includes("/api/v1/audio") || (state.forceH264 && isVideo && rawUrl.includes("/api/v1/stream")))) {
-        const mode = rawUrl.includes("/api/v1/audio") ? "mp3" : "h264_mp4";
-        fetchUrl = await runAsyncFfmpegJob(item, tok, mode, filename, controller);
+      if (opts.jobPayload) {
+        fetchUrl = await runAsyncFfmpegJob(item, opts.jobPayload, controller);
+      } else if (
+        tok &&
+        (rawUrl.includes("/api/v1/audio") ||
+          rawUrl.includes("/api/v1/gif") ||
+          (state.forceH264 && isVideo && rawUrl.includes("/api/v1/stream")))
+      ) {
+        const mode = rawUrl.includes("/api/v1/gif")
+          ? "gif"
+          : rawUrl.includes("/api/v1/audio")
+            ? "mp3"
+            : "h264_mp4";
+        fetchUrl = await runAsyncFfmpegJob(
+          item,
+          { token: tok, mode, filename, use_aria2: true },
+          controller
+        );
       }
 
       const startByte = item._receivedBytes || 0;
@@ -379,31 +436,28 @@
       item._progress = {
         active: true,
         paused: false,
-        pct: item._totalBytes ? Math.round((startByte / item._totalBytes) * 100) : 5,
-        label: startByte > 0 ? `断点续传中 (${formatBytes(startByte)})…` : "连接流媒体…",
+        pct: item._totalBytes ? Math.round((startByte / item._totalBytes) * 100) : 8,
+        label: startByte > 0 ? `断点续传中 (${formatBytes(startByte)})…` : "接收媒体数据流…",
       };
       renderQueue();
 
-      const resp = await fetch(fetchUrl, { headers: reqHeaders, signal: controller.signal });
+      const resp = await apiFetch(fetchUrl, { headers: reqHeaders, signal: controller.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
-      // If server did not honor Range (returned 200 instead of 206), reset partial chunks cleanly
       if (startByte > 0 && resp.status === 200) {
         item._chunks = [];
         item._receivedBytes = 0;
       }
 
       const contentLen = Number(resp.headers.get("content-length") || 0);
-      const total = resp.status === 206
-        ? (item._receivedBytes || 0) + contentLen
-        : contentLen;
+      const total = resp.status === 206 ? (item._receivedBytes || 0) + contentLen : contentLen;
       if (total > 0) item._totalBytes = total;
 
-      // Memory guard: if Content-Length exceeds RAM threshold, abort fetch and hand off to browser native stream!
       if (total > thresholdBytes && (item._receivedBytes || 0) === 0) {
         controller.abort("LARGE_FILE_OFFLOAD");
         directBrowserDownload(fetchUrl, filename);
         item._completed = true;
+        item.already_downloaded = true;
         item._progress = {
           active: false,
           pct: 100,
@@ -431,9 +485,10 @@
 
           const elapsed = Math.max((performance.now() - startTs) / 1000, 0.1);
           const speed = sessionBytes / elapsed;
-          const pct = item._totalBytes > 0
-            ? Math.min(100, Math.round((item._receivedBytes / item._totalBytes) * 100))
-            : 40;
+          const pct =
+            item._totalBytes > 0
+              ? Math.min(100, Math.round((item._receivedBytes / item._totalBytes) * 100))
+              : 50;
           item._progress = {
             active: true,
             paused: false,
@@ -452,6 +507,7 @@
       item._chunks = [];
       item._receivedBytes = 0;
       item._completed = true;
+      item.already_downloaded = true;
       item._progress = { active: false, pct: 100, label: `下载完成 · ${filename}` };
       saveQueue();
       renderQueue();
@@ -488,8 +544,12 @@
       item._receivedBytes = 0;
       item._progress = null;
       renderQueue();
-      directBrowserDownload(fetchUrl, filename);
-      toast(`已交由浏览器直接下载（${err.message}）`, "info");
+      if (!opts.jobPayload) {
+        directBrowserDownload(fetchUrl, filename);
+        toast(`已交由浏览器直接下载（${err.message}）`, "info");
+      } else {
+        toast(`工坊任务失败：${err.message}`, "error");
+      }
     } finally {
       dlControllers.delete(item.task_id);
       activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
@@ -498,7 +558,6 @@
   }
 
   function pauseDownload(item) {
-    // If queued, remove from wait queue
     const qIdx = dlWaitQueue.findIndex((q) => q.item.task_id === item.task_id);
     if (qIdx >= 0) {
       dlWaitQueue.splice(qIdx, 1);
@@ -572,7 +631,7 @@
     renderQueue();
 
     try {
-      const resp = await fetch("/api/v1/extract", {
+      const resp = await apiFetch("/api/v1/extract", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -625,7 +684,7 @@
           }
         }
       } else if (addedErrors.length > 0) {
-        toast("常规解析受限，可点击卡片上的「UGE 深度嗅探」或安装浏览器扩展重试", "error");
+        toast("常规解析受限，可点击卡片上的「UGE 深度嗅探」或导入浏览器 Cookie 重试", "error");
       }
     } catch (err) {
       state.items = state.items.filter((x) => x.task_id !== skelId);
@@ -661,7 +720,7 @@
     toast("正在启动 UGE 无头浏览器渲染并嗅探媒体流…", "info");
 
     try {
-      const resp = await fetch("/api/v1/uge/sniff", {
+      const resp = await apiFetch("/api/v1/uge/sniff", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: text, wait_ms: 3500 }),
@@ -685,31 +744,35 @@
   async function openPlaylistInspector() {
     const text = (urlInput.value || "").trim();
     if (!text) {
-      toast("请先粘贴播放列表、B站多P或合集链接", "error");
+      toast("请先粘贴播放列表、多P合集或抖音/小红书/微博/B站博主主页链接", "error");
       urlInput.focus();
       return;
     }
-    toast("正在读取播放列表 / 分集目录…", "info");
+    toast("正在扫描分集 / 博主主页目录…", "info");
     try {
-      const resp = await fetch("/api/v1/playlist/inspect", {
+      const resp = await apiFetch("/api/v1/playlist/inspect", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: text, limit: 50 }),
+        body: JSON.stringify({ url: text, limit: 60 }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
       if (!data.entries || data.entries.length === 0) {
-        throw new Error("未找到任何分集");
+        throw new Error("未找到任何分集或主页作品");
       }
       if (!data.is_playlist && data.entries.length === 1) {
-        toast("该链接为单个视频，已直接转入常规解析", "info");
+        toast("该链接为单个作品，已直接转入常规解析", "info");
         runExtract(data.entries[0].url);
         return;
       }
 
       state.playlistEntries = data.entries.map((e) => ({ ...e, selected: true }));
       $("modal-playlist-title").textContent = data.playlist_title || "选择要下载的分集";
-      $("modal-playlist-sub").textContent = `共识别 ${data.entries.length} 个分集${data.uploader ? ` · ${data.uploader}` : ""}`;
+      const archNote =
+        data.skipped_archived_count > 0
+          ? `（其中 ${data.skipped_archived_count} 项已在历史账本中）`
+          : "";
+      $("modal-playlist-sub").textContent = `共识别 ${data.entries.length} 个项目${data.uploader ? ` · ${data.uploader}` : ""}${archNote}`;
       renderPlaylistModalEntries();
       $("modal-playlist").hidden = false;
     } catch (err) {
@@ -730,6 +793,7 @@
       <label class="playlist-item">
         <input type="checkbox" data-pl-idx="${i}" ${e.selected ? "checked" : ""} />
         <span class="playlist-item-title">${escapeHtml(`${e.index}. ${e.title}`)}</span>
+        ${e.already_downloaded ? `<span class="archive-pill">已下载过</span>` : ""}
         <span class="playlist-item-dur">${escapeHtml(formatDuration(e.duration_seconds) || "")}</span>
       </label>`
       )
@@ -755,6 +819,18 @@
       return true;
     });
   }
+
+  const MODE_EXT_MAP = {
+    h264_mp4: ".mp4",
+    mux_mp4: ".mp4",
+    mute_mp4: "_muted.mp4",
+    gif: ".gif",
+    mp3: ".mp3",
+    m4a: ".m4a",
+    flac: ".flac",
+    wav: ".wav",
+    opus: ".opus",
+  };
 
   function renderQueue() {
     const validCount = state.items.filter((x) => !x._skeleton && !x._error).length;
@@ -812,8 +888,9 @@
 
       card.className = `task-card${item._completed ? " is-done" : ""}`;
       const duration = formatDuration(item.duration_seconds);
-      const thumbHtml = item.cover_url
-        ? `<img src="${escapeHtml(item.cover_url)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
+      const coverSrc = item.cover_url ? withAuthUrl(item.cover_url) : "";
+      const thumbHtml = coverSrc
+        ? `<img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
         : `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="6" width="20" height="12" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>`;
 
       const variantButtons = [];
@@ -834,6 +911,13 @@
         );
       }
 
+      const hasGifVariant = (item.variants || []).some((v) => v.is_gif_source);
+      if (item.gif_convert_url && (hasGifVariant || (item.duration_seconds && item.duration_seconds <= 30))) {
+        variantButtons.push(
+          `<button type="button" class="variant-btn" data-dl-url="${escapeHtml(item.gif_convert_url)}" data-dl-ext=".gif" data-dl-q="GIF" data-dl-video="false">✨ 导出真 GIF</button>`
+        );
+      }
+
       if (item.zip_download_url && (item.gallery || []).length > 0) {
         variantButtons.push(
           `<button type="button" class="variant-btn is-primary" data-dl-url="${escapeHtml(item.zip_download_url)}" data-dl-ext="_gallery.zip" data-dl-q="ZIP" data-dl-video="false">打包 ZIP (${item.gallery.length})</button>`
@@ -846,9 +930,74 @@
         );
       });
 
+      const primaryVideoVar = (item.variants || []).find((v) => !v.is_audio_only);
+      const primaryToken = primaryVideoVar ? extractTokenFromUrl(primaryVideoVar.download_url) : null;
+      if (primaryToken) {
+        variantButtons.push(
+          `<button type="button" class="variant-btn is-subtle" data-action="toggle-studio">✂ 裁剪/格式工坊</button>`
+        );
+      }
+
       variantButtons.push(
         `<button type="button" class="variant-btn is-subtle" data-action="meta">导出 JSON</button>`
       );
+
+      // Creator Clipping & Format Studio Drawer (v2.2)
+      let studioHtml = "";
+      if (primaryToken) {
+        const subOpts = (item.subtitles || [])
+          .filter((s) => s.token)
+          .map((s) => `<option value="${escapeHtml(s.token)}">内封软字幕: ${escapeHtml(s.label)}</option>`)
+          .join("");
+        const chapters = item.chapters || [];
+        const chaptersHtml =
+          chapters.length > 0
+            ? `<div class="chapter-strip">` +
+              chapters
+                .slice(0, 12)
+                .map(
+                  (c) =>
+                    `<button type="button" class="chapter-chip" data-ch-start="${escapeHtml(formatDuration(c.start_seconds))}" data-ch-end="${escapeHtml(formatDuration(c.end_seconds))}">${escapeHtml(c.title)} (${escapeHtml(formatDuration(c.start_seconds))})</button>`
+                )
+                .join("") +
+              `</div>`
+            : "";
+        const sbCount = (item.sponsor_segments || []).length;
+        const sbHtml =
+          sbCount > 0
+            ? `<label class="studio-field"><input type="checkbox" class="studio-sb" checked /> 剔除 SponsorBlock 广告段 (${sbCount} 处)</label>`
+            : "";
+
+        studioHtml = `
+          <div class="studio-drawer" ${item._studioOpen ? "" : "hidden"}>
+            ${chaptersHtml}
+            <div class="studio-grid">
+              <label class="studio-field">
+                <span>截取区间</span>
+                <input type="text" class="time-input studio-start" placeholder="00:00" value="${escapeHtml(item._clipStart || "")}" />
+                <span>~</span>
+                <input type="text" class="time-input studio-end" placeholder="${escapeHtml(duration || "结束")}" value="${escapeHtml(item._clipEnd || "")}" />
+              </label>
+              <label class="studio-field">
+                <span>输出格式</span>
+                <select class="studio-mode">
+                  <option value="h264_mp4">兼容 H.264 视频 (.mp4)</option>
+                  <option value="mux_mp4">原流快速封装 (.mp4)</option>
+                  <option value="mute_mp4">纯画面静音流 (.mp4)</option>
+                  <option value="gif">高清调色板动图 (.gif)</option>
+                  <option value="mp3">MP3 320k 含专辑封面 (.mp3)</option>
+                  <option value="m4a">M4A 原生音频含封面 (.m4a)</option>
+                  <option value="flac">FLAC 无损音乐含封面 (.flac)</option>
+                  <option value="wav">WAV 无损剪辑原声 (.wav)</option>
+                  <option value="opus">OPUS 高压缩音频 (.opus)</option>
+                </select>
+              </label>
+              ${subOpts ? `<label class="studio-field"><select class="studio-sub"><option value="">不内封字幕</option>${subOpts}</select></label>` : ""}
+              ${sbHtml}
+              <button type="button" class="primary-btn" style="height:30px;padding:0 12px;font-size:12px;" data-action="run-studio">开始处理并下载</button>
+            </div>
+          </div>`;
+      }
 
       let galleryHtml = "";
       if ((item.gallery || []).length > 0) {
@@ -858,7 +1007,7 @@
             .map(
               (g) => `
           <div class="gallery-item">
-            <img src="${escapeHtml(g.preview_url)}" alt="图集 ${g.index}" loading="lazy" />
+            <img src="${escapeHtml(withAuthUrl(g.preview_url))}" alt="图集 ${g.index}" loading="lazy" />
             <div class="gallery-actions">
               ${g.live_video_url ? `<button type="button" class="gallery-chip" data-dl-url="${escapeHtml(g.live_video_url)}" data-dl-ext="_live_${g.index}.mp4" data-dl-q="Live" data-dl-video="true">实况</button>` : ""}
               <button type="button" class="gallery-chip" data-dl-url="${escapeHtml(g.download_url)}" data-dl-ext="_${String(g.index).padStart(2, "0")}.jpg" data-dl-q="IMG${g.index}" data-dl-video="false">保存</button>
@@ -894,7 +1043,7 @@
               ${ctrlBtnsHtml}
             </div>
             <div class="progress-track">
-              <div class="progress-fill${item._completed ? " done" : ""}" style="width:${item._completed ? 100 : (item._progress.pct || 20)}%"></div>
+              <div class="progress-fill${item._completed ? " done" : ""}" style="width:${item._completed ? 100 : item._progress.pct || 20}%"></div>
             </div>
           </div>`
         : "";
@@ -910,6 +1059,8 @@
               <div class="task-badges">
                 <span class="plat-badge ${escapeHtml(item.platform)}">${escapeHtml(item.platform_label || item.platform)}</span>
                 <span class="engine-tag">${escapeHtml(item.extractor_engine || "")}</span>
+                ${(item.sponsor_segments || []).length > 0 ? `<span class="archive-pill">SponsorBlock ${(item.sponsor_segments || []).length}段</span>` : ""}
+                ${item.already_downloaded && !item._completed ? `<span class="archive-pill">已下载过</span>` : ""}
                 ${item._completed ? `<span class="status-pill">已完成</span>` : ""}
               </div>
               <button type="button" class="remove-btn" data-action="remove" title="移除任务" aria-label="移除任务">✕</button>
@@ -917,6 +1068,7 @@
             <h3 class="task-title">${escapeHtml(item.title)}</h3>
             <div class="task-author">${escapeHtml(item.author)}${item.author_handle ? ` · ${escapeHtml(item.author_handle)}` : ""}</div>
             <div class="variant-row">${variantButtons.join("")}</div>
+            ${studioHtml}
             ${progressHtml}
           </div>
         </div>
@@ -940,6 +1092,56 @@
       const metaBtn = card.querySelector('[data-action="meta"]');
       if (metaBtn) metaBtn.addEventListener("click", () => exportMetadataJson(item));
 
+      const toggleStudioBtn = card.querySelector('[data-action="toggle-studio"]');
+      if (toggleStudioBtn) {
+        toggleStudioBtn.addEventListener("click", () => {
+          item._studioOpen = !item._studioOpen;
+          const drawer = card.querySelector(".studio-drawer");
+          if (drawer) drawer.hidden = !item._studioOpen;
+        });
+      }
+
+      card.querySelectorAll("[data-ch-start]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const stIn = card.querySelector(".studio-start");
+          const edIn = card.querySelector(".studio-end");
+          if (stIn) stIn.value = chip.getAttribute("data-ch-start") || "";
+          if (edIn) edIn.value = chip.getAttribute("data-ch-end") || "";
+        });
+      });
+
+      const runStudioBtn = card.querySelector('[data-action="run-studio"]');
+      if (runStudioBtn && primaryToken) {
+        runStudioBtn.addEventListener("click", () => {
+          const stVal = (card.querySelector(".studio-start")?.value || "").trim();
+          const edVal = (card.querySelector(".studio-end")?.value || "").trim();
+          const modeVal = card.querySelector(".studio-mode")?.value || "h264_mp4";
+          const subTok = card.querySelector(".studio-sub")?.value || "";
+          const rmSb = Boolean(card.querySelector(".studio-sb")?.checked);
+          item._clipStart = stVal;
+          item._clipEnd = edVal;
+
+          const ext = MODE_EXT_MAP[modeVal] || ".mp4";
+          const clipLabel = stVal || edVal ? `${stVal || "0"}_${edVal || "end"}` : modeVal.toUpperCase();
+          const fname = formatFilename(item, ext, clipLabel);
+          const jobPayload = {
+            token: primaryToken,
+            mode: modeVal,
+            filename: fname,
+            start_time: stVal || null,
+            end_time: edVal || null,
+            subtitle_token: subTok || null,
+            remove_sponsor: rmSb,
+            sponsor_segments: rmSb ? item.sponsor_segments || [] : [],
+            use_aria2: true,
+          };
+          enqueueDownload(item, primaryVideoVar.download_url, fname, {
+            isVideo: !["mp3", "m4a", "flac", "wav", "opus", "gif"].includes(modeVal),
+            jobPayload,
+          });
+        });
+      }
+
       card.querySelectorAll("[data-dl-url]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const dlUrl = btn.getAttribute("data-dl-url");
@@ -962,7 +1164,10 @@
     try {
       const resp = await fetch("/api/v1/health");
       const data = await resp.json();
-      engineStatus.textContent = `引擎就绪 v${data.version} · yt-dlp ${data.yt_dlp_version}${data.ffmpeg_available ? " · FFmpeg" : ""}`;
+      const flags = [`yt-dlp ${data.yt_dlp_version}`];
+      if (data.ffmpeg_available) flags.push("FFmpeg");
+      if (data.aria2_available) flags.push("Aria2");
+      engineStatus.textContent = `引擎就绪 v${data.version} · ${flags.join(" · ")}`;
     } catch (_) {
       engineStatus.textContent = "解析引擎离线";
     }
@@ -974,7 +1179,7 @@
     modal.hidden = false;
     body.innerHTML = `<p class="loading-copy">正在获取各平台构建状态…</p>`;
     try {
-      const resp = await fetch("/api/v1/clients/info");
+      const resp = await apiFetch("/api/v1/clients/info");
       const data = await resp.json();
       const rows = [];
 
@@ -982,13 +1187,15 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.0)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>
-            ${data.browser_extension.ready
-              ? `<a class="primary-btn client-link-btn" href="${escapeHtml(data.browser_extension.download_url)}" download="omnidown-browser-extension.zip">下载扩展 ZIP</a>`
-              : `<span class="plat-chip">未就绪</span>`}
+            ${
+              data.browser_extension.ready
+                ? `<a class="primary-btn client-link-btn" href="${escapeHtml(withAuthUrl(data.browser_extension.download_url))}" download="omnidown-browser-extension.zip">下载扩展 ZIP</a>`
+                : `<span class="plat-chip">未就绪</span>`
+            }
           </div>`);
       }
 
@@ -999,15 +1206,17 @@
             <p>${escapeHtml((data.android.features || []).join(" · "))}</p>
             <span class="client-meta">${data.android.ready ? `已就绪 · ${data.android.size_mb} MB` : "等待构建完成"}</span>
           </div>
-          ${data.android.ready
-            ? `<a class="primary-btn client-link-btn" href="${escapeHtml(data.android.download_url)}" download="omnidown-android.apk">下载 APK</a>`
-            : `<span class="plat-chip">构建中</span>`}
+          ${
+            data.android.ready
+              ? `<a class="primary-btn client-link-btn" href="${escapeHtml(withAuthUrl(data.android.download_url))}" download="omnidown-android.apk">下载 APK</a>`
+              : `<span class="plat-chip">构建中</span>`
+          }
         </div>`);
 
       rows.push(`
         <div class="client-row">
           <div class="client-info">
-            <h4>macOS 桌面端 (.dmg)</h4>
+            <h4>macOS 桌面端 (.dmg + 内嵌 FFmpeg/Sidecar)</h4>
             <p>${escapeHtml(data.macos.note)}</p>
             <span class="client-meta">${escapeHtml(data.macos.filename)}</span>
           </div>
@@ -1017,7 +1226,7 @@
       rows.push(`
         <div class="client-row">
           <div class="client-info">
-            <h4>Windows 桌面端 (x64)</h4>
+            <h4>Windows 桌面端 (x64 + 内嵌 FFmpeg/Sidecar)</h4>
             <p>${escapeHtml(data.windows.note)}</p>
             <span class="client-meta">${escapeHtml(data.windows.filename)}</span>
           </div>
@@ -1068,8 +1277,20 @@
     state.namingTemplate = prev;
   }
 
+  async function refreshEngineMetaInPrefs() {
+    const el = $("engine-detail-meta");
+    if (!el) return;
+    try {
+      const resp = await apiFetch("/api/v1/system/engine");
+      if (!resp.ok) return;
+      const d = await resp.json();
+      el.textContent = `yt-dlp ${d.yt_dlp_version}${d.yt_dlp_hot_patched ? " (热更)" : ""} · 已去重账本 ${d.archive_count} 条 · 临时缓存 ${d.temp_cache_mb} MB`;
+    } catch (_) {}
+  }
+
   function openPrefsModal() {
     $("input-naming-tpl").value = state.namingTemplate;
+    $("input-api-key").value = state.apiKey;
     updateNamingPreview();
     document.querySelectorAll("#concurrency-group .seg-btn").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.conc) === state.maxConcurrency);
@@ -1078,23 +1299,46 @@
       b.classList.toggle("active", Number(b.dataset.thresh) === state.largeFileMb);
     });
     $("modal-prefs").hidden = false;
+    refreshEngineMetaInPrefs();
   }
 
   async function openCookiesModal() {
     const modal = $("modal-cookies");
     const body = $("cookies-body");
     modal.hidden = false;
-    body.innerHTML = `<p class="loading-copy">读取 Cookie 配置中…</p>`;
+    body.innerHTML = `<p class="loading-copy">读取 Cookie 与本机浏览器配置中…</p>`;
     try {
-      const resp = await fetch("/api/v1/settings/cookies");
+      const resp = await apiFetch("/api/v1/settings/cookies");
       const data = await resp.json();
+      const browsers = data.local_browsers || [];
+      const browserBtns = browsers
+        .map(
+          (b) =>
+            `<button type="button" class="${b.detected ? "secondary-btn" : "ghost-btn"}" data-import-browser="${escapeHtml(b.id)}">${escapeHtml(b.label)}${b.detected ? " (已检测)" : ""}</button>`
+        )
+        .join("");
+
+      const browserCard = `
+        <div class="cookie-item">
+          <div class="cookie-head">
+            <strong>从本机桌面浏览器一键导入登录态 (v3.0)</strong>
+            <span class="cookie-status">桌面端本地运行可免复制一键同步全部站点 Cookie</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;">
+            ${browserBtns}
+          </div>
+        </div>`;
+
       const labels = {
         douyin: "抖音 (douyin.com)",
         xiaohongshu: "小红书 (xiaohongshu.com)",
+        kuaishou: "快手 (kuaishou.com)",
+        weibo: "微博 (weibo.com / m.weibo.cn)",
         twitter_x: "X / Twitter (x.com)",
         universal: "通用站点 (YouTube / Bilibili / Vimeo 等)",
       };
-      body.innerHTML = Object.entries(labels)
+
+      const slotsHtml = Object.entries(labels)
         .map(([key, label]) => {
           const info = (data.cookies && data.cookies[key]) || { configured: false };
           return `
@@ -1114,6 +1358,31 @@
         })
         .join("");
 
+      body.innerHTML = browserCard + slotsHtml;
+
+      body.querySelectorAll("[data-import-browser]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const bid = btn.getAttribute("data-import-browser");
+          btn.disabled = true;
+          toast(`正在读取本机 ${bid} 浏览器登录 Cookie…`, "info");
+          try {
+            const r = await apiFetch("/api/v1/settings/browser-cookies/import", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ browser: bid }),
+            });
+            const res = await r.json();
+            if (!r.ok) throw new Error(res.detail || "导入失败");
+            toast(`成功从 ${bid} 同步 ${res.total_platforms_imported} 个平台登录态`, "success");
+            openCookiesModal();
+          } catch (err) {
+            toast(err.message, "error");
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+
       body.querySelectorAll("[data-save-cookie]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const plat = btn.getAttribute("data-save-cookie");
@@ -1123,7 +1392,7 @@
             toast("请输入 Cookie 内容", "error");
             return;
           }
-          const r = await fetch("/api/v1/settings/cookies", {
+          const r = await apiFetch("/api/v1/settings/cookies", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ platform: plat, cookie: val }),
@@ -1140,7 +1409,7 @@
       body.querySelectorAll("[data-del-cookie]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const plat = btn.getAttribute("data-del-cookie");
-          const r = await fetch(`/api/v1/settings/cookies/${plat}`, { method: "DELETE" });
+          const r = await apiFetch(`/api/v1/settings/cookies/${plat}`, { method: "DELETE" });
           if (r.ok) {
             toast("已清除该平台 Cookie", "info");
             openCookiesModal();
@@ -1268,7 +1537,7 @@
     $("btn-open-prefs").addEventListener("click", openPrefsModal);
     $("btn-open-cookies").addEventListener("click", openCookiesModal);
 
-    // Preferences modal interactions
+    // Preferences & Engine Hot-Update interactions
     $("input-naming-tpl").addEventListener("input", updateNamingPreview);
     document.querySelectorAll("[data-tpl]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1290,8 +1559,45 @@
         );
       });
     });
+
+    $("btn-hot-update-ytdlp").addEventListener("click", async () => {
+      const btn = $("btn-hot-update-ytdlp");
+      btn.disabled = true;
+      btn.textContent = "正在检查并热更新…";
+      try {
+        const resp = await apiFetch("/api/v1/system/update-ytdlp", { method: "POST" });
+        const d = await resp.json();
+        if (!resp.ok) throw new Error(d.detail || "热更新失败");
+        toast(d.message || "内核检查完成", "success");
+        await refreshEngineMetaInPrefs();
+        await refreshHealth();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ 在线热更新 yt-dlp 内核";
+      }
+    });
+
+    $("btn-clear-archive").addEventListener("click", async () => {
+      const r = await apiFetch("/api/v1/archive", { method: "DELETE" });
+      if (r.ok) {
+        toast("已清空 SQLite 已下载去重账本", "info");
+        refreshEngineMetaInPrefs();
+      }
+    });
+
+    $("btn-cleanup-cache").addEventListener("click", async () => {
+      const r = await apiFetch("/api/v1/system/cleanup-cache", { method: "POST" });
+      if (r.ok) {
+        toast("已清理服务端临时转码缓存", "success");
+        refreshEngineMetaInPrefs();
+      }
+    });
+
     $("btn-save-prefs").addEventListener("click", () => {
       state.namingTemplate = ($("input-naming-tpl").value || "{author}_{title}").trim();
+      state.apiKey = ($("input-api-key").value || "").trim();
       const activeConc = document.querySelector("#concurrency-group .seg-btn.active");
       if (activeConc) state.maxConcurrency = Number(activeConc.dataset.conc);
       const activeThresh = document.querySelector("#threshold-group .seg-btn.active");
@@ -1299,10 +1605,11 @@
       savePrefs();
       $("modal-prefs").hidden = true;
       pumpWaitQueue();
-      toast("下载偏好与命名模板已生效", "success");
+      refreshHealth();
+      toast("偏好设置与访问密钥已生效", "success");
     });
 
-    // Playlist modal interactions
+    // Playlist / Profile modal interactions
     $("btn-pl-all").addEventListener("click", () => {
       state.playlistEntries.forEach((e) => {
         e.selected = true;
@@ -1314,6 +1621,13 @@
         e.selected = !e.selected;
       });
       renderPlaylistModalEntries();
+    });
+    $("btn-pl-skip-done").addEventListener("click", () => {
+      state.playlistEntries.forEach((e) => {
+        e.selected = !e.already_downloaded;
+      });
+      renderPlaylistModalEntries();
+      toast("已自动跳过历史已下载作品", "info");
     });
     $("btn-pl-confirm").addEventListener("click", () => {
       const urls = state.playlistEntries.filter((e) => e.selected).map((e) => e.url);
@@ -1335,7 +1649,6 @@
       });
     });
 
-    // Global paste shortcut
     document.addEventListener("paste", (e) => {
       const tag = (document.activeElement && document.activeElement.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA") return;
@@ -1348,7 +1661,6 @@
       }
     });
 
-    // Full-window Drag & Drop
     window.addEventListener("dragenter", (e) => {
       e.preventDefault();
       state.dragDepth += 1;

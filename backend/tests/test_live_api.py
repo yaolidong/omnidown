@@ -19,7 +19,7 @@ def test_health_endpoint():
     assert data["status"] == "ok"
     assert data["ffmpeg_available"] is True
     assert data["yt_dlp_version"].startswith("2026.")
-    assert len(data["supported_platforms"]) == 4
+    assert len(data["supported_platforms"]) == 6
 
 
 def test_cookie_settings_lifecycle():

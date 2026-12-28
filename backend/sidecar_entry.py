@@ -11,6 +11,10 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from app.binaries import prepend_hot_plugin_path
+
+prepend_hot_plugin_path()
+
 import uvicorn
 from app.main import app
 

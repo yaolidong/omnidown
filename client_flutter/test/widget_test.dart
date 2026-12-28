@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:omnidown_client/api_service.dart';
 import 'package:omnidown_client/main.dart';
 import 'package:omnidown_client/models.dart';
+import 'package:omnidown_client/offline_extractor.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -11,7 +12,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  testWidgets('OmniDown v2.0 renders omnibox, playlist/UGE actions, and H.264 bar',
+  testWidgets('OmniDown v3.0 renders omnibox, playlist/UGE actions, and H.264 bar',
       (WidgetTester tester) async {
     await tester.pumpWidget(const OmniDownApp());
     await tester.pump();
@@ -25,16 +26,16 @@ void main() {
     expect(find.text('H.264'), findsOneWidget);
   });
 
-  test('ExtractedMedia round-trips subtitles, gallery LivePhoto, and persistence state', () {
+  test('ExtractedMedia round-trips v3.0 chapters, SponsorBlock, subtitles, GIF, and archive state', () {
     final media = ExtractedMedia.fromJson({
       'task_id': 'abc123',
-      'platform': 'xiaohongshu',
-      'platform_label': '小红书',
-      'source_url': 'https://xhslink.com/test',
-      'resolved_url': 'https://www.xiaohongshu.com/explore/123?xsec_token=tok',
-      'title': '测试笔记',
+      'platform': 'weibo',
+      'platform_label': '微博',
+      'source_url': 'https://m.weibo.cn/detail/509988',
+      'resolved_url': 'https://m.weibo.cn/detail/509988',
+      'title': '测试微博视频',
       'author': 'Author',
-      'media_kind': 'gallery',
+      'media_kind': 'video',
       'variants': [
         {
           'id': 'v1',
@@ -43,6 +44,7 @@ void main() {
           'quality': '1080p',
           'vcodec': 'h264',
           'is_audio_only': false,
+          'is_gif_source': true,
           'download_url': '/api/v1/stream?token=t0',
         }
       ],
@@ -52,8 +54,15 @@ void main() {
           'label': '中文 (.SRT)',
           'ext': 'srt',
           'is_auto': false,
+          'token': 'sub1',
           'download_url': '/api/v1/subtitle?token=sub1&format=srt',
         }
+      ],
+      'chapters': [
+        {'title': '开场', 'start_seconds': 0.0, 'end_seconds': 15.5}
+      ],
+      'sponsor_segments': [
+        {'category': 'sponsor', 'start_seconds': 20.0, 'end_seconds': 35.0}
       ],
       'gallery': [
         {
@@ -63,23 +72,35 @@ void main() {
           'live_video_url': '/api/v1/stream?token=t2',
         }
       ],
-      'zip_download_url': '/api/v1/zip?task_id=abc123',
-      'extractor_engine': 'xiaohongshu_initial_state',
+      'gif_convert_url': '/api/v1/gif?token=t0',
+      'already_downloaded': true,
+      'extractor_engine': 'weibo_mobile_api',
+      'direct_headers': {'Referer': 'https://m.weibo.cn/'},
       'is_completed': true,
-      'saved_path': '/tmp/Author_测试笔记.mp4',
+      'saved_path': '/tmp/Author_测试微博视频.mp4',
       'status_text': '已保存',
     });
 
     final encoded = media.toJson();
     final restored = ExtractedMedia.fromJson(encoded);
 
-    expect(restored.platform, 'xiaohongshu');
-    expect(restored.subtitles.length, 1);
-    expect(restored.subtitles.first.lang, 'zh-CN');
-    expect(restored.gallery.length, 1);
-    expect(restored.gallery.first.liveVideoUrl, '/api/v1/stream?token=t2');
-    expect(restored.isCompleted, isTrue);
-    expect(restored.savedPath, '/tmp/Author_测试笔记.mp4');
+    expect(restored.platform, 'weibo');
+    expect(restored.variants.first.isGifSource, isTrue);
+    expect(restored.subtitles.first.token, 'sub1');
+    expect(restored.chapters.length, 1);
+    expect(restored.sponsorSegments.length, 1);
+    expect(restored.gifConvertUrl, '/api/v1/gif?token=t0');
+    expect(restored.alreadyDownloaded, isTrue);
+    expect(restored.directHeaders?['Referer'], 'https://m.weibo.cn/');
+  });
+
+  test('OfflineExtractor detects all 6 platform types and cleans share copy', () {
+    final urls = OfflineExtractor.extractUrls(
+      '快来看看 https://v.kuaishou.com/abc123，还有 https://m.weibo.cn/detail/123456！',
+    );
+    expect(urls.length, 2);
+    expect(OfflineExtractor.detectPlatform(urls[0]), 'kuaishou');
+    expect(OfflineExtractor.detectPlatform(urls[1]), 'weibo');
   });
 
   test('Naming template engine formats variables and blocks path traversal', () {

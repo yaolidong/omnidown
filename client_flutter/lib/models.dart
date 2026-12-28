@@ -8,6 +8,7 @@ class MediaVariant {
   final int? filesize;
   final String? vcodec;
   final bool isAudioOnly;
+  final bool isGifSource;
   final String downloadUrl;
 
   const MediaVariant({
@@ -20,6 +21,7 @@ class MediaVariant {
     this.filesize,
     this.vcodec,
     required this.isAudioOnly,
+    this.isGifSource = false,
     required this.downloadUrl,
   });
 
@@ -34,6 +36,7 @@ class MediaVariant {
       filesize: json['filesize'] is int ? json['filesize'] as int : null,
       vcodec: json['vcodec']?.toString(),
       isAudioOnly: json['is_audio_only'] == true,
+      isGifSource: json['is_gif_source'] == true,
       downloadUrl: (json['download_url'] ?? '').toString(),
     );
   }
@@ -48,6 +51,7 @@ class MediaVariant {
         'filesize': filesize,
         'vcodec': vcodec,
         'is_audio_only': isAudioOnly,
+        'is_gif_source': isGifSource,
         'download_url': downloadUrl,
       };
 }
@@ -57,6 +61,7 @@ class SubtitleTrack {
   final String label;
   final String ext;
   final bool isAuto;
+  final String? token;
   final String downloadUrl;
 
   const SubtitleTrack({
@@ -64,6 +69,7 @@ class SubtitleTrack {
     required this.label,
     required this.ext,
     required this.isAuto,
+    this.token,
     required this.downloadUrl,
   });
 
@@ -73,6 +79,7 @@ class SubtitleTrack {
       label: (json['label'] ?? 'SRT').toString(),
       ext: (json['ext'] ?? 'srt').toString(),
       isAuto: json['is_auto'] == true,
+      token: json['token']?.toString(),
       downloadUrl: (json['download_url'] ?? '').toString(),
     );
   }
@@ -82,7 +89,60 @@ class SubtitleTrack {
         'label': label,
         'ext': ext,
         'is_auto': isAuto,
+        'token': token,
         'download_url': downloadUrl,
+      };
+}
+
+class ChapterItem {
+  final String title;
+  final double startSeconds;
+  final double endSeconds;
+
+  const ChapterItem({
+    required this.title,
+    required this.startSeconds,
+    required this.endSeconds,
+  });
+
+  factory ChapterItem.fromJson(Map<String, dynamic> json) {
+    return ChapterItem(
+      title: (json['title'] ?? '章节').toString(),
+      startSeconds: (json['start_seconds'] as num?)?.toDouble() ?? 0.0,
+      endSeconds: (json['end_seconds'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'start_seconds': startSeconds,
+        'end_seconds': endSeconds,
+      };
+}
+
+class SponsorSegment {
+  final String category;
+  final double startSeconds;
+  final double endSeconds;
+
+  const SponsorSegment({
+    required this.category,
+    required this.startSeconds,
+    required this.endSeconds,
+  });
+
+  factory SponsorSegment.fromJson(Map<String, dynamic> json) {
+    return SponsorSegment(
+      category: (json['category'] ?? 'sponsor').toString(),
+      startSeconds: (json['start_seconds'] as num?)?.toDouble() ?? 0.0,
+      endSeconds: (json['end_seconds'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'category': category,
+        'start_seconds': startSeconds,
+        'end_seconds': endSeconds,
       };
 }
 
@@ -130,10 +190,15 @@ class ExtractedMedia {
   final String mediaKind;
   final List<MediaVariant> variants;
   final List<SubtitleTrack> subtitles;
+  final List<ChapterItem> chapters;
+  final List<SponsorSegment> sponsorSegments;
   final List<GalleryItem> gallery;
   final String? audioExtractUrl;
+  final String? gifConvertUrl;
   final String? zipDownloadUrl;
+  final bool alreadyDownloaded;
   final String extractorEngine;
+  final Map<String, String>? directHeaders;
 
   // Client download lifecycle state
   bool isDownloading = false;
@@ -146,6 +211,7 @@ class ExtractedMedia {
   String? activeDownloadUrl;
   String? activeSuffix;
   String? activeQuality;
+  Map<String, dynamic>? activeJobPayload;
 
   ExtractedMedia({
     required this.taskId,
@@ -161,16 +227,28 @@ class ExtractedMedia {
     required this.mediaKind,
     required this.variants,
     required this.subtitles,
+    this.chapters = const [],
+    this.sponsorSegments = const [],
     required this.gallery,
     this.audioExtractUrl,
+    this.gifConvertUrl,
     this.zipDownloadUrl,
+    this.alreadyDownloaded = false,
     required this.extractorEngine,
+    this.directHeaders,
     this.isCompleted = false,
     this.savedPath,
     this.statusText = '',
   });
 
   factory ExtractedMedia.fromJson(Map<String, dynamic> json) {
+    Map<String, String>? parsedHeaders;
+    if (json['direct_headers'] is Map) {
+      parsedHeaders = (json['direct_headers'] as Map).map(
+        (k, v) => MapEntry(k.toString(), v.toString()),
+      );
+    }
+
     return ExtractedMedia(
       taskId: (json['task_id'] ?? '').toString(),
       platform: (json['platform'] ?? 'universal').toString(),
@@ -193,13 +271,24 @@ class ExtractedMedia {
           .whereType<Map<String, dynamic>>()
           .map(SubtitleTrack.fromJson)
           .toList(),
+      chapters: (json['chapters'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(ChapterItem.fromJson)
+          .toList(),
+      sponsorSegments: (json['sponsor_segments'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(SponsorSegment.fromJson)
+          .toList(),
       gallery: (json['gallery'] as List<dynamic>? ?? [])
           .whereType<Map<String, dynamic>>()
           .map(GalleryItem.fromJson)
           .toList(),
       audioExtractUrl: json['audio_extract_url']?.toString(),
+      gifConvertUrl: json['gif_convert_url']?.toString(),
       zipDownloadUrl: json['zip_download_url']?.toString(),
+      alreadyDownloaded: json['already_downloaded'] == true,
       extractorEngine: (json['extractor_engine'] ?? '').toString(),
+      directHeaders: parsedHeaders,
       isCompleted: json['is_completed'] == true,
       savedPath: json['saved_path']?.toString(),
       statusText: (json['status_text'] ?? '').toString(),
@@ -220,10 +309,15 @@ class ExtractedMedia {
         'media_kind': mediaKind,
         'variants': variants.map((v) => v.toJson()).toList(),
         'subtitles': subtitles.map((s) => s.toJson()).toList(),
+        'chapters': chapters.map((c) => c.toJson()).toList(),
+        'sponsor_segments': sponsorSegments.map((s) => s.toJson()).toList(),
         'gallery': gallery.map((g) => g.toJson()).toList(),
         'audio_extract_url': audioExtractUrl,
+        'gif_convert_url': gifConvertUrl,
         'zip_download_url': zipDownloadUrl,
+        'already_downloaded': alreadyDownloaded,
         'extractor_engine': extractorEngine,
+        if (directHeaders != null) 'direct_headers': directHeaders,
         'is_completed': isCompleted,
         'saved_path': savedPath,
         'status_text': isCompleted ? statusText : '',
@@ -236,6 +330,7 @@ class PlaylistEntryItem {
   final String title;
   final String url;
   final double? durationSeconds;
+  final bool alreadyDownloaded;
   bool selected;
 
   PlaylistEntryItem({
@@ -244,6 +339,7 @@ class PlaylistEntryItem {
     required this.title,
     required this.url,
     this.durationSeconds,
+    this.alreadyDownloaded = false,
     this.selected = true,
   });
 
@@ -256,6 +352,7 @@ class PlaylistEntryItem {
       durationSeconds: (json['duration_seconds'] is num)
           ? (json['duration_seconds'] as num).toDouble()
           : null,
+      alreadyDownloaded: json['already_downloaded'] == true,
     );
   }
 }
@@ -265,6 +362,7 @@ class PlaylistInspectResult {
   final String playlistTitle;
   final String? uploader;
   final int totalCount;
+  final int skippedArchivedCount;
   final List<PlaylistEntryItem> entries;
 
   const PlaylistInspectResult({
@@ -272,6 +370,7 @@ class PlaylistInspectResult {
     required this.playlistTitle,
     this.uploader,
     required this.totalCount,
+    this.skippedArchivedCount = 0,
     required this.entries,
   });
 
@@ -281,6 +380,7 @@ class PlaylistInspectResult {
       playlistTitle: (json['playlist_title'] ?? '播放列表').toString(),
       uploader: json['uploader']?.toString(),
       totalCount: (json['total_count'] ?? 0) as int,
+      skippedArchivedCount: (json['skipped_archived_count'] ?? 0) as int,
       entries: (json['entries'] as List<dynamic>? ?? [])
           .whereType<Map<String, dynamic>>()
           .map(PlaylistEntryItem.fromJson)
@@ -316,10 +416,12 @@ class ExtractBatchResult {
   final List<String> detectedUrls;
   final List<ExtractedMedia> items;
   final List<ExtractErrorItem> errors;
+  final bool usedOfflineEngine;
 
   const ExtractBatchResult({
     required this.detectedUrls,
     required this.items,
     required this.errors,
+    this.usedOfflineEngine = false,
   });
 }

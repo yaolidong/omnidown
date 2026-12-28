@@ -14,6 +14,12 @@ function detectPlatformFromUrl(rawUrl) {
     ) {
       return "xiaohongshu";
     }
+    if (host.endsWith("kuaishou.com") || host.endsWith("chenzhongtech.com")) {
+      return "kuaishou";
+    }
+    if (host.endsWith("weibo.com") || host.endsWith("weibo.cn")) {
+      return "weibo";
+    }
     if (
       host.endsWith("x.com") ||
       host.endsWith("twitter.com") ||

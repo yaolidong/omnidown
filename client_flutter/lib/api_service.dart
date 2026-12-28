@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'models.dart';
+import 'offline_extractor.dart';
 
 class DownloadPausedException implements Exception {
   final int bytesSaved;
@@ -32,8 +33,9 @@ class DownloadCancelToken {
 class OmniDownApiService {
   String baseUrl;
   String? customSaveDir;
+  String? apiKey;
 
-  OmniDownApiService(this.baseUrl, {this.customSaveDir});
+  OmniDownApiService(this.baseUrl, {this.customSaveDir, this.apiKey});
 
   static String defaultBaseUrl() {
     if (!kIsWeb && Platform.isAndroid) {
@@ -50,17 +52,42 @@ class OmniDownApiService {
     return s;
   }
 
-  String resolveUrl(String pathOrUrl) {
-    if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
-      return pathOrUrl;
+  Map<String, String> _authHeaders({bool json = false}) {
+    final hdrs = <String, String>{};
+    if (json) hdrs['Content-Type'] = 'application/json';
+    if (apiKey != null && apiKey!.trim().isNotEmpty) {
+      hdrs['X-OmniDown-Key'] = apiKey!.trim();
     }
-    final prefix = pathOrUrl.startsWith('/') ? '' : '/';
-    return '${_cleanBase()}$prefix$pathOrUrl';
+    return hdrs;
+  }
+
+  String resolveUrl(String pathOrUrl) {
+    String resolved;
+    if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
+      resolved = pathOrUrl;
+      if (!resolved.startsWith(_cleanBase())) {
+        return resolved;
+      }
+    } else {
+      final prefix = pathOrUrl.startsWith('/') ? '' : '/';
+      resolved = '${_cleanBase()}$prefix$pathOrUrl';
+    }
+    if (apiKey != null && apiKey!.trim().isNotEmpty) {
+      final u = Uri.tryParse(resolved);
+      if (u != null && !u.queryParameters.containsKey('api_key')) {
+        final qp = Map<String, String>.from(u.queryParameters);
+        qp['api_key'] = apiKey!.trim();
+        return u.replace(queryParameters: qp).toString();
+      }
+    }
+    return resolved;
   }
 
   Future<Map<String, dynamic>> checkHealth() async {
     final uri = Uri.parse('${_cleanBase()}/api/v1/health');
-    final resp = await http.get(uri).timeout(const Duration(seconds: 6));
+    final resp = await http
+        .get(uri, headers: _authHeaders())
+        .timeout(const Duration(seconds: 6));
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}');
     }
@@ -73,17 +100,36 @@ class OmniDownApiService {
     bool forceH264 = false,
   }) async {
     final uri = Uri.parse('${_cleanBase()}/api/v1/extract');
-    final resp = await http
-        .post(
-          uri,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({
-            'text': text,
-            'quality_preset': preset,
-            'force_h264': forceH264,
-          }),
-        )
-        .timeout(const Duration(seconds: 45));
+    http.Response resp;
+    try {
+      resp = await http
+          .post(
+            uri,
+            headers: _authHeaders(json: true),
+            body: jsonEncode({
+              'text': text,
+              'quality_preset': preset,
+              'force_h264': forceH264,
+            }),
+          )
+          .timeout(const Duration(seconds: 45));
+    } on SocketException {
+      final off = await OfflineExtractor.extractBatchOffline(text);
+      return ExtractBatchResult(
+        detectedUrls: off.detectedUrls,
+        items: off.items,
+        errors: off.errors,
+        usedOfflineEngine: true,
+      );
+    } on TimeoutException {
+      final off = await OfflineExtractor.extractBatchOffline(text);
+      return ExtractBatchResult(
+        detectedUrls: off.detectedUrls,
+        items: off.items,
+        errors: off.errors,
+        usedOfflineEngine: true,
+      );
+    }
 
     final decoded =
         jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
@@ -111,7 +157,7 @@ class OmniDownApiService {
     final resp = await http
         .post(
           uri,
-          headers: {'Content-Type': 'application/json'},
+          headers: _authHeaders(json: true),
           body: jsonEncode({'url': url, 'limit': limit}),
         )
         .timeout(const Duration(seconds: 25));
@@ -128,7 +174,7 @@ class OmniDownApiService {
     final resp = await http
         .post(
           uri,
-          headers: {'Content-Type': 'application/json'},
+          headers: _authHeaders(json: true),
           body: jsonEncode({'url': url, 'wait_ms': 3500}),
         )
         .timeout(const Duration(seconds: 30));
@@ -140,9 +186,42 @@ class OmniDownApiService {
     return ExtractedMedia.fromJson(decoded);
   }
 
+  Future<Map<String, dynamic>> hotUpdateYtDlp() async {
+    final uri = Uri.parse('${_cleanBase()}/api/v1/system/update-ytdlp');
+    final resp = await http
+        .post(uri, headers: _authHeaders())
+        .timeout(const Duration(seconds: 50));
+    final decoded =
+        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    if (resp.statusCode >= 400) {
+      throw Exception(decoded['detail']?.toString() ?? '热更新失败');
+    }
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>> importLocalBrowserCookies(String browser) async {
+    final uri =
+        Uri.parse('${_cleanBase()}/api/v1/settings/browser-cookies/import');
+    final resp = await http
+        .post(
+          uri,
+          headers: _authHeaders(json: true),
+          body: jsonEncode({'browser': browser}),
+        )
+        .timeout(const Duration(seconds: 20));
+    final decoded =
+        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    if (resp.statusCode >= 400) {
+      throw Exception(decoded['detail']?.toString() ?? '读取本机浏览器失败');
+    }
+    return decoded;
+  }
+
   Future<Map<String, dynamic>> fetchCookieStatus() async {
     final uri = Uri.parse('${_cleanBase()}/api/v1/settings/cookies');
-    final resp = await http.get(uri).timeout(const Duration(seconds: 6));
+    final resp = await http
+        .get(uri, headers: _authHeaders())
+        .timeout(const Duration(seconds: 6));
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}');
     }
@@ -154,7 +233,7 @@ class OmniDownApiService {
     final resp = await http
         .post(
           uri,
-          headers: {'Content-Type': 'application/json'},
+          headers: _authHeaders(json: true),
           body: jsonEncode({'platform': platform, 'cookie': cookie}),
         )
         .timeout(const Duration(seconds: 8));
@@ -170,8 +249,7 @@ class OmniDownApiService {
     String quality = 'HD',
     bool organizeByPlatform = false,
   }) {
-    final tpl =
-        template.trim().isEmpty ? '{author}_{title}' : template.trim();
+    final tpl = template.trim().isEmpty ? '{author}_{title}' : template.trim();
     final today = DateTime.now().toIso8601String().substring(0, 10);
     final rendered = tpl
         .replaceAll('{platform}', _sanitizeSegment(item.platformLabel, 24))
@@ -198,20 +276,14 @@ class OmniDownApiService {
   }
 
   Future<String> _pollAsyncTranscodeJob({
-    required String token,
-    required String mode,
-    required String filenameOnly,
+    required Map<String, dynamic> payload,
     required DownloadCancelToken cancelToken,
     required void Function(double progress, String label) onProgress,
   }) async {
     final createResp = await http.post(
       Uri.parse('${_cleanBase()}/api/v1/jobs'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'token': token,
-        'mode': mode,
-        'filename': filenameOnly,
-      }),
+      headers: _authHeaders(json: true),
+      body: jsonEncode(payload),
     );
     final job =
         jsonDecode(utf8.decode(createResp.bodyBytes)) as Map<String, dynamic>;
@@ -223,9 +295,11 @@ class OmniDownApiService {
     while (true) {
       if (cancelToken.isCanceled) throw const DownloadCanceledException();
       if (cancelToken.isPaused) throw const DownloadPausedException(0);
-      await Future<void>.delayed(const Duration(milliseconds: 700));
-      final stResp =
-          await http.get(Uri.parse('${_cleanBase()}/api/v1/jobs/$jobId'));
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+      final stResp = await http.get(
+        Uri.parse('${_cleanBase()}/api/v1/jobs/$jobId'),
+        headers: _authHeaders(),
+      );
       final st =
           jsonDecode(utf8.decode(stResp.bodyBytes)) as Map<String, dynamic>;
       if (stResp.statusCode >= 400) {
@@ -244,12 +318,12 @@ class OmniDownApiService {
     }
   }
 
-  String? _extractToken(String url) {
+  String? extractToken(String url) {
     final uri = Uri.tryParse(resolveUrl(url));
     return uri?.queryParameters['token'];
   }
 
-  /// Streams a download to disk supporting HTTP Range resume (`.part` file), Pause, and Cancel.
+  /// Streams a download to disk supporting HTTP Range resume (`.part` file), Pause, Cancel, and custom transcode jobs.
   Future<String> downloadToDevice({
     required String relativeOrFullUrl,
     required String relativeTargetPath,
@@ -257,6 +331,8 @@ class OmniDownApiService {
     required void Function(double progress, String label) onProgress,
     bool forceH264 = false,
     bool isVideo = true,
+    Map<String, String>? extraHeaders,
+    Map<String, dynamic>? customJobPayload,
   }) async {
     var effectiveUrl = relativeOrFullUrl;
     final baseDir = await resolveDownloadDirectory();
@@ -266,22 +342,38 @@ class OmniDownApiService {
     final partFile = File('${targetFile.path}.part');
     final filenameOnly = targetFile.uri.pathSegments.last;
 
-    // Run async server job with live % progress if MP3 extraction or Force H.264 requested
-    final tok = _extractToken(relativeOrFullUrl);
-    if (tok != null &&
-        (relativeOrFullUrl.contains('/api/v1/audio') ||
-            (forceH264 &&
-                isVideo &&
-                relativeOrFullUrl.contains('/api/v1/stream')))) {
-      final mode =
-          relativeOrFullUrl.contains('/api/v1/audio') ? 'mp3' : 'h264_mp4';
+    if (customJobPayload != null) {
+      final jobBody = Map<String, dynamic>.from(customJobPayload);
+      jobBody['filename'] ??= filenameOnly;
       effectiveUrl = await _pollAsyncTranscodeJob(
-        token: tok,
-        mode: mode,
-        filenameOnly: filenameOnly,
+        payload: jobBody,
         cancelToken: cancelToken,
         onProgress: onProgress,
       );
+    } else {
+      final tok = extractToken(relativeOrFullUrl);
+      if (tok != null &&
+          (relativeOrFullUrl.contains('/api/v1/audio') ||
+              relativeOrFullUrl.contains('/api/v1/gif') ||
+              (forceH264 &&
+                  isVideo &&
+                  relativeOrFullUrl.contains('/api/v1/stream')))) {
+        final mode = relativeOrFullUrl.contains('/api/v1/gif')
+            ? 'gif'
+            : (relativeOrFullUrl.contains('/api/v1/audio')
+                ? 'mp3'
+                : 'h264_mp4');
+        effectiveUrl = await _pollAsyncTranscodeJob(
+          payload: {
+            'token': tok,
+            'mode': mode,
+            'filename': filenameOnly,
+            'use_aria2': true,
+          },
+          cancelToken: cancelToken,
+          onProgress: onProgress,
+        );
+      }
     }
 
     final fullUrl = resolveUrl(effectiveUrl);
@@ -294,6 +386,12 @@ class OmniDownApiService {
 
     try {
       final request = http.Request('GET', Uri.parse(fullUrl));
+      if (extraHeaders != null) {
+        request.headers.addAll(extraHeaders);
+      }
+      if (fullUrl.startsWith(_cleanBase())) {
+        request.headers.addAll(_authHeaders());
+      }
       if (existingBytes > 0) {
         request.headers['Range'] = 'bytes=$existingBytes-';
       }

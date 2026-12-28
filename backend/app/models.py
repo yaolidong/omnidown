@@ -4,8 +4,27 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-PlatformType = Literal["douyin", "xiaohongshu", "twitter_x", "universal"]
+PlatformType = Literal[
+    "douyin",
+    "xiaohongshu",
+    "kuaishou",
+    "weibo",
+    "twitter_x",
+    "universal",
+]
 MediaKind = Literal["video", "gallery", "audio"]
+AudioFormatType = Literal["mp3", "m4a", "wav", "flac", "opus"]
+TranscodeModeType = Literal[
+    "mp3",
+    "m4a",
+    "wav",
+    "flac",
+    "opus",
+    "h264_mp4",
+    "mux_mp4",
+    "mute_mp4",
+    "gif",
+]
 
 
 class MediaVariant(BaseModel):
@@ -20,6 +39,7 @@ class MediaVariant(BaseModel):
     vcodec: str | None = None
     is_audio_only: bool = False
     needs_audio_convert: bool = False
+    is_gif_source: bool = False
     download_url: str
 
 
@@ -28,7 +48,20 @@ class SubtitleTrack(BaseModel):
     label: str
     ext: str = "srt"
     is_auto: bool = False
+    token: str | None = None
     download_url: str
+
+
+class ChapterItem(BaseModel):
+    title: str
+    start_seconds: float
+    end_seconds: float
+
+
+class SponsorSegment(BaseModel):
+    category: str = "sponsor"
+    start_seconds: float
+    end_seconds: float
 
 
 class GalleryImage(BaseModel):
@@ -52,9 +85,13 @@ class ExtractedMedia(BaseModel):
     media_kind: MediaKind
     variants: list[MediaVariant] = Field(default_factory=list)
     subtitles: list[SubtitleTrack] = Field(default_factory=list)
+    chapters: list[ChapterItem] = Field(default_factory=list)
+    sponsor_segments: list[SponsorSegment] = Field(default_factory=list)
     gallery: list[GalleryImage] = Field(default_factory=list)
     audio_extract_url: str | None = None
+    gif_convert_url: str | None = None
     zip_download_url: str | None = None
+    already_downloaded: bool = False
     extractor_engine: str
     created_at: str
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
@@ -65,6 +102,7 @@ class ExtractRequest(BaseModel):
     quality_preset: Literal["best", "audio", "manual"] = "best"
     cookies: dict[str, str] | None = None
     force_h264: bool = False
+    check_sponsorblock: bool = True
 
 
 class ExtractError(BaseModel):
@@ -85,10 +123,16 @@ class CookieUpdateRequest(BaseModel):
     cookie: str
 
 
+class BrowserCookieImportRequest(BaseModel):
+    browser: Literal["chrome", "edge", "chromium", "brave", "firefox", "safari"] = "chrome"
+    platforms: list[PlatformType] | None = None
+
+
 class PlaylistInspectRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=4096)
     cookies: dict[str, str] | None = None
     limit: int = Field(default=50, ge=1, le=200)
+    skip_downloaded: bool = False
 
 
 class PlaylistEntryItem(BaseModel):
@@ -99,13 +143,16 @@ class PlaylistEntryItem(BaseModel):
     duration_seconds: float | None = None
     thumbnail: str | None = None
     uploader: str | None = None
+    already_downloaded: bool = False
 
 
 class PlaylistInspectResponse(BaseModel):
     is_playlist: bool
+    source_kind: Literal["playlist", "profile", "multi_video", "single"] = "playlist"
     playlist_title: str
     uploader: str | None = None
     total_count: int
+    skipped_archived_count: int = 0
     entries: list[PlaylistEntryItem] = Field(default_factory=list)
 
 
@@ -126,8 +173,14 @@ class UgeImportRequest(BaseModel):
 
 class TranscodeJobCreateRequest(BaseModel):
     token: str = Field(..., min_length=8)
-    mode: Literal["mp3", "h264_mp4", "mux_mp4"] = "h264_mp4"
+    mode: TranscodeModeType = "h264_mp4"
     filename: str | None = None
+    start_time: str | float | None = None
+    end_time: str | float | None = None
+    subtitle_token: str | None = None
+    remove_sponsor: bool = False
+    sponsor_segments: list[SponsorSegment] = Field(default_factory=list)
+    use_aria2: bool = True
 
 
 class TranscodeJobStatus(BaseModel):
@@ -137,3 +190,11 @@ class TranscodeJobStatus(BaseModel):
     stage: str = ""
     download_url: str | None = None
     error: str | None = None
+
+
+class ArchiveMarkRequest(BaseModel):
+    platform: PlatformType = "universal"
+    source_url: str = Field(..., min_length=4, max_length=4096)
+    title: str = ""
+    author: str = ""
+    media_id: str | None = None

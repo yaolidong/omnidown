@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from urllib.parse import urljoin
+
+import httpx
+
+from app.binaries import resolve_aria2c
+from app.sanitizer import validate_public_url
+
+_TIME_TOKEN_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$")
+
+
+def parse_time_to_seconds(value: str | float | int | None) -> float | None:
+    """Strictly parse a user timecode ('90', '01:30', '01:02:03.5') into non-negative seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        val = float(value)
+        if val < 0 or val > 86400 * 2:
+            raise ValueError("时间范围超出有效区间")
+        return round(val, 3)
+
+    s = str(value).strip()
+    if not s:
+        return None
+    if not _TIME_TOKEN_RE.match(s):
+        raise ValueError(f"无效的时间格式: {s!r}（请使用 MM:SS 或 HH:MM:SS，例如 00:15 或 01:30）")
+
+    parts = s.split(":")
+    total = 0.0
+    for p in parts:
+        total = total * 60.0 + float(p)
+    if total < 0 or total > 86400 * 2:
+        raise ValueError("时间范围超出有效区间")
+    return round(total, 3)
+
+
+async def aria2_prefetch_file(
+    target_url: str,
+    headers: dict[str, str],
+    dest_dir: str,
+    filename: str,
+    *,
+    connections: int = 8,
+) -> str | None:
+    """Download an HTTP(S) media stream with aria2c multi-connection acceleration (-x 8 -s 8)."""
+    if not target_url.startswith(("http://", "https://")):
+        return None
+    validate_public_url(target_url)
+    aria2_bin = resolve_aria2c()
+    if not aria2_bin:
+        return None
+
+    conns = max(1, min(connections, 16))
+    cmd = [
+        aria2_bin,
+        "--no-conf",
+        "--quiet=true",
+        f"-x{conns}",
+        f"-s{conns}",
+        "-k1M",
+        "--file-allocation=none",
+        "--auto-file-renaming=false",
+        "--allow-overwrite=true",
+        "--connect-timeout=10",
+        "--timeout=30",
+        "--max-tries=2",
+        "-d",
+        dest_dir,
+        "-o",
+        filename,
+    ]
+    for k, v in headers.items():
+        if k.lower() == "host":
+            continue
+        clean_k = re.sub(r"[\r\n:]+", "", str(k)).strip()
+        clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
+        if clean_k and clean_v:
+            cmd.append(f"--header={clean_k}: {clean_v}")
+    cmd.append(target_url)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=180.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return None
+
+        out_path = os.path.join(dest_dir, filename)
+        if proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+            return out_path
+    except Exception:
+        return None
+    return None
+
+
+async def concurrent_hls_prefetch_ts(
+    m3u8_url: str,
+    headers: dict[str, str],
+    dest_dir: str,
+    *,
+    concurrency: int = 8,
+    on_segment_progress=None,
+) -> str | None:
+    """N_m3u8DL-RE style concurrent HLS media segment fetcher for unencrypted media playlists."""
+    if not m3u8_url.startswith(("http://", "https://")):
+        return None
+    validate_public_url(m3u8_url)
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+            resp = await client.get(m3u8_url, headers=headers)
+            if resp.status_code >= 400:
+                return None
+            base_url = str(resp.url)
+            manifest = resp.text
+
+            # Defer master playlists or encrypted streams to FFmpeg's native HLS demuxer
+            if "#EXT-X-STREAM-INF" in manifest or "#EXT-X-KEY" in manifest:
+                return None
+
+            init_map_url: str | None = None
+            seg_urls: list[str] = []
+            for raw_line in manifest.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("#EXT-X-MAP:"):
+                    m = re.search(r'URI="([^"]+)"', line)
+                    if m:
+                        u = urljoin(base_url, m.group(1))
+                        validate_public_url(u, resolve_dns=False)
+                        init_map_url = u
+                elif not line.startswith("#"):
+                    u = urljoin(base_url, line)
+                    validate_public_url(u, resolve_dns=False)
+                    seg_urls.append(u)
+
+            if not seg_urls or len(seg_urls) > 350:
+                return None
+
+            sem = asyncio.Semaphore(max(2, min(concurrency, 16)))
+            total = len(seg_urls)
+            completed = 0
+
+            async def _fetch_one(idx: int, u: str) -> bytes:
+                nonlocal completed
+                async with sem:
+                    r = await client.get(u, headers=headers)
+                    r.raise_for_status()
+                    completed += 1
+                    if on_segment_progress:
+                        on_segment_progress(completed, total)
+                    return r.content
+
+            init_bytes = b""
+            if init_map_url:
+                ir = await client.get(init_map_url, headers=headers)
+                ir.raise_for_status()
+                init_bytes = ir.content
+
+            chunks = await asyncio.gather(*[_fetch_one(i, u) for i, u in enumerate(seg_urls)])
+
+        joined_path = os.path.join(dest_dir, "joined_segments.ts")
+        with open(joined_path, "wb") as fp:
+            if init_bytes:
+                fp.write(init_bytes)
+            for c in chunks:
+                fp.write(c)
+        if os.path.getsize(joined_path) > 0:
+            return joined_path
+    except Exception:
+        return None
+    return None

@@ -7,19 +7,30 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from app.binaries import get_data_dir
 from app.models import PlatformType
 
-_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-_COOKIE_FILE = _DATA_DIR / "cookies.json"
 _LOCK = threading.Lock()
-_PLATFORMS: tuple[PlatformType, ...] = ("douyin", "xiaohongshu", "twitter_x", "universal")
+_PLATFORMS: tuple[PlatformType, ...] = (
+    "douyin",
+    "xiaohongshu",
+    "kuaishou",
+    "weibo",
+    "twitter_x",
+    "universal",
+)
+
+
+def _cookie_file() -> Path:
+    return get_data_dir() / "cookies.json"
 
 
 def _read_raw() -> dict[str, str]:
-    if not _COOKIE_FILE.exists():
+    cfile = _cookie_file()
+    if not cfile.exists():
         return {}
     try:
-        data = json.loads(_COOKIE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(cfile.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return {k: str(v) for k, v in data.items() if isinstance(v, str) and v.strip()}
     except (OSError, json.JSONDecodeError):
@@ -28,14 +39,15 @@ def _read_raw() -> dict[str, str]:
 
 
 def _write_raw(data: dict[str, str]) -> None:
-    _DATA_DIR.mkdir(parents=True, exist_ok=True)
+    data_dir = get_data_dir()
+    cfile = _cookie_file()
     payload = json.dumps(data, ensure_ascii=False, indent=2)
-    fd, tmp_path = tempfile.mkstemp(dir=_DATA_DIR, prefix=".cookies_", suffix=".tmp")
+    fd, tmp_path = tempfile.mkstemp(dir=data_dir, prefix=".cookies_", suffix=".tmp")
     try:
         os.write(fd, payload.encode("utf-8"))
         os.close(fd)
         os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, _COOKIE_FILE)
+        os.replace(tmp_path, cfile)
     except Exception:
         try:
             os.close(fd)

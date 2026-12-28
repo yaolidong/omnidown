@@ -13,6 +13,8 @@ _TRAILING_PUNCT = ".,;!?)】》'\"]。"
 PLATFORM_LABELS: dict[PlatformType, str] = {
     "douyin": "抖音",
     "xiaohongshu": "小红书",
+    "kuaishou": "快手",
+    "weibo": "微博",
     "twitter_x": "X / Twitter",
     "universal": "通用站点",
 }
@@ -50,6 +52,16 @@ def detect_platform(url: str) -> PlatformType:
         for d in ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com")
     ):
         return "xiaohongshu"
+    if any(
+        host == d or host.endswith(f".{d}")
+        for d in ("kuaishou.com", "chenzhongtech.com", "gifshow.com")
+    ):
+        return "kuaishou"
+    if any(
+        host == d or host.endswith(f".{d}")
+        for d in ("weibo.com", "weibo.cn")
+    ):
+        return "weibo"
     if any(
         host == d or host.endswith(f".{d}")
         for d in ("x.com", "twitter.com", "t.co", "vxtwitter.com", "fxtwitter.com", "fixvx.com")

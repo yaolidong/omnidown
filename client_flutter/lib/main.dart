@@ -121,6 +121,7 @@ class _QueuedDownloadTask {
   final String suffix;
   final String quality;
   final bool isVideo;
+  final Map<String, dynamic>? jobPayload;
 
   const _QueuedDownloadTask({
     required this.item,
@@ -128,6 +129,7 @@ class _QueuedDownloadTask {
     required this.suffix,
     required this.quality,
     required this.isVideo,
+    this.jobPayload,
   });
 }
 
@@ -147,9 +149,11 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _shareChannel = MethodChannel('com.omnidown.app/share');
+  static const _mediaChannel = MethodChannel('com.omnidown.app/media');
   static const _desktopChannel = MethodChannel('com.omnidown.app/desktop');
 
   static const _prefServerKey = 'omnidown_server_url';
+  static const _prefApiKey = 'omnidown_api_key';
   static const _prefSaveDirKey = 'omnidown_save_dir';
   static const _prefTemplateKey = 'omnidown_naming_tpl';
   static const _prefOrganizeKey = 'omnidown_organize_platform';
@@ -184,6 +188,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _lastSeenClipboard = '';
 
   bool get _isDesktop => OmniDownSidecarManager.isDesktop;
+  bool get _isAndroid => !kIsWeb && Platform.isAndroid;
 
   @override
   void initState() {
@@ -214,6 +219,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _initStateAsync() async {
     final prefs = await SharedPreferences.getInstance();
     final savedUrl = prefs.getString(_prefServerKey);
+    final savedKey = prefs.getString(_prefApiKey);
     final savedDir = prefs.getString(_prefSaveDirKey);
     final savedTpl = prefs.getString(_prefTemplateKey);
     final savedOrg = prefs.getBool(_prefOrganizeKey);
@@ -238,9 +244,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (mounted) {
       setState(() {
         if (savedUrl != null && savedUrl.trim().isNotEmpty) {
-          _api = OmniDownApiService(savedUrl.trim(), customSaveDir: savedDir);
+          _api = OmniDownApiService(
+            savedUrl.trim(),
+            customSaveDir: savedDir,
+            apiKey: savedKey,
+          );
         } else {
           _api.customSaveDir = savedDir;
+          _api.apiKey = savedKey;
         }
         if (savedTpl != null && savedTpl.trim().isNotEmpty) {
           _namingTemplate = savedTpl.trim();
@@ -260,9 +271,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     _setupAndroidShareChannel();
+    if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
+      _mediaChannel.invokeMethod('requestNotificationPermission').catchError((_) {});
+    }
     _setupDesktopChannel();
 
-    // Auto-start embedded local sidecar on macOS/Windows/Linux if needed
     await _sidecar.ensureLocalBackendIfNeeded(_api.baseUrl);
     await _refreshHealth();
     await _checkClipboardForLinks();
@@ -346,7 +359,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final text = (data?.text ?? '').trim();
       if (text.isEmpty || text == _lastSeenClipboard) return;
       final hasSupported = RegExp(
-        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|b23\.tv)',
+        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|v\.kuaishou\.com|www\.kuaishou\.com|weibo\.com|m\.weibo\.cn|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|b23\.tv)',
         caseSensitive: false,
       ).hasMatch(text);
       if (hasSupported && mounted) {
@@ -364,13 +377,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            'v${info['version'] ?? '2.0'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            'v${info['version'] ?? '3.0'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _healthOk = false;
-        _healthStatus = '引擎离线 · 请检查服务器设置';
+        _healthStatus = _isAndroid
+            ? '服务端未连接 · 已启用手机本地离线解析模式'
+            : '引擎离线 · 本地离线直连兜底已就绪';
       });
     }
   }
@@ -378,6 +393,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _savePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefServerKey, _api.baseUrl);
+    await prefs.setString(_prefApiKey, _api.apiKey ?? '');
     await prefs.setString(_prefSaveDirKey, _api.customSaveDir ?? '');
     await prefs.setString(_prefTemplateKey, _namingTemplate);
     await prefs.setBool(_prefOrganizeKey, _organizeByPlatform);
@@ -427,7 +443,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
       if (result.items.isNotEmpty) {
         _inputCtrl.clear();
-        _showSnack('成功解析 ${result.items.length} 个任务');
+        _showSnack(result.usedOfflineEngine
+            ? '已通过本机离线引擎直连解析 ${result.items.length} 个作品'
+            : '成功解析 ${result.items.length} 个任务');
         if (_autoDownload) {
           for (final item in result.items) {
             _downloadDefault(item);
@@ -473,7 +491,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _openPlaylistInspector() async {
     final target = _inputCtrl.text.trim();
     if (target.isEmpty) {
-      _showSnack('请先粘贴播放列表、B站多P或多视频链接', isError: true);
+      _showSnack('请先粘贴播放列表、多P合集或博主主页链接', isError: true);
       return;
     }
     setState(() => _isExtracting = true);
@@ -493,8 +511,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         builder: (ctx) {
           return StatefulBuilder(
             builder: (ctx, setSheetState) {
-              final selCount =
-                  res.entries.where((e) => e.selected).length;
+              final selCount = res.entries.where((e) => e.selected).length;
               return SafeArea(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
@@ -508,7 +525,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             fontSize: 16, fontWeight: FontWeight.w700),
                       ),
                       const SizedBox(height: 4),
-                      Row(
+                      Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 4,
                         children: [
                           TextButton(
                             onPressed: () {
@@ -530,7 +549,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             },
                             child: const Text('反选'),
                           ),
-                          const Spacer(),
+                          TextButton(
+                            onPressed: () {
+                              setSheetState(() {
+                                for (final e in res.entries) {
+                                  e.selected = !e.alreadyDownloaded;
+                                }
+                              });
+                            },
+                            child: const Text('仅选未下载'),
+                          ),
                           Text('已选 $selCount / ${res.entries.length}'),
                         ],
                       ),
@@ -549,6 +577,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               ),
+                              subtitle: entry.alreadyDownloaded
+                                  ? const Text('历史已下载过',
+                                      style: TextStyle(fontSize: 11))
+                                  : null,
                               onChanged: (v) {
                                 setSheetState(
                                     () => entry.selected = v ?? false);
@@ -580,7 +612,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         },
       );
     } catch (e) {
-      _showSnack('读取播放列表失败: $e', isError: true);
+      _showSnack('读取播放列表/主页失败: $e', isError: true);
     } finally {
       if (mounted) setState(() => _isExtracting = false);
     }
@@ -628,6 +660,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     String suffix, {
     String quality = 'HD',
     bool isVideo = true,
+    Map<String, dynamic>? jobPayload,
   }) {
     if (kIsWeb) {
       _showSnack('Web 版请直接使用内置 Web/PWA 界面下载');
@@ -636,6 +669,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     item.activeDownloadUrl = relativeUrl;
     item.activeSuffix = suffix;
     item.activeQuality = quality;
+    item.activeJobPayload = jobPayload;
 
     if (_runningDownloads >= _maxConcurrency) {
       setState(() {
@@ -650,12 +684,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         suffix: suffix,
         quality: quality,
         isVideo: isVideo,
+        jobPayload: jobPayload,
       ));
       return;
     }
 
-    _executeDownload(item, relativeUrl, suffix,
-        quality: quality, isVideo: isVideo);
+    _executeDownload(
+      item,
+      relativeUrl,
+      suffix,
+      quality: quality,
+      isVideo: isVideo,
+      jobPayload: jobPayload,
+    );
   }
 
   void _pumpWaitQueue() {
@@ -668,9 +709,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           next.suffix,
           quality: next.quality,
           isVideo: next.isVideo,
+          jobPayload: next.jobPayload,
         );
       }
     }
+  }
+
+  void _notifyAndroidProgress(String title, String status, int pct, bool ongoing) {
+    if (!_isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) return;
+    _mediaChannel.invokeMethod('updateDownloadNotification', {
+      'title': title,
+      'status': status,
+      'progress': pct,
+      'ongoing': ongoing,
+    }).catchError((_) {});
+  }
+
+  void _scanAndroidGallery(String savedPath) {
+    if (!_isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) return;
+    _mediaChannel
+        .invokeMethod('scanMediaFile', {'path': savedPath})
+        .catchError((_) {});
   }
 
   Future<void> _executeDownload(
@@ -679,6 +738,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     String suffix, {
     required String quality,
     required bool isVideo,
+    Map<String, dynamic>? jobPayload,
   }) async {
     _runningDownloads += 1;
     final token = DownloadCancelToken();
@@ -698,7 +758,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       item.isDownloading = true;
       item.statusText = item.progress > 0 ? '断点续传中…' : '连接媒体流…';
     });
+    _notifyAndroidProgress(item.title, item.statusText, 2, true);
 
+    var lastNotifMs = 0;
     try {
       final saved = await _api.downloadToDevice(
         relativeOrFullUrl: relativeUrl,
@@ -706,14 +768,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         cancelToken: token,
         forceH264: _forceH264,
         isVideo: isVideo,
+        extraHeaders: item.directHeaders,
+        customJobPayload: jobPayload,
         onProgress: (p, label) {
           if (!mounted) return;
           setState(() {
             item.progress = p;
             item.statusText = label;
           });
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastNotifMs > 500) {
+            lastNotifMs = nowMs;
+            _notifyAndroidProgress(
+                item.title, label, (p * 100).round().clamp(1, 99), true);
+          }
         },
       );
+      _scanAndroidGallery(saved);
+      _notifyAndroidProgress('下载完成：${item.title}', '已写入下载目录与系统相册', 100, false);
       if (!mounted) return;
       setState(() {
         item.isDownloading = false;
@@ -721,11 +793,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         item.isCompleted = true;
         item.progress = 1;
         item.savedPath = saved;
-        item.statusText = '已保存：$saved';
+        item.statusText = _isAndroid ? '已保存并刷新至系统相册：$saved' : '已保存：$saved';
       });
       await _persistHistory();
       _showSnack('下载完成：$saved');
     } on DownloadPausedException catch (p) {
+      _notifyAndroidProgress('已暂停：${item.title}', '可随时继续断点续传', 0, false);
       if (!mounted) return;
       setState(() {
         item.isDownloading = false;
@@ -733,6 +806,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         item.statusText = '已暂停（已落盘 ${(p.bytesSaved / 1024).round()} KB，可随时续传）';
       });
     } on DownloadCanceledException {
+      if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
+        _mediaChannel.invokeMethod('cancelDownloadNotification').catchError((_) {});
+      }
       if (!mounted) return;
       setState(() {
         item.isDownloading = false;
@@ -741,6 +817,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         item.statusText = '已取消';
       });
     } catch (e) {
+      _notifyAndroidProgress('下载失败：${item.title}', '$e', 0, false);
       if (!mounted) return;
       setState(() {
         item.isDownloading = false;
@@ -777,6 +854,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       item.activeDownloadUrl!,
       item.activeSuffix ?? '.mp4',
       quality: item.activeQuality ?? 'HD',
+      jobPayload: item.activeJobPayload,
     );
   }
 
@@ -798,18 +876,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _openSettingsDialog() async {
     final serverCtrl = TextEditingController(text: _api.baseUrl);
+    final apiKeyCtrl = TextEditingController(text: _api.apiKey ?? '');
     final saveDirCtrl = TextEditingController(text: _api.customSaveDir ?? '');
     final tplCtrl = TextEditingController(text: _namingTemplate);
     final douyinCookieCtrl = TextEditingController();
     final xhsCookieCtrl = TextEditingController();
+    final ksCookieCtrl = TextEditingController();
+    final wbCookieCtrl = TextEditingController();
     final xCookieCtrl = TextEditingController();
     var orgPlatform = _organizeByPlatform;
     var conc = _maxConcurrency;
+    var updatingKernel = false;
 
     Map<String, dynamic> cookieStatus = {};
+    List<dynamic> localBrowsers = [];
     try {
       final res = await _api.fetchCookieStatus();
       cookieStatus = (res['cookies'] as Map<String, dynamic>? ?? {});
+      localBrowsers = (res['local_browsers'] as List<dynamic>? ?? []);
     } catch (_) {}
 
     if (!mounted) return;
@@ -833,7 +917,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const Text(
-                      '下载偏好、命名模板与服务端设置',
+                      '下载偏好、引擎热更新与服务端设置 (v3.0)',
                       style:
                           TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                     ),
@@ -863,10 +947,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       ),
                     ),
                     const SizedBox(height: 12),
-                    Row(
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 10,
+                      runSpacing: 8,
                       children: [
                         const Text('同时下载并发数：'),
-                        const SizedBox(width: 10),
                         SegmentedButton<int>(
                           segments: const [
                             ButtonSegment(value: 1, label: Text('1')),
@@ -877,6 +963,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           selected: {conc},
                           onSelectionChanged: (s) =>
                               setSheetState(() => conc = s.first),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: updatingKernel
+                              ? null
+                              : () async {
+                                  setSheetState(() => updatingKernel = true);
+                                  try {
+                                    final r = await _api.hotUpdateYtDlp();
+                                    _showSnack(
+                                        r['message']?.toString() ?? '内核已最新');
+                                    await _refreshHealth();
+                                  } catch (e) {
+                                    _showSnack('$e', isError: true);
+                                  } finally {
+                                    setSheetState(() => updatingKernel = false);
+                                  }
+                                },
+                          icon: const Icon(Icons.bolt_rounded, size: 16),
+                          label: Text(
+                              updatingKernel ? '热更新中…' : '在线热更新 yt-dlp'),
                         ),
                       ],
                     ),
@@ -889,6 +995,46 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         border: OutlineInputBorder(),
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: apiKeyCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: '服务端访问密钥 API Key（可选）',
+                        hintText: '本地默认免密；公网/NAS 部署填写 OMNIDOWN_API_KEY',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    if (_isDesktop && localBrowsers.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      const Text('从本机浏览器一键导入全平台登录态：',
+                          style: TextStyle(
+                              fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: localBrowsers
+                            .whereType<Map<String, dynamic>>()
+                            .map((b) {
+                          final bid = (b['id'] ?? 'chrome').toString();
+                          final lbl = (b['label'] ?? bid).toString();
+                          return ActionChip(
+                            label: Text(lbl),
+                            onPressed: () async {
+                              try {
+                                final r =
+                                    await _api.importLocalBrowserCookies(bid);
+                                _showSnack(
+                                    '已从 $lbl 同步 ${r['total_platforms_imported']} 个平台 Cookie');
+                              } catch (e) {
+                                _showSnack('$e', isError: true);
+                              }
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    ],
                     const SizedBox(height: 10),
                     TextField(
                       controller: douyinCookieCtrl,
@@ -917,6 +1063,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 10),
                     TextField(
+                      controller: ksCookieCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: '快手 Cookie（可选）',
+                        hintText:
+                            (cookieStatus['kuaishou']?['configured'] == true)
+                                ? '已配置（留空保持不变）'
+                                : '粘贴 Cookie 字符串',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: wbCookieCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: '微博 Cookie（可选）',
+                        hintText:
+                            (cookieStatus['weibo']?['configured'] == true)
+                                ? '已配置（留空保持不变）'
+                                : '粘贴 Cookie 字符串',
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
                       controller: xCookieCtrl,
                       obscureText: true,
                       decoration: InputDecoration(
@@ -932,18 +1104,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     FilledButton.icon(
                       onPressed: () async {
                         final newUrl = serverCtrl.text.trim();
+                        final newKey = apiKeyCtrl.text.trim().isEmpty
+                            ? null
+                            : apiKeyCtrl.text.trim();
+                        final newDir = saveDirCtrl.text.trim().isEmpty
+                            ? null
+                            : saveDirCtrl.text.trim();
                         setState(() {
                           if (newUrl.isNotEmpty) {
                             _api = OmniDownApiService(
                               newUrl,
-                              customSaveDir: saveDirCtrl.text.trim().isEmpty
-                                  ? null
-                                  : saveDirCtrl.text.trim(),
+                              customSaveDir: newDir,
+                              apiKey: newKey,
                             );
                           } else {
-                            _api.customSaveDir = saveDirCtrl.text.trim().isEmpty
-                                ? null
-                                : saveDirCtrl.text.trim();
+                            _api.customSaveDir = newDir;
+                            _api.apiKey = newKey;
                           }
                           _namingTemplate = tplCtrl.text.trim().isEmpty
                               ? '{author}_{title}'
@@ -955,17 +1131,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         _pumpWaitQueue();
 
                         try {
-                          if (douyinCookieCtrl.text.trim().isNotEmpty) {
-                            await _api.saveCookie(
-                                'douyin', douyinCookieCtrl.text.trim());
-                          }
-                          if (xhsCookieCtrl.text.trim().isNotEmpty) {
-                            await _api.saveCookie(
-                                'xiaohongshu', xhsCookieCtrl.text.trim());
-                          }
-                          if (xCookieCtrl.text.trim().isNotEmpty) {
-                            await _api.saveCookie(
-                                'twitter_x', xCookieCtrl.text.trim());
+                          final pairs = <String, String>{
+                            'douyin': douyinCookieCtrl.text.trim(),
+                            'xiaohongshu': xhsCookieCtrl.text.trim(),
+                            'kuaishou': ksCookieCtrl.text.trim(),
+                            'weibo': wbCookieCtrl.text.trim(),
+                            'twitter_x': xCookieCtrl.text.trim(),
+                          };
+                          for (final kv in pairs.entries) {
+                            if (kv.value.isNotEmpty) {
+                              await _api.saveCookie(kv.key, kv.value);
+                            }
                           }
                         } catch (e) {
                           _showSnack('同步 Cookie 失败: $e', isError: true);
@@ -986,12 +1162,235 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  String _fmtSeconds(double sec) {
+    final s = sec.floor();
+    final m = s ~/ 60;
+    final rem = s % 60;
+    return '$m:${rem.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _openCreatorStudioSheet(ExtractedMedia item) async {
+    final vidVar = item.variants.firstWhere(
+      (v) => !v.isAudioOnly,
+      orElse: () => item.variants.first,
+    );
+    final tok = _api.extractToken(vidVar.downloadUrl);
+    if (tok == null) {
+      _showSnack('离线直连任务不支持服务端转码工坊，请连接 OmniDown 服务端使用', isError: true);
+      return;
+    }
+
+    final startCtrl = TextEditingController();
+    final endCtrl = TextEditingController();
+    var mode = 'h264_mp4';
+    String? subToken;
+    var removeSponsor = item.sponsorSegments.isNotEmpty;
+
+    const modeOptions = <MapEntry<String, String>>[
+      MapEntry('h264_mp4', '兼容 H.264 (.mp4)'),
+      MapEntry('mux_mp4', '原流无损 (.mp4)'),
+      MapEntry('mute_mp4', '静音纯画面 (.mp4)'),
+      MapEntry('gif', '高清真动图 (.gif)'),
+      MapEntry('mp3', 'MP3 320k 含封面'),
+      MapEntry('m4a', 'M4A 原生音频'),
+      MapEntry('flac', 'FLAC 无损音乐'),
+      MapEntry('wav', 'WAV 剪辑原声'),
+      MapEntry('opus', 'OPUS 音频'),
+    ];
+    const modeExts = <String, String>{
+      'h264_mp4': '.mp4',
+      'mux_mp4': '.mp4',
+      'mute_mp4': '_muted.mp4',
+      'gif': '.gif',
+      'mp3': '.mp3',
+      'm4a': '.m4a',
+      'flac': '.flac',
+      'wav': '.wav',
+      'opus': '.opus',
+    };
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 20,
+                right: 20,
+                top: 8,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      '片段裁剪与多格式工坊 (v2.2)',
+                      style:
+                          TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 10),
+                    if (item.chapters.isNotEmpty) ...[
+                      const Text('点击章节快速填入起止时间：',
+                          style: TextStyle(fontSize: 12)),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: item.chapters.take(10).map((ch) {
+                          return ActionChip(
+                            label: Text(
+                                '${ch.title} (${_fmtSeconds(ch.startSeconds)})',
+                                style: const TextStyle(fontSize: 11.5)),
+                            onPressed: () {
+                              startCtrl.text = _fmtSeconds(ch.startSeconds);
+                              endCtrl.text = _fmtSeconds(ch.endSeconds);
+                            },
+                          );
+                        }).toList(),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: startCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '开始时间 (可选)',
+                              hintText: '如 00:10',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: endCtrl,
+                            decoration: const InputDecoration(
+                              labelText: '结束时间 (可选)',
+                              hintText: '如 00:45',
+                              border: OutlineInputBorder(),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    const Text('输出格式：',
+                        style: TextStyle(
+                            fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: modeOptions.map((opt) {
+                        return ChoiceChip(
+                          label: Text(opt.value,
+                              style: const TextStyle(fontSize: 12)),
+                          selected: mode == opt.key,
+                          onSelected: (_) =>
+                              setSheetState(() => mode = opt.key),
+                        );
+                      }).toList(),
+                    ),
+                    if (item.subtitles.any((s) => s.token != null)) ...[
+                      const SizedBox(height: 12),
+                      const Text('内封软字幕到 MP4（可选）：',
+                          style: TextStyle(
+                              fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          ChoiceChip(
+                            label: const Text('不内封',
+                                style: TextStyle(fontSize: 12)),
+                            selected: subToken == null,
+                            onSelected: (_) =>
+                                setSheetState(() => subToken = null),
+                          ),
+                          ...item.subtitles
+                              .where((s) => s.token != null)
+                              .map((s) => ChoiceChip(
+                                    label: Text(s.label,
+                                        style: const TextStyle(fontSize: 12)),
+                                    selected: subToken == s.token,
+                                    onSelected: (_) =>
+                                        setSheetState(() => subToken = s.token),
+                                  )),
+                        ],
+                      ),
+                    ],
+                    if (item.sponsorSegments.isNotEmpty)
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                            'SponsorBlock 自动剪除广告段 (${item.sponsorSegments.length} 处)',
+                            style: const TextStyle(fontSize: 13)),
+                        value: removeSponsor,
+                        onChanged: (v) =>
+                            setSheetState(() => removeSponsor = v),
+                      ),
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      onPressed: () {
+                        final st = startCtrl.text.trim();
+                        final ed = endCtrl.text.trim();
+                        final suffix = modeExts[mode] ?? '.mp4';
+                        final payload = <String, dynamic>{
+                          'token': tok,
+                          'mode': mode,
+                          'start_time': st.isEmpty ? null : st,
+                          'end_time': ed.isEmpty ? null : ed,
+                          'subtitle_token': subToken,
+                          'remove_sponsor': removeSponsor,
+                          'sponsor_segments': removeSponsor
+                              ? item.sponsorSegments
+                                  .map((s) => s.toJson())
+                                  .toList()
+                              : <dynamic>[],
+                          'use_aria2': true,
+                        };
+                        Navigator.pop(ctx);
+                        _enqueueDownload(
+                          item,
+                          vidVar.downloadUrl,
+                          suffix,
+                          quality: mode.toUpperCase(),
+                          isVideo: !['mp3', 'm4a', 'flac', 'wav', 'opus', 'gif']
+                              .contains(mode),
+                          jobPayload: payload,
+                        );
+                      },
+                      icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
+                      label: const Text('提交工坊处理并下载'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Color _platformColor(String platform) {
     switch (platform) {
       case 'douyin':
         return const Color(0xFF54E2E6);
       case 'xiaohongshu':
         return const Color(0xFFFF5B6E);
+      case 'kuaishou':
+        return const Color(0xFFFF7A3D);
+      case 'weibo':
+        return const Color(0xFFF5A524);
       case 'twitter_x':
         return widget.isDark
             ? const Color(0xFFE5E7EB)
@@ -1451,6 +1850,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   color: pColor),
                             ),
                           ),
+                          if (item.alreadyDownloaded && !item.isCompleted) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.08),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Text(
+                                '已下载过',
+                                style: TextStyle(fontSize: 10.5),
+                              ),
+                            ),
+                          ],
                           const Spacer(),
                           IconButton(
                             visualDensity: VisualDensity.compact,
@@ -1524,6 +1938,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     icon: const Icon(Icons.audiotrack_rounded, size: 15),
                     label: const Text('MP3 (含封面)'),
                   ),
+                if (item.gifConvertUrl != null &&
+                    (item.variants.any((v) => v.isGifSource) ||
+                        (item.durationSeconds != null &&
+                            item.durationSeconds! <= 30)))
+                  OutlinedButton.icon(
+                    onPressed: item.isDownloading
+                        ? null
+                        : () => _enqueueDownload(
+                              item,
+                              item.gifConvertUrl!,
+                              '.gif',
+                              quality: 'GIF',
+                              isVideo: false,
+                            ),
+                    icon: const Icon(Icons.gif_box_outlined, size: 16),
+                    label: const Text('导出真 GIF'),
+                  ),
                 if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
                   FilledButton.icon(
                     onPressed: item.isDownloading
@@ -1553,6 +1984,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     label: Text('CC ${sub.label}'),
                   ),
                 ),
+                if (item.mediaKind == 'video' &&
+                    item.variants.any((v) => !v.isAudioOnly))
+                  OutlinedButton.icon(
+                    onPressed: item.isDownloading
+                        ? null
+                        : () => _openCreatorStudioSheet(item),
+                    icon: const Icon(Icons.content_cut_rounded, size: 15),
+                    label: const Text('裁剪/格式'),
+                  ),
               ],
             ),
             // 9-Grid Gallery & LivePhoto Preview (P0 Parity)

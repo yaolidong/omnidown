@@ -10,9 +10,10 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from app.cookies import get_cookie, write_netscape_cookie_tempfile
-from app.models import ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
-from app.proxy import register_proxy_token, register_task_media
+from app.models import ChapterItem, ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
+from app.proxy import _extract_token_from_url, register_proxy_token, register_task_media
 from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.storage import is_archived
 
 _LANG_LABELS: dict[str, str] = {
     "zh-hans": "简体中文",
@@ -93,6 +94,7 @@ def _build_subtitles_from_info(
             headers=default_headers,
             filename=f"{safe_base}.{lang_code}.srt",
             content_type="application/x-subrip",
+            subtitle_lang=lang_code,
         )
         human = _LANG_LABELS.get(lang_code.lower(), picked.get("name") or lang_code)
         label = f"{human}{' (自动)' if is_auto else ''} .SRT"
@@ -102,6 +104,7 @@ def _build_subtitles_from_info(
                 label=label,
                 ext="srt",
                 is_auto=is_auto,
+                token=tok,
                 download_url=f"/api/v1/subtitle?token={tok}&format=srt",
             )
         )
@@ -421,6 +424,26 @@ async def extract_with_ytdlp(
         raise RuntimeError("No downloadable media formats found")
 
     subtitles = _build_subtitles_from_info(info, safe_base=safe_base, default_headers=default_headers)
+    chapters: list[ChapterItem] = []
+    for ch in info.get("chapters") or []:
+        if isinstance(ch, dict) and ch.get("start_time") is not None and ch.get("end_time") is not None:
+            try:
+                chapters.append(
+                    ChapterItem(
+                        title=str(ch.get("title") or "章节"),
+                        start_seconds=round(float(ch["start_time"]), 2),
+                        end_seconds=round(float(ch["end_time"]), 2),
+                    )
+                )
+            except (TypeError, ValueError):
+                pass
+
+    first_vid_tok = next(
+        (_extract_token_from_url(v.download_url) for v in variants if not v.is_audio_only),
+        None,
+    )
+    gif_convert_url = f"/api/v1/gif?token={first_vid_tok}" if first_vid_tok else None
+
     media_kind = "audio" if all(v.is_audio_only for v in variants) else "video"
     resolved_url = raw_info.get("webpage_url") or info.get("webpage_url") or url
     ek = raw_info.get("extractor_key") or info.get("extractor_key") or "generic"
@@ -438,9 +461,12 @@ async def extract_with_ytdlp(
         media_kind=media_kind,
         variants=variants,
         subtitles=subtitles,
+        chapters=chapters,
         gallery=[],
         audio_extract_url=audio_extract_url,
+        gif_convert_url=gif_convert_url,
         zip_download_url=None,
+        already_downloaded=is_archived(platform, url),
         extractor_engine=f"ytdlp:{ek}",
         created_at=datetime.now(timezone.utc).isoformat(),
         raw_metadata={
@@ -451,6 +477,7 @@ async def extract_with_ytdlp(
             "upload_date": info.get("upload_date"),
             "clip_count": len(entries) if entries else 1,
             "subtitle_count": len(subtitles),
+            "chapter_count": len(chapters),
         },
     )
     register_task_media(media)

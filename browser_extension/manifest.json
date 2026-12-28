@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "OmniDown — 一键无水印下载 & Cookie 助手",
   "short_name": "OmniDown",
-  "version": "2.0.0",
-  "description": "像 Downie 一样一键将当前网页视频发送至 OmniDown，自动携带当前网站登录 Cookie 解锁风控，并支持 UGE 页面媒体流直接嗅探。",
+  "version": "3.0.0",
+  "description": "一键将抖音、小红书、快手、微博、X 等网页发送至 OmniDown v3.0，自动同步网站登录 Cookie 解锁风控，并支持 UGE 媒体流直接嗅探。",
   "permissions": [
     "activeTab",
     "cookies",

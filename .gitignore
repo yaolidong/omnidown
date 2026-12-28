@@ -8,6 +8,8 @@ venv/
 # Secrets & runtime state
 backend/data/cookies.json
 backend/data/*.tmp
+backend/data/*.db*
+backend/data/plugins/
 .env
 
 # Large build artifacts
