@@ -2,11 +2,15 @@ name: OmniDown CI & Cross-Platform Release
 
 on:
   push:
-    branches: [main, feat/*]
+    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: omnidown-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write

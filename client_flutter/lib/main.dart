@@ -930,7 +930,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const Text(
-                      '下载偏好、引擎热更新与服务端设置 (v3.0)',
+                      '下载偏好、引擎热更新与服务端设置 (v3.1)',
                       style:
                           TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                     ),

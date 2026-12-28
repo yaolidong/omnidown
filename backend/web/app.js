@@ -1,4 +1,4 @@
-/* OmniDown v3.0 Web / PWA Client */
+/* OmniDown v3.1 Web / PWA Client */
 (() => {
   "use strict";
 
@@ -106,6 +106,15 @@
       setTimeout(() => $("input-api-key") && $("input-api-key").focus(), 80);
     }
     return resp;
+  }
+
+  async function readJsonSafe(resp) {
+    const raw = await resp.text();
+    try {
+      return JSON.parse(raw);
+    } catch (_) {
+      return { detail: raw ? raw.slice(0, 180) : `HTTP ${resp.status}` };
+    }
   }
 
   function loadQueue() {
@@ -640,7 +649,7 @@
           force_h264: state.forceH264,
         }),
       });
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
       if (!resp.ok) {
         throw new Error(data.detail || `解析失败 (HTTP ${resp.status})`);
       }
@@ -1198,7 +1207,8 @@
     body.innerHTML = `<p class="loading-copy">正在获取各平台构建状态…</p>`;
     try {
       const resp = await apiFetch("/api/v1/clients/info");
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
       const rows = [];
 
       if (data.browser_extension) {
@@ -1301,7 +1311,7 @@
     try {
       const resp = await apiFetch("/api/v1/system/engine");
       if (!resp.ok) return;
-      const d = await resp.json();
+      const d = await readJsonSafe(resp);
       el.textContent = `yt-dlp ${d.yt_dlp_version}${d.yt_dlp_hot_patched ? " (热更)" : ""} · 已去重账本 ${d.archive_count} 条 · 临时缓存 ${d.temp_cache_mb} MB`;
     } catch (_) {}
   }
@@ -1327,7 +1337,8 @@
     body.innerHTML = `<p class="loading-copy">读取 Cookie 与本机浏览器配置中…</p>`;
     try {
       const resp = await apiFetch("/api/v1/settings/cookies");
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
       const browsers = data.local_browsers || [];
       const browserBtns = browsers
         .map(
@@ -1339,7 +1350,7 @@
       const browserCard = `
         <div class="cookie-item">
           <div class="cookie-head">
-            <strong>从本机桌面浏览器一键导入登录态 (v3.0)</strong>
+            <strong>从本机桌面浏览器一键导入登录态 (v3.1)</strong>
             <span class="cookie-status">桌面端本地运行可免复制一键同步全部站点 Cookie</span>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;">
