@@ -56,15 +56,26 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
-      - name: Build Android Release APK
+      - name: Build Android Release APKs (Xiaomi arm64 + Universal)
         working-directory: client_flutter
-        run: flutter build apk --release
-      - name: Stage artifact
-        run: cp client_flutter/build/app/outputs/flutter-apk/app-release.apk OmniDown-Android.apk
+        run: |
+          flutter build apk --release --split-per-abi
+          flutter build apk --release
+      - name: Stage artifacts
+        run: |
+          mkdir -p android_dist
+          cp client_flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk android_dist/OmniDown-xiaomi-arm64.apk
+          cp client_flutter/build/app/outputs/flutter-apk/app-release.apk android_dist/OmniDown-Android.apk
       - uses: actions/upload-artifact@v4
         with:
           name: OmniDown-Android
-          path: OmniDown-Android.apk
+          path: android_dist/*.apk
+      - name: Publish Android APKs to GitHub Release immediately on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: android_dist/*.apk
+          generate_release_notes: true
 
   build-macos:
     name: Build macOS (.dmg + Sidecar)
