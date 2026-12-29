@@ -3,9 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>OmniDown v3.1 — 全平台无水印视频、音频与图文下载器</title>
-  <meta name="description" content="对标 Downie 4、Cobalt 与 Seal 的全平台无水印下载器，支持 X、抖音、小红书、快手、微博、博主主页增量追更、时间段裁剪、真 GIF、无损音频与 Aria2 加速。" />
-  <meta name="theme-color" content="#131518" />
+  <title>OmniDown v3.3 — 全平台无水印视频、音频与图文下载器</title>
+  <meta name="description" content="极简高级质感的全平台无水印媒体下载器，支持 X、抖音、小红书、B站、快手、微博无水印提取、时间段裁剪、真 GIF、无损音频与 Aria2 加速。" />
+  <meta name="theme-color" content="#0c0d10" />
+  <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
   <link rel="icon" type="image/png" href="/icons/favicon.png" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
   <link rel="manifest" href="/manifest.webmanifest" />
@@ -24,7 +25,7 @@
         <line x1="12" y1="15" x2="12" y2="3" />
       </svg>
       <p class="drop-title">松开鼠标，立即识别并加入下载队列</p>
-      <p class="drop-sub">支持拖拽 X、抖音、小红书、快手、微博、博主主页或包含口令的任意文本</p>
+      <p class="drop-sub">支持拖拽 X、抖音、小红书、B站、快手、微博、博主主页或包含口令的任意文本</p>
     </div>
   </div>
 
@@ -32,25 +33,25 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-group">
-        <img src="/icons/icon-192.png" alt="OmniDown Logo" class="brand-logo" />
+        <img src="/icons/favicon.svg" alt="OmniDown Logo" class="brand-logo" />
         <div class="brand-text">
-          <span class="brand-name">OmniDown <small class="ver-pill">v3.1</small></span>
+          <span class="brand-name">OmniDown <small class="ver-pill">v3.3</small></span>
           <span class="brand-meta" id="engine-status">正在连接解析引擎…</span>
         </div>
       </div>
 
       <div class="platform-strip" aria-label="支持平台">
-        <span class="plat-chip">X / Twitter</span>
         <span class="plat-chip">抖音</span>
         <span class="plat-chip">小红书</span>
+        <span class="plat-chip">B站</span>
         <span class="plat-chip">快手</span>
         <span class="plat-chip">微博</span>
-        <span class="plat-chip">裁剪 · GIF · UGE</span>
+        <span class="plat-chip">X</span>
       </div>
 
       <nav class="topbar-actions" aria-label="工具操作">
         <button id="btn-open-clients" type="button" class="tool-btn">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="2" y="3" width="20" height="14" rx="2" />
             <line x1="8" y1="21" x2="16" y2="21" />
             <line x1="12" y1="17" x2="12" y2="21" />
@@ -59,7 +60,7 @@
         </button>
 
         <button id="btn-open-prefs" type="button" class="tool-btn">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
@@ -67,7 +68,7 @@
         </button>
 
         <button id="btn-open-cookies" type="button" class="tool-btn">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="11" width="18" height="11" rx="2" />
             <path d="M7 11V7a5 5 0 0 1 10 0v4" />
           </svg>
@@ -75,7 +76,7 @@
         </button>
 
         <button id="btn-theme-toggle" type="button" class="icon-btn" title="切换深色/浅色主题" aria-label="切换深色/浅色主题">
-          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="5" />
             <line x1="12" y1="1" x2="12" y2="3" />
             <line x1="12" y1="21" x2="12" y2="23" />
@@ -86,7 +87,7 @@
             <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
             <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
           </svg>
-          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" hidden>
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
           </svg>
         </button>
@@ -98,8 +99,8 @@
     <!-- Smart Omnibox Section -->
     <section class="omnibox-section" aria-label="链接输入区">
       <div class="hero-copy">
-        <h1>粘贴即下，纯净无水印</h1>
-        <p class="hero-sub">支持 X、抖音、小红书、快手、微博无水印提取，内置博主主页增量追更、时间段裁剪、内封软字幕、无损音频/真 GIF 转换及 Aria2 高速引擎。</p>
+        <h1>粘贴即下，纯粹无痕</h1>
+        <p class="hero-sub">支持抖音、小红书、B站、快手、微博、X 无水印原片与实况提取，内置主页增量追更、时间段裁剪、真 GIF 与无损音频工坊。</p>
       </div>
 
       <form id="extract-form" class="omnibox-card">
@@ -107,7 +108,7 @@
           <textarea
             id="url-input"
             rows="2"
-            placeholder="粘贴视频链接、抖音/小红书/快手/微博分享口令、博主主页或多行批量链接…（支持 Cmd/Ctrl + V 直接粘贴）"
+            placeholder="粘贴视频链接、抖音/小红书/B站/快手/微博分享口令、博主主页或多行批量链接…"
             aria-label="视频链接或分享口令"
             autocomplete="off"
             spellcheck="false"
@@ -142,16 +143,16 @@
               <span>UGE 嗅探</span>
             </button>
             <button id="btn-sample" type="button" class="ghost-btn">
-              <span>试试示例链接</span>
+              <span>示例</span>
             </button>
             <button id="btn-clear-input" type="button" class="ghost-btn" hidden>清空</button>
           </div>
 
           <button id="btn-extract" type="submit" class="primary-btn">
-            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="4" x2="12" y2="16" />
+              <polyline points="7.5 11.5 12 16 16.5 11.5" />
+              <line x1="7" y1="20" x2="17" y2="20" />
             </svg>
             <span id="btn-extract-label">立即解析</span>
           </button>
@@ -163,7 +164,7 @@
     <section class="queue-section" aria-label="下载任务队列">
       <div class="queue-toolbar">
         <div class="queue-heading-row">
-          <h2 class="queue-title">下载任务队列</h2>
+          <h2 class="queue-title">下载队列</h2>
           <span id="queue-count-badge" class="count-badge">0</span>
         </div>
 
@@ -174,20 +175,21 @@
             <button type="button" role="tab" class="filter-tab" data-filter="gallery">图文</button>
             <button type="button" role="tab" class="filter-tab" data-filter="completed">已完成</button>
           </div>
-          <button id="btn-clear-history" type="button" class="text-btn">清除历史</button>
+          <button id="btn-clear-history" type="button" class="text-btn">清空历史</button>
         </div>
       </div>
 
       <div id="queue-list" class="queue-list">
         <div id="queue-empty" class="empty-state">
           <div class="empty-glyph">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="2" y="6" width="20" height="12" rx="2" />
-              <polygon points="10 9 15 12 10 15 10 9" />
+            <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="24" cy="24" r="17" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.5" />
+              <path d="M24 13.5V26.5M18.5 21L24 26.5L29.5 21" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+              <line x1="18.5" y1="32" x2="29.5" y2="32" stroke="#D4A86A" stroke-width="2.6" stroke-linecap="round" />
             </svg>
           </div>
-          <p class="empty-title">队列空闲中</p>
-          <p class="empty-desc">复制任意 X、抖音、小红书、快手、微博或博主主页链接，按 <kbd>Cmd/Ctrl</kbd> + <kbd>V</kbd> 粘贴或直接拖进窗口即可开始。</p>
+          <p class="empty-title">等待链接输入</p>
+          <p class="empty-desc">复制任意抖音、小红书、B站、快手、微博、X 或博主主页链接，按 <kbd>Cmd/Ctrl</kbd> + <kbd>V</kbd> 粘贴或拖入窗口即可开始。</p>
         </div>
       </div>
     </section>
@@ -197,7 +199,7 @@
   <footer class="preset-bar" aria-label="全局下载预设">
     <div class="preset-bar-inner">
       <div class="preset-group">
-        <span class="preset-label">默认模式</span>
+        <span class="preset-label">默认输出</span>
         <div class="segmented" role="radiogroup" aria-label="默认下载格式">
           <button type="button" class="seg-btn active" data-preset="best">最佳无水印视频 (MP4)</button>
           <button type="button" class="seg-btn" data-preset="audio">仅提取音频 (MP3)</button>
@@ -230,8 +232,8 @@
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h3 id="modal-clients-title">全平台客户端与浏览器扩展 (v3.1)</h3>
-          <p class="modal-sub">支持 Chrome/Edge 扩展、Android 原生相册离线版、macOS/Windows 零依赖内嵌 FFmpeg 桌面端</p>
+          <h3 id="modal-clients-title">全平台客户端与浏览器扩展 (v3.3)</h3>
+          <p class="modal-sub">支持 Chrome/Edge 扩展、Android/小米澎湃极简独立直连版、macOS/Windows 零依赖桌面端</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-clients" aria-label="关闭窗口">✕</button>
       </div>

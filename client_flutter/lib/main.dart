@@ -10,9 +10,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api_service.dart';
 import 'models.dart';
 import 'sidecar_manager.dart';
+import 'ui_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   runApp(const OmniDownApp());
 }
 
@@ -35,62 +37,12 @@ class _OmniDownAppState extends State<OmniDownApp> {
 
   @override
   Widget build(BuildContext context) {
-    const amber = Color(0xFFE0822B);
-    const emerald = Color(0xFF22A05B);
-
-    final darkScheme = ColorScheme.fromSeed(
-      seedColor: amber,
-      brightness: Brightness.dark,
-      surface: const Color(0xFF1B1E23),
-    ).copyWith(
-      primary: amber,
-      onPrimary: const Color(0xFF16110B),
-      secondary: emerald,
-      surfaceContainerLowest: const Color(0xFF101215),
-      surfaceContainer: const Color(0xFF1B1E23),
-      surfaceContainerHigh: const Color(0xFF23272E),
-    );
-
-    final lightScheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFFCC6D19),
-      brightness: Brightness.light,
-      surface: const Color(0xFFFFFFFF),
-    ).copyWith(
-      primary: const Color(0xFFCC6D19),
-      onPrimary: Colors.white,
-      secondary: const Color(0xFF1B874B),
-    );
-
     return MaterialApp(
       title: 'OmniDown',
       debugShowCheckedModeBanner: false,
       themeMode: _themeMode,
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorScheme: darkScheme,
-        scaffoldBackgroundColor: const Color(0xFF131518),
-        cardTheme: CardThemeData(
-          color: const Color(0xFF1B1E23),
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: BorderSide(color: Colors.white.withValues(alpha: 0.085)),
-          ),
-        ),
-      ),
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: lightScheme,
-        scaffoldBackgroundColor: const Color(0xFFF5F4F0),
-        cardTheme: CardThemeData(
-          color: Colors.white,
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
-            side: BorderSide(color: Colors.black.withValues(alpha: 0.1)),
-          ),
-        ),
-      ),
+      darkTheme: OmniPalette.dark.toThemeData(),
+      theme: OmniPalette.light.toThemeData(),
       home: HomePage(
         isDark: _themeMode == ThemeMode.dark,
         onToggleTheme: _toggleTheme,
@@ -165,6 +117,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _prefLocalCookiesKey = 'omnidown_local_cookies_v1';
 
   final TextEditingController _inputCtrl = TextEditingController();
+  final FocusNode _inputFocus = FocusNode();
   final OmniDownSidecarManager _sidecar = OmniDownSidecarManager();
   late OmniDownApiService _api;
 
@@ -174,6 +127,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _runningDownloads = 0;
 
   String _preset = 'best';
+  String _queueFilter = 'all';
   bool _autoDownload = false;
   bool _forceH264 = false;
   String _namingTemplate = '{author}_{title}';
@@ -183,7 +137,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _compactMode = false;
 
   bool _isExtracting = false;
-  String _healthStatus = '正在初始化解析引擎…';
+  bool _inputFocused = false;
+  String _healthStatus = '正在就绪…';
   bool _healthOk = false;
   String? _clipboardSuggestion;
   String _lastSeenClipboard = '';
@@ -195,6 +150,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _inputFocus.addListener(() {
+      if (mounted) setState(() => _inputFocused = _inputFocus.hasFocus);
+    });
     _api = OmniDownApiService(OmniDownApiService.defaultBaseUrl());
     _initStateAsync();
   }
@@ -206,6 +164,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       tok.cancel();
     }
     _sidecar.dispose();
+    _inputFocus.dispose();
     _inputCtrl.dispose();
     super.dispose();
   }
@@ -390,7 +349,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _healthOk = true;
-        _healthStatus = 'v3.2 手机独立直连引擎已就绪 · 抖音/小红书/快手/微博/B站/X 免电脑入相册';
+        _healthStatus = '直连引擎就绪 · 六大平台免电脑';
       });
       return;
     }
@@ -400,15 +359,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '已连服务端 v${info['version'] ?? '3.2'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            '服务端 v${info['version'] ?? '3.3'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _healthOk = _isAndroid;
-        _healthStatus = _isAndroid
-            ? '服务端未连通 · 已自动无缝切换手机独立直连引擎'
-            : '引擎离线 · 本地离线直连兜底已就绪';
+        _healthStatus = _isAndroid ? '独立直连兜底已就绪' : '离线直连引擎已就绪';
       });
     }
   }
@@ -1024,6 +981,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _openSettingsDialog() async {
+    final p = OmniPalette.of(widget.isDark);
     final serverCtrl = TextEditingController(text: _api.baseUrl);
     final apiKeyCtrl = TextEditingController(text: _api.apiKey ?? '');
     final saveDirCtrl = TextEditingController(text: _api.customSaveDir ?? '');
@@ -1036,6 +994,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     var orgPlatform = _organizeByPlatform;
     var conc = _maxConcurrency;
     var updatingKernel = false;
+    var showCookies = false;
 
     Map<String, dynamic> cookieStatus = {};
     List<dynamic> localBrowsers = [];
@@ -1045,6 +1004,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       localBrowsers = (res['local_browsers'] as List<dynamic>? ?? []);
     } catch (_) {}
 
+    int configuredCookieCount() {
+      const keys = ['douyin', 'xiaohongshu', 'kuaishou', 'weibo', 'twitter_x'];
+      var n = 0;
+      for (final k in keys) {
+        if (cookieStatus[k]?['configured'] == true ||
+            (_api.localCookies[k]?.isNotEmpty ?? false)) {
+          n++;
+        }
+      }
+      return n;
+    }
+
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -1053,11 +1024,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setSheetState) {
+            final cookieCount = configuredCookieCount();
             return Padding(
               padding: EdgeInsets.only(
                 left: 20,
                 right: 20,
-                top: 8,
+                top: 4,
                 bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
               ),
               child: SingleChildScrollView(
@@ -1065,257 +1037,456 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Text(
-                      '下载偏好、引擎热更新与服务端设置 (v3.1)',
-                      style:
-                          TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: tplCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '动态文件命名模板（支持 / 创建子文件夹）',
-                        helperText:
-                            '变量: {platform} {author} {title} {quality} {date}',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('按来源平台自动分文件夹归档',
-                          style: TextStyle(fontSize: 13.5)),
-                      value: orgPlatform,
-                      onChanged: (v) => setSheetState(() => orgPlatform = v),
-                    ),
-                    TextField(
-                      controller: saveDirCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '自定义保存目录（留空使用系统 Downloads/OmniDown）',
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 10,
-                      runSpacing: 8,
+                    Row(
                       children: [
-                        const Text('同时下载并发数：'),
-                        SegmentedButton<int>(
-                          segments: const [
-                            ButtonSegment(value: 1, label: Text('1')),
-                            ButtonSegment(value: 2, label: Text('2')),
-                            ButtonSegment(value: 3, label: Text('3')),
-                            ButtonSegment(value: 5, label: Text('5')),
-                          ],
-                          selected: {conc},
-                          onSelectionChanged: (s) =>
-                              setSheetState(() => conc = s.first),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '偏好与引擎设置',
+                                style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.3,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '文件归档规则 · 独立/远端双引擎 · 平台凭证',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: p.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: updatingKernel
-                              ? null
-                              : () async {
-                                  setSheetState(() => updatingKernel = true);
-                                  try {
-                                    final r = await _api.hotUpdateYtDlp();
-                                    _showSnack(
-                                        r['message']?.toString() ?? '内核已最新');
-                                    await _refreshHealth();
-                                  } catch (e) {
-                                    _showSnack('$e', isError: true);
-                                  } finally {
-                                    setSheetState(() => updatingKernel = false);
-                                  }
-                                },
-                          icon: const Icon(Icons.bolt_rounded, size: 16),
-                          label: Text(
-                              updatingKernel ? '热更新中…' : '在线热更新 yt-dlp'),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: p.elevated,
+                            borderRadius: BorderRadius.circular(99),
+                            border: Border.all(color: p.hairline),
+                          ),
+                          child: Text(
+                            'v3.3',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: p.accent,
+                            ),
+                          ),
                         ),
                       ],
                     ),
-                    const Divider(height: 24),
-                    TextField(
-                      controller: serverCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'OmniDown 后端地址（手机留空即启用独立直连引擎）',
-                        hintText: '留空免电脑直解六大平台；或填电脑/云服务器地址',
-                        border: OutlineInputBorder(),
+                    const SizedBox(height: 16),
+
+                    // Group 1: Storage & Naming
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: p.elevated.withValues(alpha: p.isDark ? 0.35 : 0.42),
+                        borderRadius: BorderRadius.circular(15),
+                        border: Border.all(color: p.hairline),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          OmniInsetField(
+                            palette: p,
+                            controller: tplCtrl,
+                            label: '文件命名模板（支持 / 自动分目录）',
+                            helper: '可用变量：{platform} {author} {title} {quality} {date}',
+                          ),
+                          const SizedBox(height: 12),
+                          OmniInsetField(
+                            palette: p,
+                            controller: saveDirCtrl,
+                            label: '自定义存储路径（可选）',
+                            hint: _isAndroid
+                                ? '留空自动写入小米系统相册 Movies / Pictures'
+                                : '留空默认保存至系统 Downloads/OmniDown',
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                '按平台自动分文件夹归档',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                              OmniTogglePill(
+                                palette: p,
+                                label: orgPlatform ? '已开启' : '关闭',
+                                value: orgPlatform,
+                                onChanged: (v) =>
+                                    setSheetState(() => orgPlatform = v),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                '同时下载并发数',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                              OmniSegmentedCapsule<int>(
+                                palette: p,
+                                items: const [
+                                  (1, '1'),
+                                  (2, '2'),
+                                  (3, '3'),
+                                  (5, '5'),
+                                ],
+                                selected: conc,
+                                onChanged: (v) =>
+                                    setSheetState(() => conc = v),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: apiKeyCtrl,
-                      obscureText: true,
-                      decoration: const InputDecoration(
-                        labelText: '服务端访问密钥 API Key（可选）',
-                        hintText: '本地默认免密；公网/NAS 部署填写 OMNIDOWN_API_KEY',
-                        border: OutlineInputBorder(),
+                    const SizedBox(height: 12),
+
+                    // Group 2: Engine & Server Connection
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: p.elevated.withValues(alpha: p.isDark ? 0.35 : 0.42),
+                        borderRadius: BorderRadius.circular(15),
+                        border: Border.all(color: p.hairline),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          OmniInsetField(
+                            palette: p,
+                            controller: serverCtrl,
+                            label: '远端服务端地址（手机留空即启用独立直连引擎）',
+                            hint: '留空免电脑直解六大平台；或填 http://192.168.x.x:8080',
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Expanded(
+                                child: OmniInsetField(
+                                  palette: p,
+                                  controller: apiKeyCtrl,
+                                  obscureText: true,
+                                  label: '访问密钥 API Key（可选）',
+                                  hint: '本地免密；公网部署填密钥',
+                                ),
+                              ),
+                              if (!_api.isStandaloneMode) ...[
+                                const SizedBox(width: 8),
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 3),
+                                  child: OmniMicroPillButton(
+                                    palette: p,
+                                    icon: Icons.bolt_rounded,
+                                    label: updatingKernel ? '更新中…' : '更新内核',
+                                    onTap: updatingKernel
+                                        ? null
+                                        : () async {
+                                            setSheetState(
+                                                () => updatingKernel = true);
+                                            try {
+                                              final r =
+                                                  await _api.hotUpdateYtDlp();
+                                              _showSnack(
+                                                  r['message']?.toString() ??
+                                                      '内核已最新');
+                                              await _refreshHealth();
+                                            } catch (e) {
+                                              _showSnack('$e', isError: true);
+                                            } finally {
+                                              setSheetState(() =>
+                                                  updatingKernel = false);
+                                            }
+                                          },
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
                       ),
                     ),
-                    if (_isDesktop && localBrowsers.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      const Text('从本机浏览器一键导入全平台登录态：',
-                          style: TextStyle(
-                              fontSize: 12.5, fontWeight: FontWeight.w600)),
-                      const SizedBox(height: 6),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: localBrowsers
-                            .whereType<Map<String, dynamic>>()
-                            .map((b) {
-                          final bid = (b['id'] ?? 'chrome').toString();
-                          final lbl = (b['label'] ?? bid).toString();
-                          return ActionChip(
-                            label: Text(lbl),
-                            onPressed: () async {
-                              try {
-                                final r =
-                                    await _api.importLocalBrowserCookies(bid);
-                                _showSnack(
-                                    '已从 $lbl 同步 ${r['total_platforms_imported']} 个平台 Cookie');
-                              } catch (e) {
-                                _showSnack('$e', isError: true);
-                              }
-                            },
-                          );
-                        }).toList(),
+                    const SizedBox(height: 12),
+
+                    // Group 3: Collapsible Platform Cookies Drawer
+                    Container(
+                      decoration: BoxDecoration(
+                        color: p.elevated.withValues(alpha: p.isDark ? 0.35 : 0.42),
+                        borderRadius: BorderRadius.circular(15),
+                        border: Border.all(color: p.hairline),
                       ),
-                    ],
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: douyinCookieCtrl,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: '抖音 Cookie（可选，手机直连同样生效）',
-                        hintText: (cookieStatus['douyin']?['configured'] ==
-                                    true ||
-                                (_api.localCookies['douyin']?.isNotEmpty ??
-                                    false))
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                        border: const OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: xhsCookieCtrl,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: '小红书 Cookie（可选，手机直连同样生效）',
-                        hintText: (cookieStatus['xiaohongshu']?['configured'] ==
-                                    true ||
-                                (_api.localCookies['xiaohongshu']?.isNotEmpty ??
-                                    false))
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                        border: const OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: ksCookieCtrl,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: '快手 Cookie（可选，手机直连同样生效）',
-                        hintText: (cookieStatus['kuaishou']?['configured'] ==
-                                    true ||
-                                (_api.localCookies['kuaishou']?.isNotEmpty ??
-                                    false))
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                        border: const OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: wbCookieCtrl,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: '微博 Cookie（可选，手机直连同样生效）',
-                        hintText: (cookieStatus['weibo']?['configured'] ==
-                                    true ||
-                                (_api.localCookies['weibo']?.isNotEmpty ??
-                                    false))
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                        border: const OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      controller: xCookieCtrl,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: 'X / Twitter Cookie（可选）',
-                        hintText: (cookieStatus['twitter_x']?['configured'] ==
-                                    true ||
-                                (_api.localCookies['twitter_x']?.isNotEmpty ??
-                                    false))
-                            ? '已配置（留空保持不变）'
-                            : '粘贴 Cookie 字符串',
-                        border: const OutlineInputBorder(),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          InkWell(
+                            borderRadius: BorderRadius.circular(15),
+                            onTap: () => setSheetState(
+                                () => showCookies = !showCookies),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 13),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.key_rounded,
+                                      size: 16, color: p.accent),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      '平台登录态 Cookie（手机直连生效）',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  if (cookieCount > 0)
+                                    Container(
+                                      margin: const EdgeInsets.only(right: 6),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 7, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: p.emeraldSoft,
+                                        borderRadius: BorderRadius.circular(99),
+                                      ),
+                                      child: Text(
+                                        '已配 $cookieCount 项',
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.emerald,
+                                        ),
+                                      ),
+                                    ),
+                                  Icon(
+                                    showCookies
+                                        ? Icons.keyboard_arrow_up_rounded
+                                        : Icons.keyboard_arrow_down_rounded,
+                                    size: 19,
+                                    color: p.textSecondary,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (showCookies)
+                            Padding(
+                              padding:
+                                  const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (_isDesktop &&
+                                      localBrowsers.isNotEmpty) ...[
+                                    Text(
+                                      '从本机浏览器一键导入：',
+                                      style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: p.textSecondary),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      children: localBrowsers
+                                          .whereType<Map<String, dynamic>>()
+                                          .map((b) {
+                                        final bid =
+                                            (b['id'] ?? 'chrome').toString();
+                                        final lbl =
+                                            (b['label'] ?? bid).toString();
+                                        return OmniMicroPillButton(
+                                          palette: p,
+                                          icon: Icons.sync_rounded,
+                                          label: lbl,
+                                          onTap: () async {
+                                            try {
+                                              final r = await _api
+                                                  .importLocalBrowserCookies(
+                                                      bid);
+                                              _showSnack(
+                                                  '已从 $lbl 同步 ${r['total_platforms_imported']} 个平台 Cookie');
+                                            } catch (e) {
+                                              _showSnack('$e', isError: true);
+                                            }
+                                          },
+                                        );
+                                      }).toList(),
+                                    ),
+                                    const SizedBox(height: 10),
+                                  ],
+                                  OmniInsetField(
+                                    palette: p,
+                                    controller: douyinCookieCtrl,
+                                    obscureText: true,
+                                    label: '抖音 Cookie',
+                                    hint: (cookieStatus['douyin']
+                                                    ?['configured'] ==
+                                                true ||
+                                            (_api.localCookies['douyin']
+                                                    ?.isNotEmpty ??
+                                                false))
+                                        ? '已配置（留空保持不变）'
+                                        : '粘贴 Cookie 字符串',
+                                  ),
+                                  const SizedBox(height: 8),
+                                  OmniInsetField(
+                                    palette: p,
+                                    controller: xhsCookieCtrl,
+                                    obscureText: true,
+                                    label: '小红书 Cookie',
+                                    hint: (cookieStatus['xiaohongshu']
+                                                    ?['configured'] ==
+                                                true ||
+                                            (_api.localCookies['xiaohongshu']
+                                                    ?.isNotEmpty ??
+                                                false))
+                                        ? '已配置（留空保持不变）'
+                                        : '粘贴 Cookie 字符串',
+                                  ),
+                                  const SizedBox(height: 8),
+                                  OmniInsetField(
+                                    palette: p,
+                                    controller: ksCookieCtrl,
+                                    obscureText: true,
+                                    label: '快手 Cookie',
+                                    hint: (cookieStatus['kuaishou']
+                                                    ?['configured'] ==
+                                                true ||
+                                            (_api.localCookies['kuaishou']
+                                                    ?.isNotEmpty ??
+                                                false))
+                                        ? '已配置（留空保持不变）'
+                                        : '粘贴 Cookie 字符串',
+                                  ),
+                                  const SizedBox(height: 8),
+                                  OmniInsetField(
+                                    palette: p,
+                                    controller: wbCookieCtrl,
+                                    obscureText: true,
+                                    label: '微博 Cookie',
+                                    hint: (cookieStatus['weibo']
+                                                    ?['configured'] ==
+                                                true ||
+                                            (_api.localCookies['weibo']
+                                                    ?.isNotEmpty ??
+                                                false))
+                                        ? '已配置（留空保持不变）'
+                                        : '粘贴 Cookie 字符串',
+                                  ),
+                                  const SizedBox(height: 8),
+                                  OmniInsetField(
+                                    palette: p,
+                                    controller: xCookieCtrl,
+                                    obscureText: true,
+                                    label: 'X / Twitter Cookie',
+                                    hint: (cookieStatus['twitter_x']
+                                                    ?['configured'] ==
+                                                true ||
+                                            (_api.localCookies['twitter_x']
+                                                    ?.isNotEmpty ??
+                                                false))
+                                        ? '已配置（留空保持不变）'
+                                        : '粘贴 Cookie 字符串',
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     const SizedBox(height: 16),
-                    FilledButton.icon(
-                      onPressed: () async {
-                        final newUrl = serverCtrl.text.trim();
-                        final newKey = apiKeyCtrl.text.trim().isEmpty
-                            ? null
-                            : apiKeyCtrl.text.trim();
-                        final newDir = saveDirCtrl.text.trim().isEmpty
-                            ? null
-                            : saveDirCtrl.text.trim();
-                        final updatedCookies =
-                            Map<String, String>.from(_api.localCookies);
-                        final pairs = <String, String>{
-                          'douyin': douyinCookieCtrl.text.trim(),
-                          'xiaohongshu': xhsCookieCtrl.text.trim(),
-                          'kuaishou': ksCookieCtrl.text.trim(),
-                          'weibo': wbCookieCtrl.text.trim(),
-                          'twitter_x': xCookieCtrl.text.trim(),
-                        };
-                        for (final kv in pairs.entries) {
-                          if (kv.value.isNotEmpty) {
-                            updatedCookies[kv.key] = kv.value;
-                          }
-                        }
-
-                        setState(() {
-                          _api = OmniDownApiService(
-                            newUrl,
-                            customSaveDir: newDir,
-                            apiKey: newKey,
-                            localCookies: updatedCookies,
-                          );
-                          _namingTemplate = tplCtrl.text.trim().isEmpty
-                              ? '{author}_{title}'
-                              : tplCtrl.text.trim();
-                          _organizeByPlatform = orgPlatform;
-                          _maxConcurrency = conc;
-                        });
-                        await _savePrefs();
-                        _pumpWaitQueue();
-
-                        if (!_api.isStandaloneMode) {
-                          try {
-                            for (final kv in pairs.entries) {
-                              if (kv.value.isNotEmpty) {
-                                await _api.saveCookie(kv.key, kv.value);
-                              }
+                    SizedBox(
+                      height: 44,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: p.ctaBg,
+                          foregroundColor: p.ctaFg,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        onPressed: () async {
+                          final newUrl = serverCtrl.text.trim();
+                          final newKey = apiKeyCtrl.text.trim().isEmpty
+                              ? null
+                              : apiKeyCtrl.text.trim();
+                          final newDir = saveDirCtrl.text.trim().isEmpty
+                              ? null
+                              : saveDirCtrl.text.trim();
+                          final updatedCookies =
+                              Map<String, String>.from(_api.localCookies);
+                          final pairs = <String, String>{
+                            'douyin': douyinCookieCtrl.text.trim(),
+                            'xiaohongshu': xhsCookieCtrl.text.trim(),
+                            'kuaishou': ksCookieCtrl.text.trim(),
+                            'weibo': wbCookieCtrl.text.trim(),
+                            'twitter_x': xCookieCtrl.text.trim(),
+                          };
+                          for (final kv in pairs.entries) {
+                            if (kv.value.isNotEmpty) {
+                              updatedCookies[kv.key] = kv.value;
                             }
-                          } catch (e) {
-                            _showSnack('已保存手机本地 Cookie（远端同步跳过: $e）');
                           }
-                        }
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        await _refreshHealth();
-                      },
-                      icon: const Icon(Icons.check),
-                      label: const Text('保存设置'),
+
+                          setState(() {
+                            _api = OmniDownApiService(
+                              newUrl,
+                              customSaveDir: newDir,
+                              apiKey: newKey,
+                              localCookies: updatedCookies,
+                            );
+                            _namingTemplate = tplCtrl.text.trim().isEmpty
+                                ? '{author}_{title}'
+                                : tplCtrl.text.trim();
+                            _organizeByPlatform = orgPlatform;
+                            _maxConcurrency = conc;
+                          });
+                          await _savePrefs();
+                          _pumpWaitQueue();
+
+                          if (!_api.isStandaloneMode) {
+                            try {
+                              for (final kv in pairs.entries) {
+                                if (kv.value.isNotEmpty) {
+                                  await _api.saveCookie(kv.key, kv.value);
+                                }
+                              }
+                            } catch (e) {
+                              _showSnack('已保存手机本地 Cookie（远端同步跳过: $e）');
+                            }
+                          }
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          await _refreshHealth();
+                        },
+                        child: const Text(
+                          '保存偏好设置',
+                          style: TextStyle(
+                              fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1335,13 +1506,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _openCreatorStudioSheet(ExtractedMedia item) async {
+    final p = OmniPalette.of(widget.isDark);
     final vidVar = item.variants.firstWhere(
       (v) => !v.isAudioOnly,
       orElse: () => item.variants.first,
     );
     final tok = _api.extractToken(vidVar.downloadUrl);
     if (tok == null) {
-      _showSnack('离线直连任务不支持服务端转码工坊，请连接 OmniDown 服务端使用', isError: true);
+      _showSnack('手机直连任务无需转码即可直存原片；高级裁剪请连接服务端使用', isError: true);
       return;
     }
 
@@ -1385,7 +1557,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               padding: EdgeInsets.only(
                 left: 20,
                 right: 20,
-                top: 8,
+                top: 6,
                 bottom: MediaQuery.of(ctx).viewInsets.bottom + 24,
               ),
               child: SingleChildScrollView(
@@ -1393,148 +1565,179 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Text(
-                      '片段裁剪与多格式工坊 (v2.2)',
-                      style:
-                          TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+                    Text(
+                      '片段裁剪与多格式工坊',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.3,
+                        color: p.textPrimary,
+                      ),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
                     if (item.chapters.isNotEmpty) ...[
-                      const Text('点击章节快速填入起止时间：',
-                          style: TextStyle(fontSize: 12)),
+                      Text('章节快捷定位',
+                          style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: p.textSecondary)),
                       const SizedBox(height: 6),
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
                         children: item.chapters.take(10).map((ch) {
-                          return ActionChip(
-                            label: Text(
+                          return OmniMicroPillButton(
+                            palette: p,
+                            label:
                                 '${ch.title} (${_fmtSeconds(ch.startSeconds)})',
-                                style: const TextStyle(fontSize: 11.5)),
-                            onPressed: () {
+                            onTap: () {
                               startCtrl.text = _fmtSeconds(ch.startSeconds);
                               endCtrl.text = _fmtSeconds(ch.endSeconds);
                             },
                           );
                         }).toList(),
                       ),
-                      const SizedBox(height: 10),
+                      const SizedBox(height: 12),
                     ],
                     Row(
                       children: [
                         Expanded(
-                          child: TextField(
+                          child: OmniInsetField(
+                            palette: p,
                             controller: startCtrl,
-                            decoration: const InputDecoration(
-                              labelText: '开始时间 (可选)',
-                              hintText: '如 00:10',
-                              border: OutlineInputBorder(),
-                            ),
+                            label: '开始时间（可选）',
+                            hint: '00:10',
                           ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: TextField(
+                          child: OmniInsetField(
+                            palette: p,
                             controller: endCtrl,
-                            decoration: const InputDecoration(
-                              labelText: '结束时间 (可选)',
-                              hintText: '如 00:45',
-                              border: OutlineInputBorder(),
-                            ),
+                            label: '结束时间（可选）',
+                            hint: '00:45',
                           ),
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
-                    const Text('输出格式：',
+                    const SizedBox(height: 14),
+                    Text('输出格式',
                         style: TextStyle(
-                            fontSize: 12.5, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 6),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: p.textSecondary)),
+                    const SizedBox(height: 7),
                     Wrap(
                       spacing: 6,
                       runSpacing: 6,
                       children: modeOptions.map((opt) {
-                        return ChoiceChip(
-                          label: Text(opt.value,
-                              style: const TextStyle(fontSize: 12)),
-                          selected: mode == opt.key,
-                          onSelected: (_) =>
-                              setSheetState(() => mode = opt.key),
+                        final sel = mode == opt.key;
+                        return OmniMicroPillButton(
+                          palette: p,
+                          primary: sel,
+                          label: opt.value,
+                          onTap: () => setSheetState(() => mode = opt.key),
                         );
                       }).toList(),
                     ),
                     if (item.subtitles.any((s) => s.token != null)) ...[
-                      const SizedBox(height: 12),
-                      const Text('内封软字幕到 MP4（可选）：',
+                      const SizedBox(height: 14),
+                      Text('内封软字幕',
                           style: TextStyle(
-                              fontSize: 12.5, fontWeight: FontWeight.w600)),
-                      const SizedBox(height: 6),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: p.textSecondary)),
+                      const SizedBox(height: 7),
                       Wrap(
                         spacing: 6,
                         runSpacing: 6,
                         children: [
-                          ChoiceChip(
-                            label: const Text('不内封',
-                                style: TextStyle(fontSize: 12)),
-                            selected: subToken == null,
-                            onSelected: (_) =>
-                                setSheetState(() => subToken = null),
+                          OmniMicroPillButton(
+                            palette: p,
+                            primary: subToken == null,
+                            label: '不内封',
+                            onTap: () => setSheetState(() => subToken = null),
                           ),
                           ...item.subtitles
                               .where((s) => s.token != null)
-                              .map((s) => ChoiceChip(
-                                    label: Text(s.label,
-                                        style: const TextStyle(fontSize: 12)),
-                                    selected: subToken == s.token,
-                                    onSelected: (_) =>
+                              .map((s) => OmniMicroPillButton(
+                                    palette: p,
+                                    primary: subToken == s.token,
+                                    label: s.label,
+                                    onTap: () =>
                                         setSheetState(() => subToken = s.token),
                                   )),
                         ],
                       ),
                     ],
-                    if (item.sponsorSegments.isNotEmpty)
-                      SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(
-                            'SponsorBlock 自动剪除广告段 (${item.sponsorSegments.length} 处)',
-                            style: const TextStyle(fontSize: 13)),
-                        value: removeSponsor,
-                        onChanged: (v) =>
-                            setSheetState(() => removeSponsor = v),
+                    if (item.sponsorSegments.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'SponsorBlock 剪除广告段 (${item.sponsorSegments.length} 处)',
+                            style:
+                                TextStyle(fontSize: 12.5, color: p.textPrimary),
+                          ),
+                          OmniTogglePill(
+                            palette: p,
+                            label: removeSponsor ? '已开启' : '关闭',
+                            value: removeSponsor,
+                            onChanged: (v) =>
+                                setSheetState(() => removeSponsor = v),
+                          ),
+                        ],
                       ),
-                    const SizedBox(height: 14),
-                    FilledButton.icon(
-                      onPressed: () {
-                        final st = startCtrl.text.trim();
-                        final ed = endCtrl.text.trim();
-                        final suffix = modeExts[mode] ?? '.mp4';
-                        final payload = <String, dynamic>{
-                          'token': tok,
-                          'mode': mode,
-                          'start_time': st.isEmpty ? null : st,
-                          'end_time': ed.isEmpty ? null : ed,
-                          'subtitle_token': subToken,
-                          'remove_sponsor': removeSponsor,
-                          'sponsor_segments': removeSponsor
-                              ? item.sponsorSegments
-                                  .map((s) => s.toJson())
-                                  .toList()
-                              : <dynamic>[],
-                          'use_aria2': true,
-                        };
-                        Navigator.pop(ctx);
-                        _enqueueDownload(
-                          item,
-                          vidVar.downloadUrl,
-                          suffix,
-                          quality: mode.toUpperCase(),
-                          isVideo: !['mp3', 'm4a', 'flac', 'wav', 'opus', 'gif']
-                              .contains(mode),
-                          jobPayload: payload,
-                        );
-                      },
-                      icon: const Icon(Icons.auto_fix_high_rounded, size: 18),
-                      label: const Text('提交工坊处理并下载'),
+                    ],
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      height: 44,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: p.ctaBg,
+                          foregroundColor: p.ctaFg,
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        onPressed: () {
+                          final st = startCtrl.text.trim();
+                          final ed = endCtrl.text.trim();
+                          final suffix = modeExts[mode] ?? '.mp4';
+                          final payload = <String, dynamic>{
+                            'token': tok,
+                            'mode': mode,
+                            'start_time': st.isEmpty ? null : st,
+                            'end_time': ed.isEmpty ? null : ed,
+                            'subtitle_token': subToken,
+                            'remove_sponsor': removeSponsor,
+                            'sponsor_segments': removeSponsor
+                                ? item.sponsorSegments
+                                    .map((s) => s.toJson())
+                                    .toList()
+                                : <dynamic>[],
+                            'use_aria2': true,
+                          };
+                          Navigator.pop(ctx);
+                          _enqueueDownload(
+                            item,
+                            vidVar.downloadUrl,
+                            suffix,
+                            quality: mode.toUpperCase(),
+                            isVideo: !['mp3', 'm4a', 'flac', 'wav', 'opus', 'gif']
+                                .contains(mode),
+                            jobPayload: payload,
+                          );
+                        },
+                        icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
+                        label: const Text(
+                          '提交处理并下载',
+                          style: TextStyle(
+                              fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -1547,231 +1750,667 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Color _platformColor(String platform) {
+    final dark = widget.isDark;
     switch (platform) {
       case 'douyin':
-        return const Color(0xFF54E2E6);
+        return dark ? const Color(0xFF7AD7DC) : const Color(0xFF0E747B);
       case 'xiaohongshu':
-        return const Color(0xFFFF5B6E);
+        return dark ? const Color(0xFFF07B88) : const Color(0xFFC23244);
+      case 'bilibili':
+        return dark ? const Color(0xFF78B7F2) : const Color(0xFF1E6FB8);
       case 'kuaishou':
-        return const Color(0xFFFF7A3D);
+        return dark ? const Color(0xFFEF9267) : const Color(0xFFC2521F);
       case 'weibo':
-        return const Color(0xFFF5A524);
+        return dark ? const Color(0xFFE5B462) : const Color(0xFFA86F14);
       case 'twitter_x':
-        return widget.isDark
-            ? const Color(0xFFE5E7EB)
-            : const Color(0xFF181A1D);
+        return dark ? const Color(0xFFDADDE3) : const Color(0xFF1A1D22);
       default:
-        return const Color(0xFFE0A64B);
+        return dark ? const Color(0xFFD4A86A) : const Color(0xFF9C6D30);
     }
+  }
+
+  List<_QueueEntry> get _filteredQueue {
+    if (_queueFilter == 'all') return _queue;
+    return _queue.where((e) {
+      final m = e.media;
+      if (m == null) return _queueFilter == 'all';
+      if (_queueFilter == 'video') return m.mediaKind == 'video';
+      if (_queueFilter == 'gallery') return m.mediaKind == 'gallery';
+      if (_queueFilter == 'completed') return m.isCompleted;
+      return true;
+    }).toList();
+  }
+
+  Widget _buildHeaderAction({
+    required OmniPalette p,
+    required String tooltip,
+    required IconData icon,
+    required VoidCallback onTap,
+    bool active = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 6),
+      child: Tooltip(
+        message: tooltip,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(10),
+            onTap: onTap,
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: active ? p.accentSoft : p.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: active
+                      ? p.accent.withValues(alpha: 0.45)
+                      : p.hairline,
+                ),
+              ),
+              child: Icon(
+                icon,
+                size: 17.5,
+                color: active ? p.accent : p.textSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.of(context).size.width >= 720;
-    final cs = Theme.of(context).colorScheme;
+    final p = OmniPalette.of(widget.isDark);
+    final overlayStyle = (widget.isDark
+            ? SystemUiOverlayStyle.light
+            : SystemUiOverlayStyle.dark)
+        .copyWith(
+      statusBarColor: Colors.transparent,
+      systemNavigationBarColor: p.barGlass,
+      systemNavigationBarDividerColor: Colors.transparent,
+      systemNavigationBarIconBrightness:
+          widget.isDark ? Brightness.light : Brightness.dark,
+    );
 
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 16,
-        backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-        title: Row(
-          children: [
-            Container(
-              width: 32,
-              height: 32,
-              decoration: BoxDecoration(
-                color: const Color(0xFF23272E),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Icon(Icons.download_rounded,
-                  color: Color(0xFFE0822B), size: 20),
-            ),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'OmniDown',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                  ),
-                  Text(
-                    _healthStatus,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: _healthOk ? const Color(0xFF22A05B) : cs.outline,
+    final visibleEntries = _filteredQueue;
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: Scaffold(
+        backgroundColor: p.canvas,
+        appBar: AppBar(
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          surfaceTintColor: Colors.transparent,
+          backgroundColor: p.canvas,
+          titleSpacing: 16,
+          toolbarHeight: 58,
+          title: Row(
+            children: [
+              const OmniBrandMark(size: 34),
+              const SizedBox(width: 11),
+              Flexible(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'OmniDown',
+                      style: TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.45,
+                        color: p.textPrimary,
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 1),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 5.5,
+                          height: 5.5,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: _healthOk ? p.emerald : p.textMuted,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            _healthStatus,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: p.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
+            ],
+          ),
+          actions: [
+            if (_isDesktop) ...[
+              _buildHeaderAction(
+                p: p,
+                tooltip: _alwaysOnTop ? '取消窗口置顶' : '窗口置顶',
+                icon: _alwaysOnTop
+                    ? Icons.push_pin_rounded
+                    : Icons.push_pin_outlined,
+                onTap: _toggleAlwaysOnTop,
+                active: _alwaysOnTop,
+              ),
+              _buildHeaderAction(
+                p: p,
+                tooltip: _compactMode ? '展开完整窗口' : '迷你拖拽悬浮窗',
+                icon: _compactMode
+                    ? Icons.open_in_full_rounded
+                    : Icons.close_fullscreen_rounded,
+                onTap: _toggleCompactMode,
+                active: _compactMode,
+              ),
+            ],
+            _buildHeaderAction(
+              p: p,
+              tooltip: '刷新状态',
+              icon: Icons.refresh_rounded,
+              onTap: _refreshHealth,
             ),
+            _buildHeaderAction(
+              p: p,
+              tooltip: '偏好与引擎设置',
+              icon: Icons.tune_rounded,
+              onTap: _openSettingsDialog,
+            ),
+            _buildHeaderAction(
+              p: p,
+              tooltip: widget.isDark ? '切换浅色外观' : '切换深色外观',
+              icon: widget.isDark
+                  ? Icons.light_mode_outlined
+                  : Icons.dark_mode_outlined,
+              onTap: widget.onToggleTheme,
+            ),
+            const SizedBox(width: 14),
           ],
         ),
-        actions: [
-          if (_isDesktop) ...[
-            IconButton(
-              tooltip: _alwaysOnTop ? '取消窗口置顶' : '窗口置顶 (Downie 悬浮)',
-              onPressed: _toggleAlwaysOnTop,
-              icon: Icon(
-                _alwaysOnTop ? Icons.push_pin : Icons.push_pin_outlined,
-                color: _alwaysOnTop ? const Color(0xFFE0822B) : null,
-              ),
-            ),
-            IconButton(
-              tooltip: _compactMode ? '展开完整窗口' : '迷你拖拽悬浮窗',
-              onPressed: _toggleCompactMode,
-              icon: Icon(_compactMode
-                  ? Icons.open_in_full_rounded
-                  : Icons.close_fullscreen_rounded),
-            ),
-          ],
-          IconButton(
-            tooltip: '刷新连接',
-            onPressed: _refreshHealth,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-          IconButton(
-            tooltip: '下载偏好与命名设置',
-            onPressed: _openSettingsDialog,
-            icon: const Icon(Icons.tune_rounded),
-          ),
-          IconButton(
-            tooltip: '切换主题',
-            onPressed: widget.onToggleTheme,
-            icon: Icon(widget.isDark
-                ? Icons.light_mode_outlined
-                : Icons.dark_mode_outlined),
-          ),
-          const SizedBox(width: 4),
-        ],
-      ),
-      body: SafeArea(
-        child: Center(
+        body: Center(
           child: ConstrainedBox(
             constraints:
-                BoxConstraints(maxWidth: isWide ? 940 : double.infinity),
+                BoxConstraints(maxWidth: isWide ? 900 : double.infinity),
             child: Column(
               children: [
                 Expanded(
                   child: ListView(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
                     children: [
+                      // Clipboard Auto-Detect Banner
                       if (_clipboardSuggestion != null)
                         Container(
                           margin: const EdgeInsets.only(bottom: 12),
                           padding: const EdgeInsets.symmetric(
                               horizontal: 14, vertical: 10),
                           decoration: BoxDecoration(
-                            color: cs.primary.withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(12),
+                            color: p.accentSoft,
+                            borderRadius: BorderRadius.circular(14),
                             border: Border.all(
-                                color: cs.primary.withValues(alpha: 0.35)),
+                                color: p.accent.withValues(alpha: 0.35)),
                           ),
                           child: Row(
                             children: [
-                              Icon(Icons.content_paste_go,
-                                  color: cs.primary, size: 20),
-                              const SizedBox(width: 10),
-                              const Expanded(
+                              Icon(Icons.bolt_rounded,
+                                  color: p.accent, size: 18),
+                              const SizedBox(width: 8),
+                              Expanded(
                                 child: Text(
-                                  '检测到剪贴板中有媒体链接',
+                                  '检测到剪贴板中的分享链接',
                                   style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600),
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: p.textPrimary,
+                                  ),
                                 ),
                               ),
-                              TextButton(
-                                onPressed: () =>
-                                    _runExtract(_clipboardSuggestion),
-                                child: const Text('一键解析'),
+                              OmniMicroPillButton(
+                                palette: p,
+                                primary: true,
+                                label: '一键解析',
+                                onTap: () => _runExtract(_clipboardSuggestion),
                               ),
                             ],
                           ),
                         ),
-                      Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              TextField(
-                                controller: _inputCtrl,
-                                minLines: 2,
-                                maxLines: 4,
-                                decoration: const InputDecoration(
-                                  hintText:
-                                      '粘贴 X、抖音、小红书口令、播放列表或拖入链接（支持多行批量）…',
-                                  border: OutlineInputBorder(),
+
+                      // Minimalist Borderless Omnibox Composer
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: p.surface,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: p.hairline),
+                          boxShadow: p.isDark
+                              ? const [
+                                  BoxShadow(
+                                    color: Color(0x38000000),
+                                    blurRadius: 24,
+                                    offset: Offset(0, 10),
+                                  ),
+                                ]
+                              : const [
+                                  BoxShadow(
+                                    color: Color(0x0D101216),
+                                    blurRadius: 20,
+                                    offset: Offset(0, 6),
+                                  ),
+                                ],
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            AnimatedContainer(
+                              duration: const Duration(milliseconds: 160),
+                              padding:
+                                  const EdgeInsets.fromLTRB(13, 10, 8, 10),
+                              decoration: BoxDecoration(
+                                color: p.inset,
+                                borderRadius: BorderRadius.circular(13),
+                                border: Border.all(
+                                  color: _inputFocused
+                                      ? p.accent.withValues(alpha: 0.55)
+                                      : p.hairline,
                                 ),
                               ),
-                              const SizedBox(height: 12),
-                              Wrap(
-                                alignment: WrapAlignment.spaceBetween,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                spacing: 8,
-                                runSpacing: 8,
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Wrap(
-                                    spacing: 8,
-                                    runSpacing: 8,
-                                    children: [
-                                      OutlinedButton.icon(
-                                        onPressed: () async {
-                                          final d = await Clipboard.getData(
-                                              Clipboard.kTextPlain);
-                                          if (d?.text != null) {
-                                            _inputCtrl.text = d!.text!;
-                                          }
-                                        },
-                                        icon: const Icon(Icons.paste_rounded,
-                                            size: 16),
-                                        label: const Text('粘贴'),
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _inputCtrl,
+                                      focusNode: _inputFocus,
+                                      minLines: 2,
+                                      maxLines: 4,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        height: 1.45,
+                                        color: p.textPrimary,
                                       ),
-                                      OutlinedButton.icon(
-                                        onPressed: _isExtracting
-                                            ? null
-                                            : _openPlaylistInspector,
-                                        icon: const Icon(
-                                            Icons.playlist_play_rounded,
-                                            size: 18),
-                                        label: const Text('列表/多P'),
+                                      decoration: InputDecoration(
+                                        isDense: true,
+                                        contentPadding: EdgeInsets.zero,
+                                        border: InputBorder.none,
+                                        hintText:
+                                            '粘贴抖音、小红书、B站、快手、微博、X 分享口令或链接（支持多行）…',
+                                        hintStyle: TextStyle(
+                                          fontSize: 13,
+                                          height: 1.45,
+                                          color: p.textMuted,
+                                        ),
                                       ),
-                                      OutlinedButton.icon(
-                                        onPressed: _isExtracting
-                                            ? null
-                                            : () => _runUgeSniff(),
-                                        icon: const Icon(
-                                            Icons.travel_explore_rounded,
-                                            size: 16),
-                                        label: const Text('UGE 嗅探'),
-                                      ),
-                                      OutlinedButton.icon(
-                                        onPressed: () {
-                                          _inputCtrl.text =
-                                              'https://x.com/CTVJLaidlaw/status/1600649710662213632';
-                                        },
-                                        icon: const Icon(Icons.link_rounded,
-                                            size: 16),
-                                        label: const Text('示例'),
-                                      ),
-                                    ],
+                                    ),
                                   ),
-                                  FilledButton.icon(
-                                    onPressed: _isExtracting
+                                  ValueListenableBuilder<TextEditingValue>(
+                                    valueListenable: _inputCtrl,
+                                    builder: (_, val, _) {
+                                      if (val.text.isEmpty) {
+                                        return const SizedBox.shrink();
+                                      }
+                                      return InkWell(
+                                        borderRadius: BorderRadius.circular(99),
+                                        onTap: () => _inputCtrl.clear(),
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(4),
+                                          child: Icon(
+                                            Icons.cancel_rounded,
+                                            size: 16,
+                                            color: p.textMuted,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 11),
+                            Wrap(
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    OmniMicroPillButton(
+                                      palette: p,
+                                      icon: Icons.content_paste_rounded,
+                                      label: '粘贴',
+                                      onTap: () async {
+                                        final d = await Clipboard.getData(
+                                            Clipboard.kTextPlain);
+                                        if (d?.text != null) {
+                                          _inputCtrl.text = d!.text!;
+                                        }
+                                      },
+                                    ),
+                                    OmniMicroPillButton(
+                                      palette: p,
+                                      icon: Icons.playlist_play_rounded,
+                                      label: '列表/多P',
+                                      onTap: _isExtracting
+                                          ? null
+                                          : _openPlaylistInspector,
+                                    ),
+                                    OmniMicroPillButton(
+                                      palette: p,
+                                      icon: Icons.radar_rounded,
+                                      label: 'UGE 嗅探',
+                                      onTap: _isExtracting
+                                          ? null
+                                          : () => _runUgeSniff(),
+                                    ),
+                                    OmniMicroPillButton(
+                                      palette: p,
+                                      label: '示例',
+                                      onTap: () {
+                                        _inputCtrl.text =
+                                            'https://x.com/CTVJLaidlaw/status/1600649710662213632';
+                                      },
+                                    ),
+                                  ],
+                                ),
+                                Material(
+                                  color: Colors.transparent,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: _isExtracting
                                         ? null
                                         : () => _runExtract(),
-                                    icon: _isExtracting
-                                        ? const SizedBox(
-                                            width: 16,
-                                            height: 16,
-                                            child: CircularProgressIndicator(
-                                                strokeWidth: 2),
-                                          )
-                                        : const Icon(Icons.download_rounded,
-                                            size: 18),
-                                    label:
-                                        Text(_isExtracting ? '解析中…' : '立即解析'),
+                                    child: AnimatedContainer(
+                                      duration:
+                                          const Duration(milliseconds: 160),
+                                      height: 35,
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 15),
+                                      decoration: BoxDecoration(
+                                        color: _isExtracting
+                                            ? p.ctaBg.withValues(alpha: 0.6)
+                                            : p.ctaBg,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (_isExtracting)
+                                            SizedBox(
+                                              width: 13.5,
+                                              height: 13.5,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 1.8,
+                                                color: p.ctaFg,
+                                              ),
+                                            )
+                                          else
+                                            Icon(
+                                              Icons.south_rounded,
+                                              size: 15.5,
+                                              color: p.ctaFg,
+                                            ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            _isExtracting ? '解析中…' : '立即解析',
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w600,
+                                              letterSpacing: -0.2,
+                                              color: p.ctaFg,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+
+                      // Queue Header & Filter Strip
+                      Row(
+                        children: [
+                          Text(
+                            '下载队列',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.2,
+                              color: p.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 7, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: p.elevated,
+                              borderRadius: BorderRadius.circular(99),
+                              border: Border.all(color: p.hairline),
+                            ),
+                            child: Text(
+                              '${_queue.length}',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: p.textSecondary,
+                              ),
+                            ),
+                          ),
+                          const Spacer(),
+                          if (_queue.isNotEmpty)
+                            InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: () {
+                                for (final e in _queue) {
+                                  if (e.media != null) _cancelItem(e.media!);
+                                }
+                                setState(() => _queue.clear());
+                                _persistHistory();
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 3),
+                                child: Text(
+                                  '清空历史',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: p.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      if (_queue.isNotEmpty) ...[
+                        const SizedBox(height: 9),
+                        SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: OmniSegmentedCapsule<String>(
+                            palette: p,
+                            items: const [
+                              ('all', '全部'),
+                              ('video', '视频'),
+                              ('gallery', '图文'),
+                              ('completed', '已完成'),
+                            ],
+                            selected: _queueFilter,
+                            onChanged: (v) =>
+                                setState(() => _queueFilter = v),
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+
+                      // Empty State or Media Cards
+                      if (_queue.isEmpty)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              vertical: 46, horizontal: 24),
+                          decoration: BoxDecoration(
+                            color: p.surface.withValues(alpha: p.isDark ? 0.6 : 0.8),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: p.hairline),
+                          ),
+                          child: Column(
+                            children: [
+                              const OmniBrandMark(size: 50, subtle: true),
+                              const SizedBox(height: 14),
+                              Text(
+                                '等待链接或系统分享',
+                                style: TextStyle(
+                                  fontSize: 14.5,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: -0.2,
+                                  color: p.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _isDesktop
+                                    ? '将任意视频链接拖入窗口，或按粘贴键直接提取无水印原片'
+                                    : '在抖音、小红书、B站、快手、微博或 X 点击「分享 → OmniDown」秒存相册',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.45,
+                                  color: p.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              Wrap(
+                                alignment: WrapAlignment.center,
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: const [
+                                  '抖音无水印',
+                                  '小红书原图+实况',
+                                  'B站直解',
+                                  '快手',
+                                  '微博',
+                                  'X / Twitter',
+                                ]
+                                    .map(
+                                      (tag) => Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8.5, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: p.inset,
+                                          borderRadius:
+                                              BorderRadius.circular(99),
+                                          border:
+                                              Border.all(color: p.hairline),
+                                        ),
+                                        child: Text(
+                                          tag,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: p.textMuted,
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                              ),
+                            ],
+                          ),
+                        )
+                      else if (visibleEntries.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 32),
+                          child: Center(
+                            child: Text(
+                              '当前筛选分类下暂无任务',
+                              style: TextStyle(
+                                  fontSize: 12.5, color: p.textMuted),
+                            ),
+                          ),
+                        )
+                      else
+                        ...visibleEntries.map(_buildQueueCard),
+                    ],
+                  ),
+                ),
+
+                // Sleek Single-Row Minimalist Bottom Preset Dock
+                Container(
+                  decoration: BoxDecoration(
+                    color: p.barGlass,
+                    border: Border(top: BorderSide(color: p.hairline)),
+                  ),
+                  child: SafeArea(
+                    top: false,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 9),
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minWidth: MediaQuery.of(context).size.width - 28 > 0
+                                ? (isWide
+                                    ? 872
+                                    : MediaQuery.of(context).size.width - 28)
+                                : 0,
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              OmniSegmentedCapsule<String>(
+                                palette: p,
+                                items: const [
+                                  ('best', '最佳 MP4'),
+                                  ('audio', '仅 MP3'),
+                                  ('manual', '手动'),
+                                ],
+                                selected: _preset,
+                                onChanged: (v) {
+                                  setState(() => _preset = v);
+                                  _savePrefs();
+                                },
+                              ),
+                              const SizedBox(width: 10),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  OmniTogglePill(
+                                    palette: p,
+                                    label: 'H.264',
+                                    value: _forceH264,
+                                    onChanged: (v) {
+                                      setState(() => _forceH264 = v);
+                                      _savePrefs();
+                                    },
+                                  ),
+                                  const SizedBox(width: 6),
+                                  OmniTogglePill(
+                                    palette: p,
+                                    label: '自动下载',
+                                    value: _autoDownload,
+                                    onChanged: (v) {
+                                      setState(() => _autoDownload = v);
+                                      _savePrefs();
+                                    },
                                   ),
                                 ],
                               ),
@@ -1779,129 +2418,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                         ),
                       ),
-                      const SizedBox(height: 18),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            '下载任务队列 (${_queue.length})',
-                            style: const TextStyle(
-                                fontSize: 15, fontWeight: FontWeight.w600),
-                          ),
-                          if (_queue.isNotEmpty)
-                            TextButton(
-                              onPressed: () {
-                                for (final e in _queue) {
-                                  if (e.media != null) _cancelItem(e.media!);
-                                }
-                                setState(() => _queue.clear());
-                                _persistHistory();
-                              },
-                              child: const Text('清空历史'),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      if (_queue.isEmpty)
-                        Card(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                                vertical: 40, horizontal: 20),
-                            child: Column(
-                              children: [
-                                Icon(Icons.video_library_outlined,
-                                    size: 40, color: cs.outline),
-                                const SizedBox(height: 10),
-                                const Text(
-                                  '队列空闲中',
-                                  style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  _isDesktop
-                                      ? '直接将浏览器链接拖入窗口，或使用菜单栏「从剪贴板立即解析」'
-                                      : '在抖音、小红书或 X 点击「分享 → OmniDown」即可直接加入队列',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                      fontSize: 12.5, color: cs.outline),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      else
-                        ..._queue.map(_buildQueueCard),
-                    ],
-                  ),
-                ),
-                // Sticky Bottom Downie Preset Bar
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surfaceContainer,
-                    border: Border(
-                      top: BorderSide(
-                          color: Colors.white.withValues(alpha: 0.08)),
                     ),
-                  ),
-                  child: Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 12,
-                    runSpacing: 8,
-                    children: [
-                      SegmentedButton<String>(
-                        segments: const [
-                          ButtonSegment(value: 'best', label: Text('最佳 MP4')),
-                          ButtonSegment(value: 'audio', label: Text('仅 MP3')),
-                          ButtonSegment(value: 'manual', label: Text('手动')),
-                        ],
-                        selected: {_preset},
-                        onSelectionChanged: (s) {
-                          setState(() => _preset = s.first);
-                          _savePrefs();
-                        },
-                      ),
-                      Wrap(
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 12,
-                        children: [
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text('H.264',
-                                  style: TextStyle(fontSize: 12.5)),
-                              const SizedBox(width: 4),
-                              Switch(
-                                value: _forceH264,
-                                onChanged: (v) {
-                                  setState(() => _forceH264 = v);
-                                  _savePrefs();
-                                },
-                              ),
-                            ],
-                          ),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Text('自动下载',
-                                  style: TextStyle(fontSize: 12.5)),
-                              const SizedBox(width: 4),
-                              Switch(
-                                value: _autoDownload,
-                                onChanged: (v) {
-                                  setState(() => _autoDownload = v);
-                                  _savePrefs();
-                                },
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ],
                   ),
                 ),
               ],
@@ -1913,433 +2430,535 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _buildQueueCard(_QueueEntry entry) {
+    final p = OmniPalette.of(widget.isDark);
+
     if (entry.error != null) {
       final err = entry.error!;
-      return Card(
+      return Container(
         margin: const EdgeInsets.only(bottom: 10),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      err.error,
-                      style: const TextStyle(
-                          color: Color(0xFFD94F4F),
-                          fontWeight: FontWeight.w600),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: p.surface,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: p.danger.withValues(alpha: 0.28)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.error_outline_rounded, size: 16, color: p.danger),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    err.error,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: p.danger,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.close, size: 17),
-                    onPressed: () => setState(() => _queue.remove(entry)),
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(99),
+                  onTap: () => setState(() => _queue.remove(entry)),
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(Icons.close_rounded,
+                        size: 16, color: p.textMuted),
                   ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(err.url,
-                  style: TextStyle(
-                      fontSize: 11.5,
-                      color: Theme.of(context).colorScheme.outline)),
-              if (err.hint != null) ...[
-                const SizedBox(height: 4),
-                Text(err.hint!, style: const TextStyle(fontSize: 12)),
+                ),
               ],
-              const SizedBox(height: 8),
-              OutlinedButton.icon(
-                onPressed: _isExtracting ? null : () => _runUgeSniff(err.url),
-                icon: const Icon(Icons.travel_explore_rounded, size: 15),
-                label: const Text('尝试 UGE 深度嗅探提取'),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              err.url,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11.5, color: p.textMuted),
+            ),
+            if (err.hint != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                err.hint!,
+                style: TextStyle(fontSize: 12, color: p.textSecondary),
               ),
             ],
-          ),
+            const SizedBox(height: 10),
+            OmniMicroPillButton(
+              palette: p,
+              icon: Icons.radar_rounded,
+              label: '尝试 UGE 深度嗅探',
+              onTap: _isExtracting ? null : () => _runUgeSniff(err.url),
+            ),
+          ],
         ),
       );
     }
 
     final item = entry.media!;
     final pColor = _platformColor(item.platform);
+    final String? coverBadge = item.gallery.isNotEmpty
+        ? '${item.gallery.length} 张'
+        : (item.durationSeconds != null && item.durationSeconds! > 0
+            ? _fmtSeconds(item.durationSeconds!.toDouble())
+            : null);
 
-    return Card(
+    return Container(
       margin: const EdgeInsets.only(bottom: 12),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(9),
-                  child: SizedBox(
-                    width: 108,
-                    height: 68,
-                    child: item.coverUrl != null
-                        ? Image.network(
-                            _api.resolveUrl(item.coverUrl!),
-                            headers: item.directHeaders,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, _, _) => Container(
-                              color: Colors.black26,
-                              child: const Icon(Icons.movie_outlined),
-                            ),
-                          )
-                        : Container(
-                            color: Colors.black26,
-                            child: const Icon(Icons.movie_outlined),
-                          ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: p.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(11),
+                child: SizedBox(
+                  width: 112,
+                  height: 72,
+                  child: Stack(
+                    fit: StackFit.expand,
                     children: [
-                      Row(
-                        children: [
-                          Container(
+                      item.coverUrl != null
+                          ? Image.network(
+                              _api.resolveUrl(item.coverUrl!),
+                              headers: item.directHeaders,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => Container(
+                                color: p.inset,
+                                child: Icon(Icons.movie_outlined,
+                                    color: p.textMuted, size: 22),
+                              ),
+                            )
+                          : Container(
+                              color: p.inset,
+                              child: Icon(Icons.movie_outlined,
+                                  color: p.textMuted, size: 22),
+                            ),
+                      if (coverBadge != null)
+                        Positioned(
+                          right: 5,
+                          bottom: 5,
+                          child: Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 7, vertical: 2),
+                                horizontal: 5.5, vertical: 1.5),
                             decoration: BoxDecoration(
-                              color: pColor.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(6),
+                              color: const Color(0xBD0A0B0E),
+                              borderRadius: BorderRadius.circular(5),
                             ),
                             child: Text(
-                              item.platformLabel,
-                              style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: pColor),
-                            ),
-                          ),
-                          if (item.alreadyDownloaded && !item.isCompleted) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.08),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: const Text(
-                                '已下载过',
-                                style: TextStyle(fontSize: 10.5),
+                              coverBadge,
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
                               ),
                             ),
-                          ],
-                          const Spacer(),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            icon: const Icon(Icons.close, size: 17),
-                            onPressed: () {
-                              _cancelItem(item);
-                              setState(() => _queue.remove(entry));
-                              _persistHistory();
-                            },
                           ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        item.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 14, fontWeight: FontWeight.w600),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${item.author}${item.authorHandle != null ? ' · ${item.authorHandle}' : ''}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Theme.of(context).colorScheme.outline,
                         ),
-                      ),
                     ],
                   ),
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                ...item.variants.map(
-                  (v) => FilledButton.tonalIcon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _enqueueDownload(
-                              item,
-                              v.downloadUrl,
-                              '.${v.format}',
-                              quality: v.quality,
-                              isVideo: !v.isAudioOnly,
-                            ),
-                    icon: Icon(
-                      v.isAudioOnly
-                          ? Icons.music_note_rounded
-                          : Icons.download_rounded,
-                      size: 15,
-                    ),
-                    label: Text(v.label),
-                  ),
-                ),
-                if (item.audioExtractUrl != null &&
-                    !item.variants.any((v) => v.format == 'mp3'))
-                  OutlinedButton.icon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _enqueueDownload(
-                              item,
-                              item.audioExtractUrl!,
-                              '.mp3',
-                              quality: 'MP3',
-                              isVideo: false,
-                            ),
-                    icon: const Icon(Icons.audiotrack_rounded, size: 15),
-                    label: const Text('MP3 (含封面)'),
-                  ),
-                if (item.gifConvertUrl != null &&
-                    (item.variants.any((v) => v.isGifSource) ||
-                        (item.durationSeconds != null &&
-                            item.durationSeconds! <= 30)))
-                  OutlinedButton.icon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _enqueueDownload(
-                              item,
-                              item.gifConvertUrl!,
-                              '.gif',
-                              quality: 'GIF',
-                              isVideo: false,
-                            ),
-                    icon: const Icon(Icons.gif_box_outlined, size: 16),
-                    label: const Text('导出真 GIF'),
-                  ),
-                if (item.gallery.isNotEmpty &&
-                    (_isAndroid || item.zipDownloadUrl == null))
-                  FilledButton.icon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _saveAllGalleryToAlbum(item),
-                    icon: const Icon(Icons.photo_library_outlined, size: 15),
-                    label: Text('保存全部至相册 (${item.gallery.length}张)'),
-                  ),
-                if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
-                  OutlinedButton.icon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _enqueueDownload(
-                              item,
-                              item.zipDownloadUrl!,
-                              '_gallery.zip',
-                              quality: 'ZIP',
-                              isVideo: false,
-                            ),
-                    icon: const Icon(Icons.folder_zip_outlined, size: 15),
-                    label: Text('打包 ZIP (${item.gallery.length})'),
-                  ),
-                ...item.subtitles.map(
-                  (sub) => OutlinedButton.icon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _enqueueDownload(
-                              item,
-                              sub.downloadUrl,
-                              '.${sub.lang}.srt',
-                              quality: sub.lang,
-                              isVideo: false,
-                            ),
-                    icon: const Icon(Icons.subtitles_outlined, size: 15),
-                    label: Text('CC ${sub.label}'),
-                  ),
-                ),
-                if (item.mediaKind == 'video' &&
-                    item.variants.any((v) =>
-                        !v.isAudioOnly &&
-                        _api.extractToken(v.downloadUrl) != null))
-                  OutlinedButton.icon(
-                    onPressed: item.isDownloading
-                        ? null
-                        : () => _openCreatorStudioSheet(item),
-                    icon: const Icon(Icons.content_cut_rounded, size: 15),
-                    label: const Text('裁剪/格式'),
-                  ),
-              ],
-            ),
-            // 9-Grid Gallery & LivePhoto Preview (P0 Parity)
-            if (item.gallery.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: item.gallery.length,
-                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: 120,
-                  mainAxisSpacing: 8,
-                  crossAxisSpacing: 8,
-                  childAspectRatio: 1,
-                ),
-                itemBuilder: (_, idx) {
-                  final g = item.gallery[idx];
-                  return ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Stack(
-                      fit: StackFit.expand,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
                       children: [
-                        Image.network(
-                          _api.resolveUrl(g.previewUrl),
-                          headers: item.directHeaders,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => Container(
-                            color: Colors.black26,
-                            child: const Icon(Icons.image_outlined),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: pColor.withValues(alpha: 0.13),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            item.platformLabel,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: pColor,
+                            ),
                           ),
                         ),
-                        Positioned(
-                          right: 4,
-                          bottom: 4,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (g.liveVideoUrl != null)
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 4),
-                                  child: InkWell(
-                                    onTap: () => _enqueueDownload(
-                                      item,
-                                      g.liveVideoUrl!,
-                                      '_live_${g.index}.mp4',
-                                      quality: 'Live',
-                                      isVideo: true,
-                                    ),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 5, vertical: 2),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black87,
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: const Text('实况',
-                                          style: TextStyle(
-                                              fontSize: 10,
-                                              color: Colors.white)),
-                                    ),
-                                  ),
-                                ),
-                              InkWell(
-                                onTap: () => _enqueueDownload(
-                                  item,
-                                  g.downloadUrl,
-                                  '_${g.index.toString().padLeft(2, '0')}.jpg',
-                                  quality: 'IMG${g.index}',
-                                  isVideo: false,
-                                ),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 5, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: Colors.white.withValues(alpha: 0.9),
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: const Text('保存',
-                                      style: TextStyle(
-                                          fontSize: 10,
-                                          color: Colors.black,
-                                          fontWeight: FontWeight.w600)),
-                                ),
+                        if (item.alreadyDownloaded && !item.isCompleted) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: p.elevated,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '已存',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: p.textMuted,
                               ),
-                            ],
+                            ),
+                          ),
+                        ],
+                        const Spacer(),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(99),
+                          onTap: () {
+                            _cancelItem(item);
+                            setState(() => _queue.remove(entry));
+                            _persistHistory();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.all(3),
+                            child: Icon(Icons.close_rounded,
+                                size: 16, color: p.textMuted),
                           ),
                         ),
                       ],
                     ),
-                  );
-                },
+                    const SizedBox(height: 5),
+                    Text(
+                      item.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        height: 1.32,
+                        letterSpacing: -0.2,
+                        color: p.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${item.author}${item.authorHandle != null ? ' · ${item.authorHandle}' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: p.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
-            // Pause / Resume / Cancel Progress & Open File / Folder Controls
-            if (item.isDownloading ||
-                item.isPaused ||
-                item.isQueued ||
-                item.statusText.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              LinearProgressIndicator(
+          ),
+          const SizedBox(height: 11),
+          Wrap(
+            spacing: 7,
+            runSpacing: 7,
+            children: [
+              if (item.gallery.isNotEmpty &&
+                  (_isAndroid || item.zipDownloadUrl == null))
+                OmniMicroPillButton(
+                  palette: p,
+                  primary: true,
+                  icon: Icons.photo_library_outlined,
+                  label: '保存全部至相册 (${item.gallery.length}张)',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _saveAllGalleryToAlbum(item),
+                ),
+              ...item.variants.asMap().entries.map((entryVar) {
+                final idx = entryVar.key;
+                final v = entryVar.value;
+                final isPrimaryVariant = idx == 0 && item.gallery.isEmpty;
+                return OmniMicroPillButton(
+                  palette: p,
+                  primary: isPrimaryVariant,
+                  icon: v.isAudioOnly
+                      ? Icons.music_note_rounded
+                      : Icons.south_rounded,
+                  label: v.label,
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _enqueueDownload(
+                            item,
+                            v.downloadUrl,
+                            '.${v.format}',
+                            quality: v.quality,
+                            isVideo: !v.isAudioOnly,
+                          ),
+                );
+              }),
+              if (item.audioExtractUrl != null &&
+                  !item.variants.any((v) => v.format == 'mp3'))
+                OmniMicroPillButton(
+                  palette: p,
+                  icon: Icons.audiotrack_rounded,
+                  label: 'MP3 (含封面)',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _enqueueDownload(
+                            item,
+                            item.audioExtractUrl!,
+                            '.mp3',
+                            quality: 'MP3',
+                            isVideo: false,
+                          ),
+                ),
+              if (item.gifConvertUrl != null &&
+                  (item.variants.any((v) => v.isGifSource) ||
+                      (item.durationSeconds != null &&
+                          item.durationSeconds! <= 30)))
+                OmniMicroPillButton(
+                  palette: p,
+                  icon: Icons.gif_box_outlined,
+                  label: '导出真 GIF',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _enqueueDownload(
+                            item,
+                            item.gifConvertUrl!,
+                            '.gif',
+                            quality: 'GIF',
+                            isVideo: false,
+                          ),
+                ),
+              if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
+                OmniMicroPillButton(
+                  palette: p,
+                  icon: Icons.folder_zip_outlined,
+                  label: '打包 ZIP (${item.gallery.length})',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _enqueueDownload(
+                            item,
+                            item.zipDownloadUrl!,
+                            '_gallery.zip',
+                            quality: 'ZIP',
+                            isVideo: false,
+                          ),
+                ),
+              ...item.subtitles.map(
+                (sub) => OmniMicroPillButton(
+                  palette: p,
+                  icon: Icons.subtitles_outlined,
+                  label: 'CC ${sub.label}',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _enqueueDownload(
+                            item,
+                            sub.downloadUrl,
+                            '.${sub.lang}.srt',
+                            quality: sub.lang,
+                            isVideo: false,
+                          ),
+                ),
+              ),
+              if (item.mediaKind == 'video' &&
+                  item.variants.any((v) =>
+                      !v.isAudioOnly &&
+                      _api.extractToken(v.downloadUrl) != null))
+                OmniMicroPillButton(
+                  palette: p,
+                  icon: Icons.content_cut_rounded,
+                  label: '裁剪/格式',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _openCreatorStudioSheet(item),
+                ),
+            ],
+          ),
+
+          // 9-Grid Gallery & LivePhoto Preview
+          if (item.gallery.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: item.gallery.length,
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 120,
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                childAspectRatio: 1,
+              ),
+              itemBuilder: (_, idx) {
+                final g = item.gallery[idx];
+                return ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.network(
+                        _api.resolveUrl(g.previewUrl),
+                        headers: item.directHeaders,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => Container(
+                          color: p.inset,
+                          child: Icon(Icons.image_outlined,
+                              color: p.textMuted, size: 20),
+                        ),
+                      ),
+                      Positioned(
+                        right: 5,
+                        bottom: 5,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (g.liveVideoUrl != null)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: InkWell(
+                                  onTap: () => _enqueueDownload(
+                                    item,
+                                    g.liveVideoUrl!,
+                                    '_live_${g.index}.mp4',
+                                    quality: 'Live',
+                                    isVideo: true,
+                                  ),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 5.5, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xCC0A0B0E),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: const Text(
+                                      '实况',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w500,
+                                        color: Color(0xFFF5DFBE),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            InkWell(
+                              onTap: () => _enqueueDownload(
+                                item,
+                                g.downloadUrl,
+                                '_${g.index.toString().padLeft(2, '0')}.jpg',
+                                quality: 'IMG${g.index}',
+                                isVideo: false,
+                              ),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.92),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: const Text(
+                                  '保存',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: Color(0xFF111318),
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ],
+
+          // Progress & Task Lifecycle Controls
+          if (item.isDownloading ||
+              item.isPaused ||
+              item.isQueued ||
+              item.statusText.isNotEmpty) ...[
+            const SizedBox(height: 11),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(99),
+              child: LinearProgressIndicator(
+                minHeight: 3.5,
+                backgroundColor: p.inset,
                 value: (item.isDownloading || item.isPaused) &&
                         item.progress > 0
                     ? item.progress
                     : (item.isCompleted ? 1 : null),
-                color: item.isCompleted ? const Color(0xFF22A05B) : null,
-                borderRadius: BorderRadius.circular(99),
+                color: item.isCompleted ? p.emerald : p.accent,
               ),
-              const SizedBox(height: 6),
-              Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  Text(
-                    item.statusText,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: item.isCompleted
-                          ? const Color(0xFF22A05B)
-                          : Theme.of(context).colorScheme.outline,
-                    ),
+            ),
+            const SizedBox(height: 7),
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                Text(
+                  item.statusText,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: item.isCompleted ? p.emerald : p.textSecondary,
                   ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (item.isDownloading || item.isQueued) ...[
-                        TextButton(
-                          onPressed: () => _pauseItem(item),
-                          child: const Text('暂停'),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (item.isDownloading || item.isQueued) ...[
+                      OmniMicroPillButton(
+                        palette: p,
+                        label: '暂停',
+                        onTap: () => _pauseItem(item),
+                      ),
+                      const SizedBox(width: 6),
+                      OmniMicroPillButton(
+                        palette: p,
+                        label: '取消',
+                        onTap: () => _cancelItem(item),
+                      ),
+                    ] else if (item.isPaused) ...[
+                      OmniMicroPillButton(
+                        palette: p,
+                        primary: true,
+                        label: '继续续传',
+                        onTap: () => _resumeItem(item),
+                      ),
+                      const SizedBox(width: 6),
+                      OmniMicroPillButton(
+                        palette: p,
+                        label: '取消',
+                        onTap: () => _cancelItem(item),
+                      ),
+                    ] else if (item.isCompleted &&
+                        item.savedPath != null &&
+                        !kIsWeb) ...[
+                      OmniMicroPillButton(
+                        palette: p,
+                        icon: Icons.play_arrow_rounded,
+                        label: '打开文件',
+                        onTap: () =>
+                            OmniDownApiService.openSavedFile(item.savedPath!),
+                      ),
+                      if (_isDesktop) ...[
+                        const SizedBox(width: 6),
+                        OmniMicroPillButton(
+                          palette: p,
+                          icon: Icons.folder_open_outlined,
+                          label: '所在文件夹',
+                          onTap: () => OmniDownApiService.revealInFolder(
+                              item.savedPath!),
                         ),
-                        TextButton(
-                          onPressed: () => _cancelItem(item),
-                          child: const Text('取消'),
-                        ),
-                      ] else if (item.isPaused) ...[
-                        TextButton(
-                          onPressed: () => _resumeItem(item),
-                          child: const Text('继续续传'),
-                        ),
-                        TextButton(
-                          onPressed: () => _cancelItem(item),
-                          child: const Text('取消'),
-                        ),
-                      ] else if (item.isCompleted &&
-                          item.savedPath != null &&
-                          !kIsWeb) ...[
-                        TextButton.icon(
-                          onPressed: () =>
-                              OmniDownApiService.openSavedFile(item.savedPath!),
-                          icon: const Icon(Icons.play_circle_outline, size: 16),
-                          label: const Text('打开文件'),
-                        ),
-                        if (_isDesktop)
-                          TextButton.icon(
-                            onPressed: () => OmniDownApiService.revealInFolder(
-                                item.savedPath!),
-                            icon: const Icon(Icons.folder_open_outlined,
-                                size: 16),
-                            label: const Text('所在文件夹'),
-                          ),
                       ],
                     ],
-                  ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+              ],
+            ),
           ],
-        ),
+        ],
       ),
     );
   }
 }
+

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Machined Optical Media Lens Well -->
+    <path
+        android:pathData="M 54,29.93 A 24.07,24.07 0 1,1 54,78.07 A 24.07,24.07 0 1,1 54,29.93 Z"
+        android:strokeWidth="0.51">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="54"
+                android:startY="29.93"
+                android:endX="54"
+                android:endY="78.07"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#0FFFFFFF"/>
+                <item android:offset="1.0" android:color="#03FFFFFF"/>
+            </gradient>
+        </aapt:attr>
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="54"
+                android:startY="29.93"
+                android:endX="54"
+                android:endY="78.07"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#38FFFFFF"/>
+                <item android:offset="0.5" android:color="#14FFFFFF"/>
+                <item android:offset="1.0" android:color="#28D4A86A"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Porcelain-White Geometric Download Arrow -->
+    <path
+        android:pathData="M 54.00,37.47 L 54.00,56.61 M 45.59,48.49 L 54.00,56.90 L 62.41,48.49"
+        android:strokeWidth="4.78"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="54"
+                android:startY="37.47"
+                android:endX="54"
+                android:endY="56.90"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFFFFFFF"/>
+                <item android:offset="1.0" android:color="#FFDFE3EC"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Champagne-Titanium Receiver Capsule Bar -->
+    <path android:pathData="M 46.02,64.73 L 61.98,64.73 A 2.17,2.17 0 0,1 61.98,69.08 L 46.02,69.08 A 2.17,2.17 0 0,1 46.02,64.73 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="46.02"
+                android:startY="64.73"
+                android:endX="61.98"
+                android:endY="69.08"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FFF6E3C5"/>
+                <item android:offset="0.5" android:color="#FFE4BC84"/>
+                <item android:offset="1.0" android:color="#FFC89658"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>
