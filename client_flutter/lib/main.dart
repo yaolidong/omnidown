@@ -162,6 +162,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _prefH264Key = 'omnidown_force_h264';
   static const _prefConcurrencyKey = 'omnidown_max_concurrency';
   static const _prefHistoryKey = 'omnidown_history_v2';
+  static const _prefLocalCookiesKey = 'omnidown_local_cookies_v1';
 
   final TextEditingController _inputCtrl = TextEditingController();
   final OmniDownSidecarManager _sidecar = OmniDownSidecarManager();
@@ -182,7 +183,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _compactMode = false;
 
   bool _isExtracting = false;
-  String _healthStatus = '正在连接解析引擎…';
+  String _healthStatus = '正在初始化解析引擎…';
   bool _healthOk = false;
   String? _clipboardSuggestion;
   String _lastSeenClipboard = '';
@@ -218,7 +219,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _initStateAsync() async {
     final prefs = await SharedPreferences.getInstance();
-    final savedUrl = prefs.getString(_prefServerKey);
+    var savedUrl = prefs.getString(_prefServerKey);
+    if (_isAndroid && savedUrl != null && savedUrl.trim() == 'http://10.0.2.2:8080') {
+      savedUrl = '';
+    }
     final savedKey = prefs.getString(_prefApiKey);
     final savedDir = prefs.getString(_prefSaveDirKey);
     final savedTpl = prefs.getString(_prefTemplateKey);
@@ -228,6 +232,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final savedH264 = prefs.getBool(_prefH264Key);
     final savedConc = prefs.getInt(_prefConcurrencyKey);
     final savedHistory = prefs.getString(_prefHistoryKey);
+    final savedCookiesRaw = prefs.getString(_prefLocalCookiesKey);
+
+    final loadedCookies = <String, String>{};
+    if (savedCookiesRaw != null && savedCookiesRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(savedCookiesRaw) as Map<String, dynamic>;
+        decoded.forEach((k, v) {
+          final sv = v?.toString().trim() ?? '';
+          if (sv.isNotEmpty) loadedCookies[k] = sv;
+        });
+      } catch (_) {}
+    }
 
     final loadedItems = <_QueueEntry>[];
     if (savedHistory != null && savedHistory.isNotEmpty) {
@@ -243,16 +259,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     if (mounted) {
       setState(() {
-        if (savedUrl != null && savedUrl.trim().isNotEmpty) {
-          _api = OmniDownApiService(
-            savedUrl.trim(),
-            customSaveDir: savedDir,
-            apiKey: savedKey,
-          );
-        } else {
-          _api.customSaveDir = savedDir;
-          _api.apiKey = savedKey;
-        }
+        final effectiveUrl = (savedUrl != null)
+            ? savedUrl.trim()
+            : OmniDownApiService.defaultBaseUrl();
+        _api = OmniDownApiService(
+          effectiveUrl,
+          customSaveDir: savedDir,
+          apiKey: savedKey,
+          localCookies: loadedCookies,
+        );
         if (savedTpl != null && savedTpl.trim().isNotEmpty) {
           _namingTemplate = savedTpl.trim();
         }
@@ -359,7 +374,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final text = (data?.text ?? '').trim();
       if (text.isEmpty || text == _lastSeenClipboard) return;
       final hasSupported = RegExp(
-        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|v\.kuaishou\.com|www\.kuaishou\.com|weibo\.com|m\.weibo\.cn|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|b23\.tv)',
+        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|v\.kuaishou\.com|www\.kuaishou\.com|weibo\.com|m\.weibo\.cn|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|www\.bilibili\.com|b23\.tv)',
         caseSensitive: false,
       ).hasMatch(text);
       if (hasSupported && mounted) {
@@ -371,20 +386,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshHealth() async {
+    if (_api.isStandaloneMode) {
+      if (!mounted) return;
+      setState(() {
+        _healthOk = true;
+        _healthStatus = 'v3.2 手机独立直连引擎已就绪 · 抖音/小红书/快手/微博/B站/X 免电脑入相册';
+      });
+      return;
+    }
     try {
       final info = await _api.checkHealth();
       if (!mounted) return;
       setState(() {
         _healthOk = true;
         _healthStatus =
-            'v${info['version'] ?? '3.0'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            '已连服务端 v${info['version'] ?? '3.2'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        _healthOk = false;
+        _healthOk = _isAndroid;
         _healthStatus = _isAndroid
-            ? '服务端未连接 · 已启用手机本地离线解析模式'
+            ? '服务端未连通 · 已自动无缝切换手机独立直连引擎'
             : '引擎离线 · 本地离线直连兜底已就绪';
       });
     }
@@ -401,6 +424,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await prefs.setBool(_prefAutoDlKey, _autoDownload);
     await prefs.setBool(_prefH264Key, _forceH264);
     await prefs.setInt(_prefConcurrencyKey, _maxConcurrency);
+    await prefs.setString(_prefLocalCookiesKey, jsonEncode(_api.localCookies));
   }
 
   void _showSnack(String message, {bool isError = false}) {
@@ -629,15 +653,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       );
       return;
     }
-    if (item.mediaKind == 'gallery' && item.zipDownloadUrl != null) {
-      _enqueueDownload(
-        item,
-        item.zipDownloadUrl!,
-        '_gallery.zip',
-        quality: 'ZIP',
-        isVideo: false,
-      );
-      return;
+    if (item.mediaKind == 'gallery' && item.gallery.isNotEmpty) {
+      if (_isAndroid || item.zipDownloadUrl == null) {
+        _saveAllGalleryToAlbum(item);
+        return;
+      }
+      if (item.zipDownloadUrl != null) {
+        _enqueueDownload(
+          item,
+          item.zipDownloadUrl!,
+          '_gallery.zip',
+          quality: 'ZIP',
+          isVideo: false,
+        );
+        return;
+      }
     }
     if (item.variants.isNotEmpty) {
       final v = item.variants.firstWhere(
@@ -651,6 +681,112 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         quality: v.quality,
         isVideo: !v.isAudioOnly,
       );
+    }
+  }
+
+  Future<void> _saveAllGalleryToAlbum(ExtractedMedia item) async {
+    if (item.gallery.isEmpty || item.isDownloading) return;
+    _runningDownloads += 1;
+    final token = DownloadCancelToken();
+    _activeTokens[item.taskId] = token;
+
+    final targets = <(String url, String suffix, String quality, bool isVid)>[];
+    for (final g in item.gallery) {
+      final idxPad = g.index.toString().padLeft(2, '0');
+      targets.add((g.downloadUrl, '_$idxPad.jpg', 'IMG${g.index}', false));
+      if (g.liveVideoUrl != null && g.liveVideoUrl!.isNotEmpty) {
+        targets.add((g.liveVideoUrl!, '_live_$idxPad.mp4', 'LIVE${g.index}', true));
+      }
+    }
+
+    setState(() {
+      item.isQueued = false;
+      item.isPaused = false;
+      item.isDownloading = true;
+      item.progress = 0.02;
+      item.statusText = '正在批量保存 ${targets.length} 项原图/实况至相册…';
+    });
+    _notifyAndroidProgress(item.title, item.statusText, 2, true);
+
+    var savedCount = 0;
+    String lastSavedPath = '';
+    try {
+      for (var i = 0; i < targets.length; i++) {
+        if (token.isCanceled) throw const DownloadCanceledException();
+        final (u, suf, q, isVid) = targets[i];
+        final relPath = OmniDownApiService.formatRelativePathFromTemplate(
+          template: _namingTemplate,
+          item: item,
+          suffix: suf,
+          quality: q,
+          organizeByPlatform: _organizeByPlatform,
+        );
+        final rawSaved = await _api.downloadToDevice(
+          relativeOrFullUrl: u,
+          relativeTargetPath: relPath,
+          cancelToken: token,
+          forceH264: false,
+          isVideo: isVid,
+          extraHeaders: item.directHeaders,
+          onProgress: (subPct, _) {
+            if (!mounted) return;
+            final overall = ((i + subPct) / targets.length).clamp(0.02, 0.99);
+            setState(() {
+              item.progress = overall;
+              item.statusText =
+                  '正在保存第 ${i + 1} / ${targets.length} 项至系统相册 (${(overall * 100).round()}%)…';
+            });
+          },
+        );
+        lastSavedPath = await _exportAndScanAndroidMedia(rawSaved);
+        savedCount++;
+        final pctInt = ((savedCount / targets.length) * 100).round().clamp(1, 99);
+        _notifyAndroidProgress(
+          item.title,
+          '已入库 $savedCount / ${targets.length} 张至相册',
+          pctInt,
+          true,
+        );
+      }
+
+      _notifyAndroidProgress(
+        '图集已存入相册：${item.title}',
+        '共 $savedCount 项原图/实况已写入系统相册',
+        100,
+        false,
+      );
+      if (!mounted) return;
+      setState(() {
+        item.isDownloading = false;
+        item.isCompleted = true;
+        item.progress = 1.0;
+        item.savedPath = lastSavedPath;
+        item.statusText = '已将 $savedCount 项原图/实况全部存入系统相册';
+      });
+      await _persistHistory();
+      _showSnack('已将 $savedCount 项原图/实况保存至系统相册！');
+    } on DownloadCanceledException {
+      if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
+        _mediaChannel.invokeMethod('cancelDownloadNotification').catchError((_) {});
+      }
+      if (!mounted) return;
+      setState(() {
+        item.isDownloading = false;
+        item.progress = 0;
+        item.statusText = '已取消批量保存';
+      });
+    } catch (e) {
+      _notifyAndroidProgress('图集保存失败：${item.title}', '$e', 0, false);
+      if (!mounted) return;
+      setState(() {
+        item.isDownloading = false;
+        item.statusText = '图集保存失败（已存 $savedCount 项）：$e';
+      });
+      _showSnack('图集保存异常: $e', isError: true);
+    } finally {
+      _activeTokens.remove(item.taskId);
+      _runningDownloads = (_runningDownloads - 1).clamp(0, 99);
+      _pumpWaitQueue();
     }
   }
 
@@ -1003,8 +1139,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     TextField(
                       controller: serverCtrl,
                       decoration: const InputDecoration(
-                        labelText: 'OmniDown 后端地址',
-                        hintText: 'http://127.0.0.1:8080 或你的云端域名',
+                        labelText: 'OmniDown 后端地址（手机留空即启用独立直连引擎）',
+                        hintText: '留空免电脑直解六大平台；或填电脑/云服务器地址',
                         border: OutlineInputBorder(),
                       ),
                     ),
@@ -1053,11 +1189,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       controller: douyinCookieCtrl,
                       obscureText: true,
                       decoration: InputDecoration(
-                        labelText: '抖音 Cookie（可选）',
-                        hintText:
-                            (cookieStatus['douyin']?['configured'] == true)
-                                ? '已配置（留空保持不变）'
-                                : '粘贴 Cookie 字符串',
+                        labelText: '抖音 Cookie（可选，手机直连同样生效）',
+                        hintText: (cookieStatus['douyin']?['configured'] ==
+                                    true ||
+                                (_api.localCookies['douyin']?.isNotEmpty ??
+                                    false))
+                            ? '已配置（留空保持不变）'
+                            : '粘贴 Cookie 字符串',
                         border: const OutlineInputBorder(),
                       ),
                     ),
@@ -1066,11 +1204,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       controller: xhsCookieCtrl,
                       obscureText: true,
                       decoration: InputDecoration(
-                        labelText: '小红书 Cookie（可选）',
-                        hintText:
-                            (cookieStatus['xiaohongshu']?['configured'] == true)
-                                ? '已配置（留空保持不变）'
-                                : '粘贴 Cookie 字符串',
+                        labelText: '小红书 Cookie（可选，手机直连同样生效）',
+                        hintText: (cookieStatus['xiaohongshu']?['configured'] ==
+                                    true ||
+                                (_api.localCookies['xiaohongshu']?.isNotEmpty ??
+                                    false))
+                            ? '已配置（留空保持不变）'
+                            : '粘贴 Cookie 字符串',
                         border: const OutlineInputBorder(),
                       ),
                     ),
@@ -1079,11 +1219,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       controller: ksCookieCtrl,
                       obscureText: true,
                       decoration: InputDecoration(
-                        labelText: '快手 Cookie（可选）',
-                        hintText:
-                            (cookieStatus['kuaishou']?['configured'] == true)
-                                ? '已配置（留空保持不变）'
-                                : '粘贴 Cookie 字符串',
+                        labelText: '快手 Cookie（可选，手机直连同样生效）',
+                        hintText: (cookieStatus['kuaishou']?['configured'] ==
+                                    true ||
+                                (_api.localCookies['kuaishou']?.isNotEmpty ??
+                                    false))
+                            ? '已配置（留空保持不变）'
+                            : '粘贴 Cookie 字符串',
                         border: const OutlineInputBorder(),
                       ),
                     ),
@@ -1092,11 +1234,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       controller: wbCookieCtrl,
                       obscureText: true,
                       decoration: InputDecoration(
-                        labelText: '微博 Cookie（可选）',
-                        hintText:
-                            (cookieStatus['weibo']?['configured'] == true)
-                                ? '已配置（留空保持不变）'
-                                : '粘贴 Cookie 字符串',
+                        labelText: '微博 Cookie（可选，手机直连同样生效）',
+                        hintText: (cookieStatus['weibo']?['configured'] ==
+                                    true ||
+                                (_api.localCookies['weibo']?.isNotEmpty ??
+                                    false))
+                            ? '已配置（留空保持不变）'
+                            : '粘贴 Cookie 字符串',
                         border: const OutlineInputBorder(),
                       ),
                     ),
@@ -1106,10 +1250,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       obscureText: true,
                       decoration: InputDecoration(
                         labelText: 'X / Twitter Cookie（可选）',
-                        hintText:
-                            (cookieStatus['twitter_x']?['configured'] == true)
-                                ? '已配置（留空保持不变）'
-                                : '粘贴 Cookie 字符串',
+                        hintText: (cookieStatus['twitter_x']?['configured'] ==
+                                    true ||
+                                (_api.localCookies['twitter_x']?.isNotEmpty ??
+                                    false))
+                            ? '已配置（留空保持不变）'
+                            : '粘贴 Cookie 字符串',
                         border: const OutlineInputBorder(),
                       ),
                     ),
@@ -1123,17 +1269,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         final newDir = saveDirCtrl.text.trim().isEmpty
                             ? null
                             : saveDirCtrl.text.trim();
-                        setState(() {
-                          if (newUrl.isNotEmpty) {
-                            _api = OmniDownApiService(
-                              newUrl,
-                              customSaveDir: newDir,
-                              apiKey: newKey,
-                            );
-                          } else {
-                            _api.customSaveDir = newDir;
-                            _api.apiKey = newKey;
+                        final updatedCookies =
+                            Map<String, String>.from(_api.localCookies);
+                        final pairs = <String, String>{
+                          'douyin': douyinCookieCtrl.text.trim(),
+                          'xiaohongshu': xhsCookieCtrl.text.trim(),
+                          'kuaishou': ksCookieCtrl.text.trim(),
+                          'weibo': wbCookieCtrl.text.trim(),
+                          'twitter_x': xCookieCtrl.text.trim(),
+                        };
+                        for (final kv in pairs.entries) {
+                          if (kv.value.isNotEmpty) {
+                            updatedCookies[kv.key] = kv.value;
                           }
+                        }
+
+                        setState(() {
+                          _api = OmniDownApiService(
+                            newUrl,
+                            customSaveDir: newDir,
+                            apiKey: newKey,
+                            localCookies: updatedCookies,
+                          );
                           _namingTemplate = tplCtrl.text.trim().isEmpty
                               ? '{author}_{title}'
                               : tplCtrl.text.trim();
@@ -1143,27 +1300,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         await _savePrefs();
                         _pumpWaitQueue();
 
-                        try {
-                          final pairs = <String, String>{
-                            'douyin': douyinCookieCtrl.text.trim(),
-                            'xiaohongshu': xhsCookieCtrl.text.trim(),
-                            'kuaishou': ksCookieCtrl.text.trim(),
-                            'weibo': wbCookieCtrl.text.trim(),
-                            'twitter_x': xCookieCtrl.text.trim(),
-                          };
-                          for (final kv in pairs.entries) {
-                            if (kv.value.isNotEmpty) {
-                              await _api.saveCookie(kv.key, kv.value);
+                        if (!_api.isStandaloneMode) {
+                          try {
+                            for (final kv in pairs.entries) {
+                              if (kv.value.isNotEmpty) {
+                                await _api.saveCookie(kv.key, kv.value);
+                              }
                             }
+                          } catch (e) {
+                            _showSnack('已保存手机本地 Cookie（远端同步跳过: $e）');
                           }
-                        } catch (e) {
-                          _showSnack('同步 Cookie 失败: $e', isError: true);
                         }
                         if (ctx.mounted) Navigator.pop(ctx);
                         await _refreshHealth();
                       },
                       icon: const Icon(Icons.check),
-                      label: const Text('保存设置并测试连接'),
+                      label: const Text('保存设置'),
                     ),
                   ],
                 ),
@@ -1829,6 +1981,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     child: item.coverUrl != null
                         ? Image.network(
                             _api.resolveUrl(item.coverUrl!),
+                            headers: item.directHeaders,
                             fit: BoxFit.cover,
                             errorBuilder: (_, _, _) => Container(
                               color: Colors.black26,
@@ -1968,8 +2121,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     icon: const Icon(Icons.gif_box_outlined, size: 16),
                     label: const Text('导出真 GIF'),
                   ),
-                if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
+                if (item.gallery.isNotEmpty &&
+                    (_isAndroid || item.zipDownloadUrl == null))
                   FilledButton.icon(
+                    onPressed: item.isDownloading
+                        ? null
+                        : () => _saveAllGalleryToAlbum(item),
+                    icon: const Icon(Icons.photo_library_outlined, size: 15),
+                    label: Text('保存全部至相册 (${item.gallery.length}张)'),
+                  ),
+                if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
+                  OutlinedButton.icon(
                     onPressed: item.isDownloading
                         ? null
                         : () => _enqueueDownload(
@@ -1998,7 +2160,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
                 if (item.mediaKind == 'video' &&
-                    item.variants.any((v) => !v.isAudioOnly))
+                    item.variants.any((v) =>
+                        !v.isAudioOnly &&
+                        _api.extractToken(v.downloadUrl) != null))
                   OutlinedButton.icon(
                     onPressed: item.isDownloading
                         ? null
@@ -2030,6 +2194,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       children: [
                         Image.network(
                           _api.resolveUrl(g.previewUrl),
+                          headers: item.directHeaders,
                           fit: BoxFit.cover,
                           errorBuilder: (_, _, _) => Container(
                             color: Colors.black26,

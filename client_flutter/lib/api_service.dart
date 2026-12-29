@@ -34,23 +34,34 @@ class OmniDownApiService {
   String baseUrl;
   String? customSaveDir;
   String? apiKey;
+  Map<String, String> localCookies;
 
-  OmniDownApiService(this.baseUrl, {this.customSaveDir, this.apiKey});
+  OmniDownApiService(
+    this.baseUrl, {
+    this.customSaveDir,
+    this.apiKey,
+    Map<String, String>? localCookies,
+  }) : localCookies = localCookies ?? <String, String>{};
 
   static String defaultBaseUrl() {
     if (!kIsWeb && Platform.isAndroid) {
-      return 'http://10.0.2.2:8080';
+      // Real Android phones default to 0-latency standalone direct extraction mode
+      // (user can optionally configure a PC LAN IP or cloud OmniDown server in Settings).
+      return '';
     }
     return 'http://127.0.0.1:8080';
   }
 
   String _cleanBase() {
     var s = baseUrl.trim();
+    // Migrate legacy emulator default 10.0.2.2 on physical phones unless reachable
     while (s.endsWith('/')) {
       s = s.substring(0, s.length - 1);
     }
     return s;
   }
+
+  bool get isStandaloneMode => _cleanBase().isEmpty;
 
   Map<String, String> _authHeaders({bool json = false}) {
     final hdrs = <String, String>{};
@@ -65,12 +76,15 @@ class OmniDownApiService {
     String resolved;
     if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
       resolved = pathOrUrl;
-      if (!resolved.startsWith(_cleanBase())) {
+      final base = _cleanBase();
+      if (base.isEmpty || !resolved.startsWith(base)) {
         return resolved;
       }
     } else {
+      final base = _cleanBase();
+      if (base.isEmpty) return pathOrUrl;
       final prefix = pathOrUrl.startsWith('/') ? '' : '/';
-      resolved = '${_cleanBase()}$prefix$pathOrUrl';
+      resolved = '$base$prefix$pathOrUrl';
     }
     if (apiKey != null && apiKey!.trim().isNotEmpty) {
       final u = Uri.tryParse(resolved);
@@ -83,15 +97,51 @@ class OmniDownApiService {
     return resolved;
   }
 
+  Future<bool> _quickTcpProbe(Uri uri, Duration timeout) async {
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
+      return true;
+    }
+    try {
+      final port = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+      final sock = await Socket.connect(uri.host, port, timeout: timeout);
+      sock.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<Map<String, dynamic>> checkHealth() async {
+    if (isStandaloneMode) {
+      throw const SocketException('Standalone direct mode enabled');
+    }
     final uri = Uri.parse('${_cleanBase()}/api/v1/health');
+    final probeTimeout = uri.host == '10.0.2.2'
+        ? const Duration(milliseconds: 900)
+        : const Duration(milliseconds: 2200);
+    if (!await _quickTcpProbe(uri, probeTimeout)) {
+      throw SocketException('Backend ${uri.host}:${uri.port} unreachable');
+    }
     final resp = await http
         .get(uri, headers: _authHeaders())
-        .timeout(const Duration(seconds: 6));
+        .timeout(const Duration(seconds: 4));
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}');
     }
     return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+  }
+
+  Future<ExtractBatchResult> _runOfflineFallback(String text) async {
+    final off = await OfflineExtractor.extractBatchOffline(
+      text,
+      cookies: localCookies,
+    );
+    return ExtractBatchResult(
+      detectedUrls: off.detectedUrls,
+      items: off.items,
+      errors: off.errors,
+      usedOfflineEngine: true,
+    );
   }
 
   Future<ExtractBatchResult> extract(
@@ -99,7 +149,19 @@ class OmniDownApiService {
     String preset = 'best',
     bool forceH264 = false,
   }) async {
+    if (isStandaloneMode) {
+      return _runOfflineFallback(text);
+    }
+
     final uri = Uri.parse('${_cleanBase()}/api/v1/extract');
+    // Fast TCP probe prevents 45-second blackhole hangs on unreachable LAN/10.0.2.2 IPs
+    final probeTimeout = uri.host == '10.0.2.2'
+        ? const Duration(milliseconds: 900)
+        : const Duration(milliseconds: 2200);
+    if (!await _quickTcpProbe(uri, probeTimeout)) {
+      return _runOfflineFallback(text);
+    }
+
     http.Response resp;
     try {
       resp = await http
@@ -110,25 +172,14 @@ class OmniDownApiService {
               'text': text,
               'quality_preset': preset,
               'force_h264': forceH264,
+              'cookies': localCookies.isNotEmpty ? localCookies : null,
             }),
           )
           .timeout(const Duration(seconds: 45));
     } on SocketException {
-      final off = await OfflineExtractor.extractBatchOffline(text);
-      return ExtractBatchResult(
-        detectedUrls: off.detectedUrls,
-        items: off.items,
-        errors: off.errors,
-        usedOfflineEngine: true,
-      );
+      return _runOfflineFallback(text);
     } on TimeoutException {
-      final off = await OfflineExtractor.extractBatchOffline(text);
-      return ExtractBatchResult(
-        detectedUrls: off.detectedUrls,
-        items: off.items,
-        errors: off.errors,
-        usedOfflineEngine: true,
-      );
+      return _runOfflineFallback(text);
     }
 
     final decoded =

@@ -1,16 +1,21 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
 
-/// Pure-Dart standalone mobile/offline extractor (Seal-inspired fallback)
-/// used when the OmniDown backend server is unreachable on cellular / offline networks.
-/// Supports X/Twitter, Douyin, Xiaohongshu, and Weibo public share links directly on device.
+/// Pure-Dart standalone mobile/offline extractor (Seal-inspired direct engine)
+/// enabling real Android / Xiaomi phones to extract watermark-free video, audio,
+/// LivePhoto, and multi-photo galleries directly on 5G/Wi-Fi with ZERO PC backend.
+/// Supports Douyin, Xiaohongshu, Kuaishou, Weibo, Bilibili (b23.tv / BV), and X/Twitter.
 class OfflineExtractor {
   static const _mobileUa =
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) '
       'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
+  static const _desktopUa =
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+      'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 
   static List<String> extractUrls(String text) {
     final re = RegExp(r"https?://[^\s<>""'，。！？；）》】]+", caseSensitive: false);
@@ -57,13 +62,58 @@ class OfflineExtractor {
     return 'universal';
   }
 
-  static Future<ExtractBatchResult> extractBatchOffline(String text) async {
+  static bool _isBilibiliUrl(String url) {
+    final host = (Uri.tryParse(url)?.host ?? '').toLowerCase();
+    return _matchesDomain(host, ['bilibili.com', 'b23.tv']);
+  }
+
+  /// Follow HTTP redirects manually while preserving User-Agent, Accept-Language, and Cookie.
+  static Future<(String finalUrl, String body, int statusCode)> _fetchHtmlFollowRedirects(
+    String rawUrl, {
+    required Map<String, String> headers,
+    int maxRedirects = 6,
+  }) async {
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 10);
+    client.userAgent = headers['User-Agent'] ?? _mobileUa;
+    try {
+      var current = Uri.parse(rawUrl);
+      for (var hop = 0; hop <= maxRedirects; hop++) {
+        final req = await client.getUrl(current).timeout(const Duration(seconds: 12));
+        req.followRedirects = false;
+        headers.forEach((k, v) {
+          if (v.isNotEmpty) req.headers.set(k, v);
+        });
+        final resp = await req.close().timeout(const Duration(seconds: 14));
+        if (resp.isRedirect ||
+            const [301, 302, 303, 307, 308].contains(resp.statusCode)) {
+          final loc = resp.headers.value(HttpHeaders.locationHeader);
+          await resp.drain<void>();
+          if (loc != null && loc.isNotEmpty) {
+            current = current.resolve(loc);
+            continue;
+          }
+        }
+        final bytes = await resp.fold<List<int>>(<int>[], (acc, b) => acc..addAll(b));
+        return (current.toString(), utf8.decode(bytes, allowMalformed: true), resp.statusCode);
+      }
+      throw Exception('重定向次数过多');
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<ExtractBatchResult> extractBatchOffline(
+    String text, {
+    Map<String, String>? cookies,
+  }) async {
     final urls = extractUrls(text);
     if (urls.isEmpty) {
-      throw Exception('未识别到有效 http/https 链接');
+      throw Exception('未识别到有效 http/https 链接，请粘贴包含链接的分享文案');
     }
     final items = <ExtractedMedia>[];
     final errors = <ExtractErrorItem>[];
+    final ck = cookies ?? const <String, String>{};
 
     for (final url in urls) {
       final platform = detectPlatform(url);
@@ -72,30 +122,33 @@ class OfflineExtractor {
         if (platform == 'twitter_x') {
           media = await _extractTwitterOffline(url);
         } else if (platform == 'douyin') {
-          media = await _extractDouyinOffline(url);
+          media = await _extractDouyinOffline(url, cookie: ck['douyin']);
         } else if (platform == 'xiaohongshu') {
-          media = await _extractXhsOffline(url);
+          media = await _extractXhsOffline(url, cookie: ck['xiaohongshu']);
         } else if (platform == 'kuaishou') {
-          media = await _extractKuaishouOffline(url);
+          media = await _extractKuaishouOffline(url, cookie: ck['kuaishou']);
         } else if (platform == 'weibo') {
-          media = await _extractWeiboOffline(url);
+          media = await _extractWeiboOffline(url, cookie: ck['weibo']);
+        } else if (_isBilibiliUrl(url)) {
+          media = await _extractBilibiliOffline(url, cookie: ck['universal']);
         }
+
         if (media != null) {
           items.add(media);
         } else {
           errors.add(ExtractErrorItem(
             url: url,
             platform: platform,
-            error: '本地离线模式暂无法解析该站点链接',
-            hint: '连接桌面端或云服务器 OmniDown 后端即可启用 1000+ 站点 yt-dlp 与 UGE 嗅探。',
+            error: '手机独立直连模式暂不支持该长尾站点（当前支持抖音/小红书/快手/微博/B站/X）',
+            hint: '如需下载 YouTube 等 1000+ 站点或裁剪转码，可在右上角设置中填写电脑或云服务器 OmniDown 地址。',
           ));
         }
       } catch (e) {
         errors.add(ExtractErrorItem(
           url: url,
           platform: platform,
-          error: '本地离线解析失败: $e',
-          hint: '请检查网络连接或配置远程 OmniDown 服务端地址。',
+          error: '$e',
+          hint: '若触发平台访客风控，可在右上角设置中填入该平台 Cookie，或连接电脑端 OmniDown 服务。',
         ));
       }
     }
@@ -108,28 +161,69 @@ class OfflineExtractor {
     final statusRe = RegExp(r'/(?:([^/?#]+)/)?status(?:es)?/(\d+)');
     var m = statusRe.firstMatch(resolved);
     if (m == null) {
-      final headResp = await http.get(Uri.parse(url), headers: {'User-Agent': _mobileUa});
-      resolved = headResp.request?.url.toString() ?? url;
+      final (fin, _, _) = await _fetchHtmlFollowRedirects(
+        url,
+        headers: const {'User-Agent': _mobileUa},
+      );
+      resolved = fin;
       m = statusRe.firstMatch(resolved);
     }
     if (m == null) {
-      throw Exception('无法识别推文 ID');
+      throw Exception('无法识别 X/Twitter 推文 ID');
     }
     final user = (m.group(1) == null || m.group(1) == 'i') ? 'Twitter' : m.group(1)!;
     final statusId = m.group(2)!;
 
-    final resp = await http.get(
-      Uri.parse('https://api.vxtwitter.com/$user/status/$statusId'),
-      headers: {
-        'User-Agent': 'OmniDown/3.0 (+https://github.com/yaolidong/omnidown)',
-        'Accept': 'application/json',
-      },
-    ).timeout(const Duration(seconds: 12));
+    Map<String, dynamic>? data;
+    try {
+      final resp = await http.get(
+        Uri.parse('https://api.vxtwitter.com/$user/status/$statusId'),
+        headers: const {
+          'User-Agent': 'OmniDown/3.2 (+https://github.com/yaolidong/omnidown)',
+          'Accept': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 12));
+      if (resp.statusCode == 200) {
+        data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      }
+    } catch (_) {}
 
-    if (resp.statusCode != 200) {
-      throw Exception('vxtwitter 返回 HTTP ${resp.statusCode}');
+    if (data == null || (data['media_extended'] as List<dynamic>? ?? []).isEmpty) {
+      final fxResp = await http.get(
+        Uri.parse('https://api.fxtwitter.com/$user/status/$statusId'),
+        headers: const {
+          'User-Agent': 'OmniDown/3.2 (+https://github.com/yaolidong/omnidown)',
+          'Accept': 'application/json',
+        },
+      ).timeout(const Duration(seconds: 12));
+      if (fxResp.statusCode == 200) {
+        final fxRoot = jsonDecode(utf8.decode(fxResp.bodyBytes)) as Map<String, dynamic>;
+        final tweet = fxRoot['tweet'] as Map<String, dynamic>? ?? {};
+        final allMedia = ((tweet['media'] as Map<String, dynamic>?)?['all'] as List<dynamic>?) ?? [];
+        data = {
+          'user_name': (tweet['author'] as Map<String, dynamic>?)?['name'] ?? user,
+          'user_screen_name': (tweet['author'] as Map<String, dynamic>?)?['screen_name'],
+          'text': tweet['text'] ?? '',
+          'media_extended': allMedia
+              .whereType<Map<String, dynamic>>()
+              .map((item) => {
+                    'type': item['type'],
+                    'url': item['url'],
+                    'thumbnail_url': item['thumbnail_url'] ?? item['url'],
+                    'size': {'width': item['width'], 'height': item['height']},
+                    'duration_millis': item['duration'] is num
+                        ? ((item['duration'] as num) * 1000).round()
+                        : null,
+                  })
+              .toList(),
+        };
+      }
     }
-    final data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+
+    if (data == null) {
+      throw Exception('X 接口连接失败，请检查手机网络能否访问 vxtwitter/fxtwitter');
+    }
+
     final mediaExt = (data['media_extended'] as List<dynamic>? ?? [])
         .whereType<Map<String, dynamic>>()
         .toList();
@@ -167,7 +261,7 @@ class OfflineExtractor {
           downloadUrl: murl,
         ));
         cover ??= thumb;
-      } else if (type == 'image' && murl.startsWith('http')) {
+      } else if ((type == 'image' || type == 'photo') && murl.startsWith('http')) {
         final orig = murl.contains('name=')
             ? murl
             : '$murl${murl.contains('?') ? '&' : '?'}name=orig';
@@ -187,7 +281,7 @@ class OfflineExtractor {
     return ExtractedMedia(
       taskId: 'off_x_$statusId',
       platform: 'twitter_x',
-      platformLabel: 'X / Twitter · 离线直连',
+      platformLabel: 'X / Twitter · 手机直连',
       sourceUrl: url,
       resolvedUrl: resolved,
       title: title.length > 80 ? title.substring(0, 80) : title,
@@ -199,41 +293,124 @@ class OfflineExtractor {
       variants: variants,
       subtitles: const [],
       gallery: gallery,
-      extractorEngine: 'offline_dart_vxtwitter',
+      extractorEngine: 'offline_dart_x_dual',
       directHeaders: const {'Referer': 'https://x.com/', 'User-Agent': _mobileUa},
     );
   }
 
-  static Future<ExtractedMedia> _extractDouyinOffline(String url) async {
-    final resp = await http.get(
-      Uri.parse(url),
-      headers: {'User-Agent': _mobileUa, 'Accept-Language': 'zh-CN,zh;q=0.9'},
-    ).timeout(const Duration(seconds: 15));
-    final resolved = resp.request?.url.toString() ?? url;
-    final html = utf8.decode(resp.bodyBytes, allowMalformed: true);
-    final marker = 'window._ROUTER_DATA = ';
-    final pos = html.indexOf(marker);
-    if (pos < 0) {
-      throw Exception('页面触发滑块风控，建议连接含 Cookie 的服务端');
+  static String? _extractDouyinAwemeId(String url) {
+    final m = RegExp(r'/(?:video|note|slides)/(\d{10,25})').firstMatch(url);
+    if (m != null) return m.group(1);
+    final uri = Uri.tryParse(url);
+    if (uri != null) {
+      for (final k in const ['modal_id', 'aweme_id', 'vid']) {
+        final v = uri.queryParameters[k];
+        if (v != null && RegExp(r'^\d+$').hasMatch(v)) return v;
+      }
     }
-    final sub = html.substring(pos + marker.length);
-    final endScript = sub.indexOf('</script>');
-    var jsonText = (endScript > 0 ? sub.substring(0, endScript) : sub).trim();
-    if (jsonText.endsWith(';')) {
-      jsonText = jsonText.substring(0, jsonText.length - 1).trim();
-    }
-    final root = jsonDecode(jsonText) as Map<String, dynamic>;
-    final item = _findFirstMapWithKey(root, 'aweme_id');
-    if (item == null) throw Exception('未找到抖音作品数据');
+    return null;
+  }
 
-    final awemeId = (item['aweme_id'] ?? 'dy').toString();
-    final desc = (item['desc'] ?? '抖音无水印作品').toString();
+  static Map<String, dynamic>? _parseDouyinHtmlJson(String html) {
+    final router = _extractBalancedJson(html, 'window._ROUTER_DATA');
+    if (router != null) return router;
+    final renderMatch =
+        RegExp(r'<script[^>]*id="RENDER_DATA"[^>]*>(.*?)</script>', dotAll: true)
+            .firstMatch(html);
+    if (renderMatch != null) {
+      try {
+        final decoded = Uri.decodeComponent(renderMatch.group(1)!.trim());
+        return jsonDecode(decoded) as Map<String, dynamic>;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Map<String, dynamic>? _findDouyinAwemeItem(dynamic node, [int depth = 0]) {
+    if (depth > 14) return null;
+    if (node is Map<String, dynamic>) {
+      if ((node.containsKey('aweme_id') || node.containsKey('desc')) &&
+          (node['video'] is Map || node['images'] is List)) {
+        if ((node['video'] is Map && (node['video'] as Map).isNotEmpty) ||
+            (node['images'] is List && (node['images'] as List).isNotEmpty)) {
+          return node;
+        }
+      }
+      for (final k in const ['item_list', 'aweme_detail', 'videoInfoRes', 'loaderData', 'detail']) {
+        if (node.containsKey(k)) {
+          final found = _findDouyinAwemeItem(node[k], depth + 1);
+          if (found != null) return found;
+        }
+      }
+      for (final val in node.values) {
+        final found = _findDouyinAwemeItem(val, depth + 1);
+        if (found != null) return found;
+      }
+    } else if (node is List) {
+      for (final el in node) {
+        final found = _findDouyinAwemeItem(el, depth + 1);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  static Future<ExtractedMedia> _extractDouyinOffline(
+    String url, {
+    String? cookie,
+  }) async {
+    final hdrs = <String, String>{
+      'User-Agent': _mobileUa,
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
+    };
+
+    var awemeId = _extractDouyinAwemeId(url);
+    final (resolved, html, _) = await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    awemeId ??= _extractDouyinAwemeId(resolved);
+
+    Map<String, dynamic>? item;
+    final root0 = _parseDouyinHtmlJson(html);
+    if (root0 != null) {
+      item = _findDouyinAwemeItem(root0);
+    }
+
+    // Key Douyin real-device fallback: iesdouyin mobile share endpoints bypass www.douyin.com desktop WAF
+    var effectiveResolved = resolved;
+    if (item == null && awemeId != null) {
+      for (final kind in const ['video', 'note']) {
+        final shareUrl = 'https://www.iesdouyin.com/share/$kind/$awemeId/';
+        try {
+          final (_, shareHtml, code) =
+              await _fetchHtmlFollowRedirects(shareUrl, headers: hdrs);
+          if (code < 400) {
+            final root = _parseDouyinHtmlJson(shareHtml);
+            if (root != null) {
+              item = _findDouyinAwemeItem(root);
+              if (item != null) {
+                effectiveResolved = shareUrl;
+                break;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (item == null) {
+      throw Exception('抖音页面触发滑块验证，请在右上角设置中粘贴抖音 Cookie 后重试');
+    }
+
+    final finalId = (item['aweme_id'] ?? awemeId ?? 'dy').toString();
+    final desc = (item['desc'] ?? '').toString().trim();
+    final title = desc.isNotEmpty ? desc : '抖音无水印作品_$finalId';
     final authorMap = item['author'] as Map<String, dynamic>? ?? {};
     final author = (authorMap['nickname'] ?? '抖音创作者').toString();
 
     final variants = <MediaVariant>[];
     final gallery = <GalleryItem>[];
     String? cover;
+    double? durationSec;
 
     final images = item['images'] as List<dynamic>?;
     if (images != null && images.isNotEmpty) {
@@ -245,10 +422,24 @@ class OfflineExtractor {
             .toList();
         if (urls.isNotEmpty) {
           i++;
+          String? liveVideo;
+          final imgVid = img['video'] as Map<String, dynamic>?;
+          final liveUrls = ((imgVid?['play_addr'] as Map<String, dynamic>?)?['url_list']
+                  as List<dynamic>? ??
+              [])
+              .map((e) => e.toString())
+              .where((u) => u.startsWith('http'))
+              .toList();
+          if (liveUrls.isNotEmpty) {
+            liveVideo = liveUrls.first
+                .replaceAll('/playwm/', '/play/')
+                .replaceAll('watermark=1', 'watermark=0');
+          }
           gallery.add(GalleryItem(
             index: i,
             previewUrl: urls.first,
             downloadUrl: urls.last,
+            liveVideoUrl: liveVideo,
           ));
           cover ??= urls.first;
         }
@@ -257,45 +448,85 @@ class OfflineExtractor {
 
     final video = item['video'] as Map<String, dynamic>?;
     if (video != null && gallery.isEmpty) {
+      if (video['duration'] is num && (video['duration'] as num) > 0) {
+        durationSec = (video['duration'] as num).toDouble() / 1000.0;
+      }
       final playAddr = video['play_addr'] as Map<String, dynamic>? ?? {};
+      final uriKey = playAddr['uri']?.toString();
       final urls = (playAddr['url_list'] as List<dynamic>? ?? [])
           .map((e) => e.toString())
+          .where((u) => u.startsWith('http'))
           .toList();
+      final h = video['height'] is int ? video['height'] as int : null;
+      final w = video['width'] is int ? video['width'] as int : null;
+      final q = h != null ? '${h}p' : '1080p';
+
       if (urls.isNotEmpty) {
         final cleanUrl = urls.first
             .replaceAll('/playwm/', '/play/')
             .replaceAll('watermark=1', 'watermark=0');
-        final h = video['height'] is int ? video['height'] as int : null;
-        final w = video['width'] is int ? video['width'] as int : null;
         variants.add(MediaVariant(
           id: 'off_dy_1',
-          label: '${h != null ? '${h}p' : 'HD'} 无水印 MP4',
+          label: '$q 无水印 MP4',
           format: 'mp4',
-          quality: h != null ? '${h}p' : 'HD',
+          quality: q,
           width: w,
           height: h,
           isAudioOnly: false,
           downloadUrl: cleanUrl,
         ));
       }
-      final coverMap = video['cover'] as Map<String, dynamic>? ?? {};
+      if (uriKey != null && uriKey.isNotEmpty && !uriKey.startsWith('http')) {
+        variants.add(MediaVariant(
+          id: 'off_dy_src',
+          label: '原画直链 ($q)',
+          format: 'mp4',
+          quality: q,
+          width: w,
+          height: h,
+          isAudioOnly: false,
+          downloadUrl:
+              'https://aweme.snssdk.com/aweme/v1/play/?video_id=$uriKey&ratio=1080p&line=0',
+        ));
+      }
+      final coverMap = (video['cover'] ?? video['origin_cover']) as Map<String, dynamic>? ?? {};
       final cList = coverMap['url_list'] as List<dynamic>? ?? [];
       if (cList.isNotEmpty) cover = cList.first.toString();
     }
 
+    // Original BGM MP3 if available
+    final music = item['music'] as Map<String, dynamic>?;
+    final musicUrls = ((music?['play_url'] as Map<String, dynamic>?)?['url_list']
+            as List<dynamic>? ??
+        [])
+        .map((e) => e.toString())
+        .where((u) => u.startsWith('http'))
+        .toList();
+    if (musicUrls.isNotEmpty) {
+      variants.add(MediaVariant(
+        id: 'off_dy_bgm',
+        label: '原声 BGM (MP3)',
+        format: 'mp3',
+        quality: 'MP3',
+        isAudioOnly: true,
+        downloadUrl: musicUrls.first,
+      ));
+    }
+
     if (variants.isEmpty && gallery.isEmpty) {
-      throw Exception('未能提取到抖音无水印直链');
+      throw Exception('未能提取到抖音无水印媒体直链');
     }
 
     return ExtractedMedia(
-      taskId: 'off_dy_$awemeId',
+      taskId: 'off_dy_$finalId',
       platform: 'douyin',
-      platformLabel: '抖音 · 离线直连',
+      platformLabel: '抖音 · 手机直连',
       sourceUrl: url,
-      resolvedUrl: resolved,
-      title: desc,
+      resolvedUrl: effectiveResolved,
+      title: title,
       author: author,
       coverUrl: cover,
+      durationSeconds: durationSec,
       mediaKind: gallery.isNotEmpty ? 'gallery' : 'video',
       variants: variants,
       subtitles: const [],
@@ -308,33 +539,69 @@ class OfflineExtractor {
     );
   }
 
-  static Future<ExtractedMedia> _extractXhsOffline(String url) async {
-    final resp = await http.get(
-      Uri.parse(url),
-      headers: {
-        'User-Agent': _mobileUa,
-        'Referer': 'https://app.xhs.cn/',
-        'Accept-Language': 'zh-CN,zh;q=0.9',
-      },
-    ).timeout(const Duration(seconds: 15));
-    final resolved = resp.request?.url.toString() ?? url;
-    final html = utf8.decode(resp.bodyBytes, allowMalformed: true);
-    final marker = 'window.__INITIAL_STATE__=';
-    final pos = html.indexOf(marker);
-    if (pos < 0) throw Exception('未在页面找到小红书 __INITIAL_STATE__');
-    final sub = html.substring(pos + marker.length);
-    final endScript = sub.indexOf('</script>');
-    var rawJson = (endScript > 0 ? sub.substring(0, endScript) : sub).trim();
-    if (rawJson.endsWith(';')) rawJson = rawJson.substring(0, rawJson.length - 1);
-    rawJson = rawJson.replaceAll(RegExp(r'\bundefined\b'), 'null');
+  static Map<String, dynamic>? _findXhsNote(dynamic obj, [int depth = 0]) {
+    if (depth > 14) return null;
+    if (obj is Map<String, dynamic>) {
+      final detailMap = obj['noteDetailMap'];
+      if (detailMap is Map<String, dynamic>) {
+        for (final entry in detailMap.values.whereType<Map<String, dynamic>>()) {
+          final note = entry['note'];
+          if (note is Map<String, dynamic> &&
+              (note['imageList'] != null || note['video'] != null)) {
+            return note;
+          }
+        }
+      }
+      if ((obj.containsKey('noteId') || obj.containsKey('note_id')) &&
+          (obj['imageList'] is List || obj['video'] is Map)) {
+        return obj;
+      }
+      for (final val in obj.values) {
+        final found = _findXhsNote(val, depth + 1);
+        if (found != null) return found;
+      }
+    } else if (obj is List) {
+      for (final el in obj) {
+        final found = _findXhsNote(el, depth + 1);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
 
-    final state = jsonDecode(rawJson) as Map<String, dynamic>;
-    final note = _findFirstMapWithKey(state, 'noteId') ??
-        _findFirstMapWithKey(state, 'imageList');
-    if (note == null) throw Exception('未解析到小红书笔记实体');
+  static String? _normHttps(String? raw) {
+    if (raw == null) return null;
+    var u = raw.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    if (u.startsWith('http://')) u = 'https://${u.substring(7)}';
+    return u.startsWith('https://') ? u : null;
+  }
 
-    final noteId = (note['noteId'] ?? 'xhs').toString();
-    final title = (note['title'] ?? note['desc'] ?? '小红书无水印作品').toString();
+  static Future<ExtractedMedia> _extractXhsOffline(
+    String url, {
+    String? cookie,
+  }) async {
+    final hdrs = <String, String>{
+      'User-Agent': _mobileUa,
+      'Referer': 'https://app.xhs.cn/',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
+    };
+    final (resolved, html, _) = await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    final state = _extractBalancedJson(html, 'window.__INITIAL_STATE__');
+    if (state == null) {
+      throw Exception('未在页面找到小红书数据（请确认复制了含 xsec_token 的最新分享链接）');
+    }
+
+    final note = _findXhsNote(state);
+    if (note == null) throw Exception('未解析到小红书笔记内容');
+
+    final noteId = (note['noteId'] ?? note['note_id'] ?? 'xhs').toString();
+    final rawTitle = (note['title'] ?? '').toString().trim();
+    final rawDesc = (note['desc'] ?? '').toString().trim();
+    final title = rawTitle.isNotEmpty
+        ? rawTitle
+        : (rawDesc.isNotEmpty ? rawDesc : '小红书无水印作品_$noteId');
     final user = note['user'] as Map<String, dynamic>? ?? {};
     final author = (user['nickname'] ?? user['nickName'] ?? '小红书作者').toString();
 
@@ -343,50 +610,87 @@ class OfflineExtractor {
     String? cover;
 
     final video = note['video'] as Map<String, dynamic>?;
-    final h264 = (((video?['media'] as Map<String, dynamic>?)?['stream']
-            as Map<String, dynamic>?)?['h264'] as List<dynamic>?) ??
-        [];
-    for (final s in h264.whereType<Map<String, dynamic>>()) {
-      final mUrl = (s['masterUrl'] ?? '').toString();
-      if (mUrl.startsWith('http')) {
-        final h = s['height'] is int ? s['height'] as int : null;
-        variants.add(MediaVariant(
-          id: 'off_xhs_${variants.length + 1}',
-          label: '${h != null ? '${h}p' : 'HD'} 无水印 MP4',
-          format: 'mp4',
-          quality: h != null ? '${h}p' : 'HD',
-          height: h,
-          isAudioOnly: false,
-          downloadUrl: mUrl.replaceFirst('http://', 'https://'),
-        ));
-      }
-    }
-
-    if (variants.isEmpty) {
-      final imgList = note['imageList'] as List<dynamic>? ?? [];
-      var idx = 0;
-      for (final im in imgList.whereType<Map<String, dynamic>>()) {
-        var u = (im['urlDefault'] ?? im['url'] ?? '').toString();
-        if (u.startsWith('//')) u = 'https:$u';
-        if (u.startsWith('http')) {
-          idx++;
-          gallery.add(GalleryItem(index: idx, previewUrl: u, downloadUrl: u));
-          cover ??= u;
+    final streamMap =
+        ((video?['media'] as Map<String, dynamic>?)?['stream'] as Map<String, dynamic>?) ??
+            {};
+    for (final codec in const ['h264', 'h265']) {
+      final list = streamMap[codec] as List<dynamic>? ?? [];
+      for (final s in list.whereType<Map<String, dynamic>>()) {
+        var mUrl = _normHttps(s['masterUrl']?.toString());
+        if (mUrl == null) {
+          final backups = s['backupUrls'] as List<dynamic>? ?? [];
+          if (backups.isNotEmpty) mUrl = _normHttps(backups.first.toString());
+        }
+        if (mUrl != null) {
+          final h = s['height'] is int ? s['height'] as int : null;
+          final w = s['width'] is int ? s['width'] as int : null;
+          final q = h != null ? '${h}p' : 'HD';
+          variants.add(MediaVariant(
+            id: 'off_xhs_${variants.length + 1}',
+            label: '$q 无水印 MP4${codec == 'h265' ? ' (HEVC)' : ''}',
+            format: 'mp4',
+            quality: q,
+            width: w,
+            height: h,
+            isAudioOnly: false,
+            downloadUrl: mUrl,
+          ));
         }
       }
     }
 
+    final imgList = note['imageList'] as List<dynamic>? ?? [];
+    var idx = 0;
+    for (final im in imgList.whereType<Map<String, dynamic>>()) {
+      String? picked;
+      final infoList = im['infoList'] as List<dynamic>? ?? [];
+      for (final scene in const ['WB_DFT', 'WB_PRV']) {
+        for (final info in infoList.whereType<Map<String, dynamic>>()) {
+          if (info['imageScene'] == scene) {
+            picked = _normHttps(info['url']?.toString());
+            if (picked != null) break;
+          }
+        }
+        if (picked != null) break;
+      }
+      picked ??= _normHttps((im['urlDefault'] ?? im['url'] ?? im['urlPre'])?.toString());
+
+      String? liveUrl;
+      final imStream = im['stream'] as Map<String, dynamic>? ?? {};
+      for (final codec in const ['h264', 'h265']) {
+        final sList = imStream[codec] as List<dynamic>? ?? [];
+        for (final s in sList.whereType<Map<String, dynamic>>()) {
+          liveUrl = _normHttps(s['masterUrl']?.toString());
+          if (liveUrl != null) break;
+        }
+        if (liveUrl != null) break;
+      }
+
+      if (picked != null) {
+        idx++;
+        if (variants.isEmpty) {
+          gallery.add(GalleryItem(
+            index: idx,
+            previewUrl: picked,
+            downloadUrl: picked,
+            liveVideoUrl: liveUrl,
+          ));
+        }
+        cover ??= picked;
+      }
+    }
+
     if (variants.isEmpty && gallery.isEmpty) {
-      throw Exception('未提取到小红书媒体资源');
+      throw Exception('未提取到小红书无水印资源');
     }
 
     return ExtractedMedia(
       taskId: 'off_xhs_$noteId',
       platform: 'xiaohongshu',
-      platformLabel: '小红书 · 离线直连',
+      platformLabel: '小红书 · 手机直连',
       sourceUrl: url,
       resolvedUrl: resolved,
-      title: title,
+      title: title.length > 80 ? title.substring(0, 80) : title,
       author: author,
       coverUrl: cover,
       mediaKind: variants.isNotEmpty ? 'video' : 'gallery',
@@ -395,7 +699,7 @@ class OfflineExtractor {
       gallery: gallery,
       extractorEngine: 'offline_dart_xhs',
       directHeaders: const {
-        'User-Agent': _mobileUa,
+        'User-Agent': _desktopUa,
         'Referer': 'https://www.xiaohongshu.com/',
       },
     );
@@ -434,7 +738,7 @@ class OfflineExtractor {
         depth--;
         if (depth == 0) {
           var raw = html.substring(start, pos + 1);
-          raw = raw.replaceAll(RegExp(r'\bundefined\b'), 'null');
+          raw = raw.replaceAll(RegExp(r'(?<=[:\[,])\s*undefined\b'), ' null');
           try {
             return jsonDecode(raw) as Map<String, dynamic>;
           } catch (_) {
@@ -545,7 +849,7 @@ class OfflineExtractor {
     return ExtractedMedia(
       taskId: 'off_ks_$photoId',
       platform: 'kuaishou',
-      platformLabel: '快手 · 离线直连',
+      platformLabel: '快手 · 手机直连',
       sourceUrl: sourceUrl,
       resolvedUrl: resolvedUrl,
       title: title.length > 80 ? title.substring(0, 80) : title,
@@ -563,32 +867,42 @@ class OfflineExtractor {
     );
   }
 
-  static Future<ExtractedMedia> _extractKuaishouOffline(String url) async {
-    final resp = await http.get(
-      Uri.parse(url),
-      headers: {
-        'User-Agent': _mobileUa,
+  static Future<ExtractedMedia> _extractKuaishouOffline(
+    String url, {
+    String? cookie,
+  }) async {
+    for (final ua in const [_desktopUa, _mobileUa]) {
+      final hdrs = <String, String>{
+        'User-Agent': ua,
         'Accept-Language': 'zh-CN,zh;q=0.9',
-      },
-    ).timeout(const Duration(seconds: 15));
-    final resolved = resp.request?.url.toString() ?? url;
-    final html = utf8.decode(resp.bodyBytes, allowMalformed: true);
-    final parsed = parseKuaishouHtml(html, url, resolved);
-    if (parsed == null) {
-      throw Exception('快手页面触发滑块风控，建议连接已同步 Cookie 的服务端');
+        if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
+      };
+      try {
+        final (resolved, html, _) =
+            await _fetchHtmlFollowRedirects(url, headers: hdrs);
+        final parsed = parseKuaishouHtml(html, url, resolved);
+        if (parsed != null) return parsed;
+      } catch (_) {}
     }
-    return parsed;
+    throw Exception('快手页面触发滑块验证，请在右上角设置中填入快手 Cookie 后重试');
   }
 
-  static Future<ExtractedMedia> _extractWeiboOffline(String url) async {
+  static Future<ExtractedMedia> _extractWeiboOffline(
+    String url, {
+    String? cookie,
+  }) async {
     var resolved = url;
     final idRe = RegExp(r'(?:detail|status)/(\d+)|weibo\.com/\d+/([A-Za-z0-9]+)');
     var idMatch = idRe.firstMatch(resolved);
     if (idMatch == null) {
-      final r = await http
-          .get(Uri.parse(url), headers: {'User-Agent': _mobileUa})
-          .timeout(const Duration(seconds: 10));
-      resolved = r.request?.url.toString() ?? url;
+      final (fin, _, _) = await _fetchHtmlFollowRedirects(
+        url,
+        headers: {
+          'User-Agent': _mobileUa,
+          if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
+        },
+      );
+      resolved = fin;
       idMatch = idRe.firstMatch(resolved);
     }
     final id = idMatch?.group(1) ?? idMatch?.group(2);
@@ -600,31 +914,57 @@ class OfflineExtractor {
         'User-Agent': _mobileUa,
         'Referer': 'https://m.weibo.cn/detail/$id',
         'Accept': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
       },
     ).timeout(const Duration(seconds: 12));
     final body = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
     final data = body['data'] as Map<String, dynamic>?;
-    if (data == null) throw Exception('微博接口未返回作品信息');
+    if (data == null) throw Exception('微博接口未返回作品信息（可在设置中填入微博 Cookie）');
 
     final pageInfo = data['page_info'] as Map<String, dynamic>? ?? {};
     final mediaInfo = pageInfo['media_info'] as Map<String, dynamic>? ?? {};
-    final streamUrl = (mediaInfo['mp4_720p_mp4'] ??
-            mediaInfo['mp4_hd_mp4'] ??
-            mediaInfo['stream_url_hd'] ??
-            mediaInfo['stream_url'] ??
-            '')
-        .toString();
-
     final variants = <MediaVariant>[];
-    if (streamUrl.startsWith('http')) {
-      variants.add(MediaVariant(
-        id: 'off_wb_1',
-        label: '高清 MP4',
-        format: 'mp4',
-        quality: 'HD',
-        isAudioOnly: false,
-        downloadUrl: streamUrl,
-      ));
+    final seenUrls = <String>{};
+
+    // Multi-bitrate playback_list first (up to 1080P/4K)
+    final pbList = mediaInfo['playback_list'] as List<dynamic>? ?? [];
+    for (final entry in pbList.whereType<Map<String, dynamic>>()) {
+      final playInfo = entry['play_info'] as Map<String, dynamic>? ?? {};
+      final u = (playInfo['url'] ?? '').toString();
+      if (u.startsWith('http') && seenUrls.add(u)) {
+        final qDesc = (playInfo['quality_desc'] ?? playInfo['label'] ?? 'HD').toString();
+        final h = playInfo['height'] is int ? playInfo['height'] as int : null;
+        variants.add(MediaVariant(
+          id: 'off_wb_${variants.length + 1}',
+          label: '$qDesc MP4',
+          format: 'mp4',
+          quality: h != null ? '${h}p' : qDesc,
+          height: h,
+          isAudioOnly: false,
+          downloadUrl: u,
+        ));
+      }
+    }
+
+    for (final entry in const [
+      ('1080p', 'mp4_1080p_mp4'),
+      ('720p', 'mp4_720p_mp4'),
+      ('HD', 'mp4_hd_mp4'),
+      ('HD', 'stream_url_hd'),
+      ('SD', 'stream_url'),
+    ]) {
+      final u = (mediaInfo[entry.$2] ?? '').toString();
+      if (u.startsWith('http') && seenUrls.add(u)) {
+        variants.add(MediaVariant(
+          id: 'off_wb_${variants.length + 1}',
+          label: '${entry.$1} MP4',
+          format: 'mp4',
+          quality: entry.$1,
+          isAudioOnly: false,
+          downloadUrl: u,
+        ));
+      }
     }
 
     final gallery = <GalleryItem>[];
@@ -634,12 +974,14 @@ class OfflineExtractor {
       final large = (p['large'] as Map<String, dynamic>?)?['url']?.toString();
       final thumb = p['url']?.toString() ?? large;
       final dl = large ?? thumb;
+      final liveVid = p['videoSrc']?.toString();
       if (dl != null && dl.startsWith('http')) {
         pIdx++;
         gallery.add(GalleryItem(
           index: pIdx,
           previewUrl: thumb ?? dl,
           downloadUrl: dl,
+          liveVideoUrl: (liveVid != null && liveVid.startsWith('http')) ? liveVid : null,
         ));
       }
     }
@@ -650,17 +992,19 @@ class OfflineExtractor {
 
     final user = data['user'] as Map<String, dynamic>? ?? {};
     final rawTitle =
-        (data['text'] ?? '微博作品').toString().replaceAll(RegExp(r'<[^>]+>'), '');
+        (data['text'] ?? '微博作品').toString().replaceAll(RegExp(r'<[^>]+>'), '').trim();
     final cover = (pageInfo['page_pic'] as Map<String, dynamic>?)?['url']
             ?.toString() ??
         (gallery.isNotEmpty ? gallery.first.previewUrl : null);
     return ExtractedMedia(
       taskId: 'off_wb_$id',
       platform: 'weibo',
-      platformLabel: '微博 · 离线直连',
+      platformLabel: '微博 · 手机直连',
       sourceUrl: url,
       resolvedUrl: resolved,
-      title: rawTitle.length > 70 ? rawTitle.substring(0, 70) : rawTitle,
+      title: rawTitle.isEmpty
+          ? '微博作品_$id'
+          : (rawTitle.length > 70 ? rawTitle.substring(0, 70) : rawTitle),
       author: (user['screen_name'] ?? '微博用户').toString(),
       coverUrl: cover,
       mediaKind: variants.isNotEmpty ? 'video' : 'gallery',
@@ -669,6 +1013,108 @@ class OfflineExtractor {
       gallery: gallery,
       extractorEngine: 'offline_dart_weibo',
       directHeaders: const {'User-Agent': _mobileUa, 'Referer': 'https://m.weibo.cn/'},
+    );
+  }
+
+  static Future<ExtractedMedia> _extractBilibiliOffline(
+    String url, {
+    String? cookie,
+  }) async {
+    var resolved = url;
+    final bvRe = RegExp(r'(BV[0-9A-Za-z]{10})');
+    var bvMatch = bvRe.firstMatch(resolved);
+    if (bvMatch == null) {
+      final (fin, _, _) = await _fetchHtmlFollowRedirects(
+        url,
+        headers: const {'User-Agent': _mobileUa},
+      );
+      resolved = fin;
+      bvMatch = bvRe.firstMatch(resolved);
+    }
+    final bvid = bvMatch?.group(1);
+    if (bvid == null) {
+      throw Exception('未能从 B站链接中识别出 BV 号');
+    }
+
+    final pageParam = int.tryParse(Uri.tryParse(resolved)?.queryParameters['p'] ?? '1') ?? 1;
+    final hdrs = <String, String>{
+      'User-Agent': _desktopUa,
+      'Referer': 'https://www.bilibili.com/video/$bvid',
+      if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
+    };
+
+    final viewResp = await http
+        .get(Uri.parse('https://api.bilibili.com/x/web-interface/view?bvid=$bvid'),
+            headers: hdrs)
+        .timeout(const Duration(seconds: 12));
+    final viewJson = jsonDecode(utf8.decode(viewResp.bodyBytes)) as Map<String, dynamic>;
+    final vData = viewJson['data'] as Map<String, dynamic>?;
+    if (vData == null) {
+      throw Exception('B站视频信息获取失败: ${viewJson['message'] ?? viewResp.statusCode}');
+    }
+
+    final pages = (vData['pages'] as List<dynamic>? ?? [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    var cid = vData['cid'];
+    if (pages.isNotEmpty) {
+      final idx = (pageParam - 1).clamp(0, pages.length - 1);
+      cid = pages[idx]['cid'] ?? cid;
+    }
+
+    final playResp = await http
+        .get(
+          Uri.parse(
+              'https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80&platform=html5&high_quality=1'),
+          headers: hdrs,
+        )
+        .timeout(const Duration(seconds: 12));
+    final playJson = jsonDecode(utf8.decode(playResp.bodyBytes)) as Map<String, dynamic>;
+    final pData = playJson['data'] as Map<String, dynamic>?;
+    final durlList = (pData?['durl'] as List<dynamic>? ?? [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    if (durlList.isEmpty || !(durlList.first['url']?.toString().startsWith('http') ?? false)) {
+      throw Exception('未能获取 B站 MP4 直链');
+    }
+
+    final mp4Url = durlList.first['url'].toString();
+    final fsize = durlList.first['size'] is int ? durlList.first['size'] as int : null;
+    final title = (vData['title'] ?? 'Bilibili_$bvid').toString();
+    final owner = (vData['owner'] as Map<String, dynamic>? ?? {});
+    final author = (owner['name'] ?? 'B站 UP主').toString();
+    final cover = _normHttps(vData['pic']?.toString());
+    final dur = vData['duration'] is num ? (vData['duration'] as num).toDouble() : null;
+
+    return ExtractedMedia(
+      taskId: 'off_bili_${bvid}_$pageParam',
+      platform: 'universal',
+      platformLabel: 'Bilibili · 手机直连',
+      sourceUrl: url,
+      resolvedUrl: 'https://www.bilibili.com/video/$bvid',
+      title: title,
+      author: author,
+      coverUrl: cover,
+      durationSeconds: dur,
+      mediaKind: 'video',
+      variants: [
+        MediaVariant(
+          id: 'off_bili_mp4',
+          label: '高清 MP4 直链',
+          format: 'mp4',
+          quality: 'HD',
+          filesize: fsize,
+          isAudioOnly: false,
+          downloadUrl: mp4Url,
+        ),
+      ],
+      subtitles: const [],
+      gallery: const [],
+      extractorEngine: 'offline_dart_bilibili',
+      directHeaders: {
+        'User-Agent': _desktopUa,
+        'Referer': 'https://www.bilibili.com/video/$bvid',
+      },
     );
   }
 
