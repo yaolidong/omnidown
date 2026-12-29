@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>OmniDown v3.3 — 全平台无水印视频、音频与图文下载器</title>
-  <meta name="description" content="极简高级质感的全平台无水印媒体下载器，支持 X、抖音、小红书、B站、快手、微博无水印提取、时间段裁剪、真 GIF、无损音频与 Aria2 加速。" />
+  <title>OmniDown v3.4 — 全平台无水印视频、音频与图文下载器</title>
+  <meta name="description" content="极简纯粹的全平台无水印媒体下载器，支持抖音、小红书、B站、快手、微博、X 无水印提取、时间段裁剪、真 GIF、无损音频与 Aria2 加速。" />
   <meta name="theme-color" content="#0c0d10" />
   <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
   <link rel="icon" type="image/png" href="/icons/favicon.png" />
@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=3.4" />
 </head>
 <body>
   <!-- Full-window Drag & Drop Overlay -->
@@ -24,8 +24,8 @@
         <polyline points="7 10 12 15 17 10" />
         <line x1="12" y1="15" x2="12" y2="3" />
       </svg>
-      <p class="drop-title">松开鼠标，立即识别并加入下载队列</p>
-      <p class="drop-sub">支持拖拽 X、抖音、小红书、B站、快手、微博、博主主页或包含口令的任意文本</p>
+      <p class="drop-title">松开鼠标，立即加入下载队列</p>
+      <p class="drop-sub">支持拖拽任意媒体链接、博主主页或包含分享口令的文本</p>
     </div>
   </div>
 
@@ -35,18 +35,9 @@
       <div class="brand-group">
         <img src="/icons/favicon.svg" alt="OmniDown Logo" class="brand-logo" />
         <div class="brand-text">
-          <span class="brand-name">OmniDown <small class="ver-pill">v3.3</small></span>
-          <span class="brand-meta" id="engine-status">正在连接解析引擎…</span>
+          <span class="brand-name">OmniDown <small class="ver-pill">v3.4</small></span>
+          <span class="brand-meta" id="engine-status">正在连接引擎…</span>
         </div>
-      </div>
-
-      <div class="platform-strip" aria-label="支持平台">
-        <span class="plat-chip">抖音</span>
-        <span class="plat-chip">小红书</span>
-        <span class="plat-chip">B站</span>
-        <span class="plat-chip">快手</span>
-        <span class="plat-chip">微博</span>
-        <span class="plat-chip">X</span>
       </div>
 
       <nav class="topbar-actions" aria-label="工具操作">
@@ -64,7 +55,7 @@
             <circle cx="12" cy="12" r="3" />
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
-          <span>偏好与引擎</span>
+          <span>偏好设置</span>
         </button>
 
         <button id="btn-open-cookies" type="button" class="tool-btn">
@@ -96,19 +87,16 @@
   </header>
 
   <main class="workspace">
-    <!-- Smart Omnibox Section -->
+    <!-- Focused Utility Omnibox Composer -->
     <section class="omnibox-section" aria-label="链接输入区">
-      <div class="hero-copy">
-        <h1>粘贴即下，纯粹无痕</h1>
-        <p class="hero-sub">支持抖音、小红书、B站、快手、微博、X 无水印原片与实况提取，内置主页增量追更、时间段裁剪、真 GIF 与无损音频工坊。</p>
-      </div>
+      <h1 class="sr-only">OmniDown 全平台无水印媒体下载工作台</h1>
 
       <form id="extract-form" class="omnibox-card">
         <div class="omnibox-input-wrap">
           <textarea
             id="url-input"
             rows="2"
-            placeholder="粘贴视频链接、抖音/小红书/B站/快手/微博分享口令、博主主页或多行批量链接…"
+            placeholder="粘贴分享口令、媒体链接、博主主页或多行批量地址…"
             aria-label="视频链接或分享口令"
             autocomplete="off"
             spellcheck="false"
@@ -122,7 +110,7 @@
                 <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
                 <rect x="8" y="2" width="8" height="4" rx="1" />
               </svg>
-              <span>粘贴剪贴板</span>
+              <span>粘贴</span>
             </button>
             <button id="btn-playlist" type="button" class="ghost-btn" title="识别播放列表、多P合集、多视频推文或博主主页并支持跳过已下载作品">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -135,7 +123,7 @@
               </svg>
               <span>列表 / 主页追更</span>
             </button>
-            <button id="btn-uge" type="button" class="ghost-btn" title="对标 Downie UGE：无头浏览器渲染任意冷门视频页并嗅探 mp4/m3u8 媒体流">
+            <button id="btn-uge" type="button" class="ghost-btn" title="无头浏览器渲染冷门视频页并嗅探 mp4/m3u8 媒体流">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="8" />
                 <line x1="21" y1="21" x2="16.65" y2="16.65" />
@@ -189,7 +177,7 @@
             </svg>
           </div>
           <p class="empty-title">等待链接输入</p>
-          <p class="empty-desc">复制任意抖音、小红书、B站、快手、微博、X 或博主主页链接，按 <kbd>Cmd/Ctrl</kbd> + <kbd>V</kbd> 粘贴或拖入窗口即可开始。</p>
+          <p class="empty-desc">按 <kbd>Cmd/Ctrl</kbd> + <kbd>V</kbd> 粘贴口令或链接，也可直接将网页地址拖入窗口。</p>
         </div>
       </div>
     </section>
@@ -232,7 +220,7 @@
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h3 id="modal-clients-title">全平台客户端与浏览器扩展 (v3.3)</h3>
+          <h3 id="modal-clients-title">全平台客户端与浏览器扩展 (v3.4)</h3>
           <p class="modal-sub">支持 Chrome/Edge 扩展、Android/小米澎湃极简独立直连版、macOS/Windows 零依赖桌面端</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-clients" aria-label="关闭窗口">✕</button>
@@ -248,8 +236,8 @@
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h3 id="modal-prefs-title">下载偏好、引擎热更新与访问安全</h3>
-          <p class="modal-sub">自定义命名规则、并发与 Aria2 加速、yt-dlp 在线热更新及公网访问密钥</p>
+          <h3 id="modal-prefs-title">偏好设置与解析内核</h3>
+          <p class="modal-sub">文件命名规则、并发与分流阈值、内核在线热更新与访问密钥</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-prefs" aria-label="关闭窗口">✕</button>
       </div>
@@ -267,15 +255,15 @@
             <button type="button" class="ghost-btn" data-tpl="[{platform}] {author} - {title} ({quality})">[{platform}] {author} - {title} ({quality})</button>
             <button type="button" class="ghost-btn" data-tpl="{date}_{author}_{title}">{date}_{author}_{title}</button>
           </div>
-          <div id="naming-preview" class="client-meta" style="margin-top:8px;">预览：小木同学_TRAE宝跨年成长动画.mp4</div>
+          <div id="naming-preview" class="client-meta naming-preview">预览：小木同学_跨年成长动画.mp4</div>
         </div>
 
         <div class="cookie-item">
           <div class="cookie-head">
             <strong>同时下载并发上限 & 大文件分流阈值</strong>
-            <span class="cookie-status">Aria2 多线程分块加速默认对后台任务开启</span>
+            <span class="cookie-status">Aria2 多线程分块加速默认开启</span>
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+          <div class="pref-inline-row">
             <div class="segmented" id="concurrency-group">
               <button type="button" class="seg-btn" data-conc="1">1 个</button>
               <button type="button" class="seg-btn active" data-conc="2">2 个</button>
@@ -292,29 +280,28 @@
 
         <div class="cookie-item">
           <div class="cookie-head">
-            <strong>解析内核热更新 & SQLite 增量账本</strong>
+            <strong>解析内核热更新 & 去重账本</strong>
             <span id="engine-detail-meta" class="cookie-status">正在读取内核状态…</span>
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;">
-            <button id="btn-hot-update-ytdlp" type="button" class="secondary-btn">⚡ 在线热更新 yt-dlp 内核</button>
-            <button id="btn-clear-archive" type="button" class="ghost-btn">清空已下载去重账本</button>
-            <button id="btn-cleanup-cache" type="button" class="ghost-btn">清理临时转码缓存</button>
+          <div class="pref-actions-row">
+            <button id="btn-hot-update-ytdlp" type="button" class="secondary-btn">在线热更新 yt-dlp 内核</button>
+            <button id="btn-clear-archive" type="button" class="ghost-btn">清空去重账本</button>
+            <button id="btn-cleanup-cache" type="button" class="ghost-btn">清理临时缓存</button>
           </div>
         </div>
 
         <div class="cookie-item">
           <div class="cookie-head">
             <strong>服务端访问密钥 (API Key，可选)</strong>
-            <span class="cookie-status">仅当服务端设置了 OMNIDOWN_API_KEY 环境变量时需要填写</span>
+            <span class="cookie-status">仅当服务端配置了 OMNIDOWN_API_KEY 时需要填写</span>
           </div>
           <div class="cookie-input-row">
             <input id="input-api-key" type="password" placeholder="本地默认免密；公网/NAS 部署请输入访问密钥" />
           </div>
         </div>
-
-        <div style="display:flex;justify-content:flex-end;">
-          <button id="btn-save-prefs" type="button" class="primary-btn">保存偏好设置</button>
-        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-save-prefs" type="button" class="primary-btn">保存偏好设置</button>
       </div>
     </div>
   </div>
@@ -324,25 +311,25 @@
     <div class="modal-panel">
       <div class="modal-header">
         <div>
-          <h3 id="modal-playlist-title">选择要下载的分集 / 博主主页作品</h3>
-          <p id="modal-playlist-sub" class="modal-sub">支持一键跳过 SQLite 账本中已下载过的历史作品</p>
+          <h3 id="modal-playlist-title">选择要下载的分集 / 主页作品</h3>
+          <p id="modal-playlist-sub" class="modal-sub">支持一键跳过已下载过的历史作品</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-playlist" aria-label="关闭窗口">✕</button>
       </div>
       <div class="modal-body">
         <div class="playlist-toolbar">
-          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <div class="pref-actions-row">
             <button id="btn-pl-all" type="button" class="ghost-btn">全选</button>
             <button id="btn-pl-invert" type="button" class="ghost-btn">反选</button>
-            <button id="btn-pl-skip-done" type="button" class="ghost-btn">仅选未下载 (增量追更)</button>
+            <button id="btn-pl-skip-done" type="button" class="ghost-btn">仅选未下载</button>
           </div>
           <span id="pl-selected-count" class="cookie-status">已选 0 项</span>
         </div>
         <div id="playlist-entries" class="playlist-entries"></div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button type="button" class="ghost-btn" data-close="modal-playlist">取消</button>
-          <button id="btn-pl-confirm" type="button" class="primary-btn">批量加入队列</button>
-        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="ghost-btn" data-close="modal-playlist">取消</button>
+        <button id="btn-pl-confirm" type="button" class="primary-btn">批量加入队列</button>
       </div>
     </div>
   </div>
@@ -364,6 +351,6 @@
   <!-- Toast Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=3.4"></script>
 </body>
 </html>

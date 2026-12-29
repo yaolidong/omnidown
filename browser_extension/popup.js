@@ -1,4 +1,4 @@
-/* OmniDown Browser Extension Popup Controller (v3.1) */
+/* OmniDown Browser Extension Popup Controller (v3.4) */
 (() => {
   const DEFAULT_SERVER = "http://localhost:8080";
   const statusLine = document.getElementById("status-line");
@@ -6,8 +6,12 @@
   const tabUrlEl = document.getElementById("tab-url");
   const chkAutoCookie = document.getElementById("chk-auto-cookie");
   const btnSend = document.getElementById("btn-send");
+  const btnSendLabel = document.getElementById("btn-send-label");
   const btnSniff = document.getElementById("btn-sniff");
   const btnOpenPanel = document.getElementById("btn-open-panel");
+  const btnExtTheme = document.getElementById("btn-ext-theme");
+  const extIconSun = document.getElementById("ext-icon-sun");
+  const extIconMoon = document.getElementById("ext-icon-moon");
   const resultBox = document.getElementById("result-box");
   const inputServer = document.getElementById("input-server");
   const inputApiKey = document.getElementById("input-api-key");
@@ -16,6 +20,7 @@
   let activeTab = null;
   let serverUrl = DEFAULT_SERVER;
   let apiKey = "";
+  let currentTheme = "dark";
 
   function esc(s) {
     return String(s || "")
@@ -23,6 +28,23 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function resolveInitialTheme(saved) {
+    if (saved === "light" || saved === "dark") return saved;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
+  }
+
+  function applyExtTheme(theme, persist = false) {
+    currentTheme = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", currentTheme);
+    if (extIconSun) extIconSun.hidden = currentTheme === "light";
+    if (extIconMoon) extIconMoon.hidden = currentTheme === "dark";
+    if (persist) {
+      chrome.storage.local.set({ extTheme: currentTheme });
+    }
   }
 
   function buildAuthDownloadUrl(pathOrUrl) {
@@ -43,44 +65,81 @@
       const r = await fetch(`${serverUrl}/api/v1/health`, { headers: hdrs });
       const d = await r.json();
       const lockNote = d.auth_required ? (apiKey ? " · 已填密钥" : " · 需填密钥") : "";
-      statusLine.textContent = `已连接 · v${d.version}${lockNote}`;
+      statusLine.textContent = `引擎已连接 · v${d.version}${lockNote}`;
       statusLine.className = d.auth_required && !apiKey ? "status err" : "status ok";
     } catch (_) {
-      statusLine.textContent = "未连接后端，请检查地址";
+      statusLine.textContent = "未连接服务端，请检查下方地址";
       statusLine.className = "status err";
     }
   }
 
   function renderExtractedItem(item, cookieAttached) {
     resultBox.hidden = false;
-    const links = [];
-    (item.variants || []).forEach((v, idx) => {
-      links.push(
-        `<a class="dl-link${idx === 0 ? " primary" : ""}" href="${esc(buildAuthDownloadUrl(v.download_url))}" target="_blank">↓ ${esc(v.label)}</a>`
-      );
+    const choices = [];
+    if (item.media_kind === "gallery" && item.zip_download_url) {
+      choices.push({
+        label: "打包图集 ZIP",
+        shortLabel: "打包下载 ZIP",
+        url: buildAuthDownloadUrl(item.zip_download_url),
+      });
+    }
+    (item.variants || []).forEach((v) => {
+      choices.push({
+        label: v.label,
+        shortLabel: `下载 ${v.label}`,
+        url: buildAuthDownloadUrl(v.download_url),
+      });
     });
-    if (item.audio_extract_url) {
-      links.push(
-        `<a class="dl-link" href="${esc(buildAuthDownloadUrl(item.audio_extract_url))}" target="_blank">♪ MP3</a>`
+    if (item.audio_extract_url && !(item.variants || []).some((v) => v.format === "mp3")) {
+      choices.push({
+        label: "提取 MP3 音频",
+        shortLabel: "提取 MP3",
+        url: buildAuthDownloadUrl(item.audio_extract_url),
+      });
+    }
+    if (item.media_kind !== "gallery" && item.zip_download_url) {
+      choices.push({
+        label: "打包图集 ZIP",
+        shortLabel: "打包 ZIP",
+        url: buildAuthDownloadUrl(item.zip_download_url),
+      });
+    }
+
+    const controls = [];
+    if (choices.length > 0) {
+      controls.push(
+        `<a id="ext-primary-dl" class="dl-link primary" href="${esc(choices[0].url)}" target="_blank">${esc(choices[0].shortLabel)}</a>`
       );
     }
-    if (item.zip_download_url) {
-      links.push(
-        `<a class="dl-link primary" href="${esc(buildAuthDownloadUrl(item.zip_download_url))}" target="_blank">打包 ZIP</a>`
-      );
+    if (choices.length > 1) {
+      const opts = choices
+        .map((c, idx) => `<option value="${idx}">${esc(c.label)}</option>`)
+        .join("");
+      controls.push(`<select id="ext-format-select" class="ext-format-select" aria-label="选择规格">${opts}</select>`);
     }
-    (item.subtitles || []).slice(0, 3).forEach((sub) => {
-      links.push(
-        `<a class="dl-link" href="${esc(buildAuthDownloadUrl(sub.download_url))}" target="_blank">CC ${esc(sub.label)}</a>`
+    (item.subtitles || []).slice(0, 2).forEach((sub) => {
+      controls.push(
+        `<a class="dl-link" href="${esc(buildAuthDownloadUrl(sub.download_url))}" target="_blank">字幕 ${esc(sub.label)}</a>`
       );
     });
+
     resultBox.innerHTML = `
       <div class="res-title">${esc(item.title)}</div>
-      <div style="font-size:11px;color:#9aa1ad;margin-bottom:7px;">
-        ${esc(item.platform_label)} · ${esc(item.author)}${cookieAttached ? " · 已自动附带登录 Cookie" : ""}
+      <div class="res-meta">
+        ${esc(item.platform_label)} · ${esc(item.author)}${cookieAttached ? " · 已同步登录态" : ""}
       </div>
-      <div class="variant-list">${links.join("")}</div>
+      <div class="variant-list">${controls.join("")}</div>
     `;
+
+    const sel = document.getElementById("ext-format-select");
+    const primaryDl = document.getElementById("ext-primary-dl");
+    if (sel && primaryDl) {
+      sel.addEventListener("change", () => {
+        const picked = choices[Number(sel.value)] || choices[0];
+        primaryDl.href = picked.url;
+        primaryDl.textContent = picked.shortLabel;
+      });
+    }
   }
 
   // Injected function executed inside active tab for UGE live media sniffing
@@ -122,7 +181,10 @@
       serverUrl: DEFAULT_SERVER,
       apiKey: "",
       autoCookie: true,
+      extTheme: "",
     });
+    applyExtTheme(resolveInitialTheme(prefs.extTheme), false);
+
     serverUrl = String(prefs.serverUrl || DEFAULT_SERVER).replace(/\/+$/, "");
     apiKey = String(prefs.apiKey || "").trim();
     inputServer.value = serverUrl;
@@ -141,6 +203,12 @@
     }
 
     await checkServer();
+  }
+
+  if (btnExtTheme) {
+    btnExtTheme.addEventListener("click", () => {
+      applyExtTheme(currentTheme === "dark" ? "light" : "dark", true);
+    });
   }
 
   chkAutoCookie.addEventListener("change", () => {
@@ -163,17 +231,17 @@
   btnSend.addEventListener("click", () => {
     if (!activeTab || !activeTab.url) return;
     btnSend.disabled = true;
-    btnSend.textContent = "解析中…";
+    if (btnSendLabel) btnSendLabel.textContent = "解析中…";
     resultBox.hidden = true;
 
     chrome.runtime.sendMessage(
       { type: "OMNIDOWN_EXTRACT_URL", url: activeTab.url },
       (res) => {
         btnSend.disabled = false;
-        btnSend.textContent = "↓ 一键解析当前页";
+        if (btnSendLabel) btnSendLabel.textContent = "一键解析当前页";
         if (!res || !res.ok) {
           resultBox.hidden = false;
-          resultBox.innerHTML = `<div style="color:#d94f4f;">解析失败：${esc((res && res.error) || "未知错误")}（可点击右侧「UGE 嗅探流」直接抓取播放流）</div>`;
+          resultBox.innerHTML = `<div class="res-error">解析失败：${esc((res && res.error) || "未知错误")}（可点击右侧「UGE 嗅探流」直接抓取播放流）</div>`;
           return;
         }
         const items = (res.data && res.data.items) || [];
@@ -182,7 +250,7 @@
           renderExtractedItem(items[0], res.cookieAttached);
         } else if (errors.length > 0) {
           resultBox.hidden = false;
-          resultBox.innerHTML = `<div style="color:#d94f4f;">${esc(errors[0].error)}</div>`;
+          resultBox.innerHTML = `<div class="res-error">${esc(errors[0].error)}</div>`;
         }
       }
     );
@@ -223,7 +291,7 @@
       renderExtractedItem(media, chkAutoCookie.checked);
     } catch (err) {
       resultBox.hidden = false;
-      resultBox.innerHTML = `<div style="color:#d94f4f;">UGE 嗅探提示：${esc(err.message)}</div>`;
+      resultBox.innerHTML = `<div class="res-error">UGE 嗅探提示：${esc(err.message)}</div>`;
     } finally {
       btnSniff.disabled = false;
       btnSniff.textContent = "UGE 嗅探流";

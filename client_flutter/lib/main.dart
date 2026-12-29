@@ -123,6 +123,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   final List<_QueueEntry> _queue = [];
   final Map<String, DownloadCancelToken> _activeTokens = {};
+  final Map<String, int> _selectedVariantIdx = {};
   final List<_QueuedDownloadTask> _waitQueue = [];
   int _runningDownloads = 0;
 
@@ -349,7 +350,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         _healthOk = true;
-        _healthStatus = '直连引擎就绪 · 六大平台免电脑';
+        _healthStatus = '独立直连已就绪';
       });
       return;
     }
@@ -359,13 +360,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '服务端 v${info['version'] ?? '3.3'} · yt-dlp ${info['yt_dlp_version'] ?? ''}${_sidecar.isRunning ? ' · 内置' : ''}';
+            '服务端 v${info['version'] ?? '3.4'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _healthOk = _isAndroid;
-        _healthStatus = _isAndroid ? '独立直连兜底已就绪' : '离线直连引擎已就绪';
+        _healthStatus = _isAndroid ? '独立直连兜底就绪' : '离线直连就绪';
       });
     }
   }
@@ -1072,7 +1073,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             border: Border.all(color: p.hairline),
                           ),
                           child: Text(
-                            'v3.3',
+                            'v3.4',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -2046,8 +2047,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         isDense: true,
                                         contentPadding: EdgeInsets.zero,
                                         border: InputBorder.none,
-                                        hintText:
-                                            '粘贴抖音、小红书、B站、快手、微博、X 分享口令或链接（支持多行）…',
+                                        hintText: '粘贴分享口令或媒体链接（支持多行批量）…',
                                         hintStyle: TextStyle(
                                           fontSize: 13,
                                           height: 1.45,
@@ -2102,30 +2102,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         }
                                       },
                                     ),
-                                    OmniMicroPillButton(
-                                      palette: p,
-                                      icon: Icons.playlist_play_rounded,
-                                      label: '列表/多P',
-                                      onTap: _isExtracting
-                                          ? null
-                                          : _openPlaylistInspector,
-                                    ),
-                                    OmniMicroPillButton(
-                                      palette: p,
-                                      icon: Icons.radar_rounded,
-                                      label: 'UGE 嗅探',
-                                      onTap: _isExtracting
-                                          ? null
-                                          : () => _runUgeSniff(),
-                                    ),
-                                    OmniMicroPillButton(
-                                      palette: p,
-                                      label: '示例',
-                                      onTap: () {
-                                        _inputCtrl.text =
-                                            'https://x.com/CTVJLaidlaw/status/1600649710662213632';
-                                      },
-                                    ),
+                                    if (!_api.isStandaloneMode) ...[
+                                      OmniMicroPillButton(
+                                        palette: p,
+                                        icon: Icons.playlist_play_rounded,
+                                        label: '列表/多P',
+                                        onTap: _isExtracting
+                                            ? null
+                                            : _openPlaylistInspector,
+                                      ),
+                                      OmniMicroPillButton(
+                                        palette: p,
+                                        icon: Icons.radar_rounded,
+                                        label: 'UGE 嗅探',
+                                        onTap: _isExtracting
+                                            ? null
+                                            : () => _runUgeSniff(),
+                                      ),
+                                    ],
+                                    if (_queue.isEmpty)
+                                      OmniMicroPillButton(
+                                        palette: p,
+                                        label: '示例',
+                                        onTap: () {
+                                          _inputCtrl.text =
+                                              'https://x.com/CTVJLaidlaw/status/1600649710662213632';
+                                        },
+                                      ),
                                   ],
                                 ),
                                 Material(
@@ -2266,18 +2269,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       if (_queue.isEmpty)
                         Container(
                           padding: const EdgeInsets.symmetric(
-                              vertical: 46, horizontal: 24),
+                              vertical: 52, horizontal: 28),
                           decoration: BoxDecoration(
-                            color: p.surface.withValues(alpha: p.isDark ? 0.6 : 0.8),
+                            color: p.surface.withValues(alpha: p.isDark ? 0.55 : 0.78),
                             borderRadius: BorderRadius.circular(20),
                             border: Border.all(color: p.hairline),
                           ),
                           child: Column(
                             children: [
-                              const OmniBrandMark(size: 50, subtle: true),
+                              const OmniBrandMark(size: 48, subtle: true),
                               const SizedBox(height: 14),
                               Text(
-                                '等待链接或系统分享',
+                                '等待分享或粘贴链接',
                                 style: TextStyle(
                                   fontSize: 14.5,
                                   fontWeight: FontWeight.w600,
@@ -2288,49 +2291,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               const SizedBox(height: 6),
                               Text(
                                 _isDesktop
-                                    ? '将任意视频链接拖入窗口，或按粘贴键直接提取无水印原片'
-                                    : '在抖音、小红书、B站、快手、微博或 X 点击「分享 → OmniDown」秒存相册',
+                                    ? '拖入任意媒体链接，或粘贴口令直接提取无水印原片'
+                                    : '在社交 App 点击「分享 → OmniDown」，或粘贴口令直存系统相册',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   fontSize: 12.5,
-                                  height: 1.45,
+                                  height: 1.48,
                                   color: p.textSecondary,
                                 ),
-                              ),
-                              const SizedBox(height: 14),
-                              Wrap(
-                                alignment: WrapAlignment.center,
-                                spacing: 6,
-                                runSpacing: 6,
-                                children: const [
-                                  '抖音无水印',
-                                  '小红书原图+实况',
-                                  'B站直解',
-                                  '快手',
-                                  '微博',
-                                  'X / Twitter',
-                                ]
-                                    .map(
-                                      (tag) => Container(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 8.5, vertical: 3),
-                                        decoration: BoxDecoration(
-                                          color: p.inset,
-                                          borderRadius:
-                                              BorderRadius.circular(99),
-                                          border:
-                                              Border.all(color: p.hairline),
-                                        ),
-                                        child: Text(
-                                          tag,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: p.textMuted,
-                                          ),
-                                        ),
-                                      ),
-                                    )
-                                    .toList(),
                               ),
                             ],
                           ),
@@ -2429,6 +2397,247 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _openFormatPickerSheet(
+    ExtractedMedia item,
+    List<
+            ({
+              int index,
+              String label,
+              String url,
+              String suffix,
+              String quality,
+              bool isVideo,
+            })>
+        choices,
+    int currentIdx,
+  ) async {
+    final p = OmniPalette.of(widget.isDark);
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '选择清晰度与格式',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.25,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                ...choices.map((c) {
+                  final sel = c.index == currentIdx;
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 7),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () {
+                          setState(() {
+                            _selectedVariantIdx[item.taskId] = c.index;
+                          });
+                          Navigator.pop(ctx);
+                          _enqueueDownload(
+                            item,
+                            c.url,
+                            c.suffix,
+                            quality: c.quality,
+                            isVideo: c.isVideo,
+                          );
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 11),
+                          decoration: BoxDecoration(
+                            color: sel ? p.accentSoft : p.inset,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: sel
+                                  ? p.accent.withValues(alpha: 0.45)
+                                  : p.hairline,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                c.isVideo
+                                    ? Icons.videocam_outlined
+                                    : Icons.music_note_rounded,
+                                size: 17,
+                                color: sel ? p.accent : p.textSecondary,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  c.label,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight:
+                                        sel ? FontWeight.w600 : FontWeight.w500,
+                                    color: p.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '点击直接下载',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: sel ? p.accent : p.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _openCardToolsSheet(ExtractedMedia item) async {
+    final p = OmniPalette.of(widget.isDark);
+    final canGif = item.gifConvertUrl != null &&
+        (item.variants.any((v) => v.isGifSource) ||
+            (item.durationSeconds != null && item.durationSeconds! <= 30));
+    final canStudio = item.mediaKind == 'video' &&
+        item.variants.any(
+            (v) => !v.isAudioOnly && _api.extractToken(v.downloadUrl) != null);
+    final canZip = item.zipDownloadUrl != null && item.gallery.isNotEmpty;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) {
+        Widget buildToolRow({
+          required IconData icon,
+          required String title,
+          required VoidCallback onTap,
+        }) {
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 7),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  onTap();
+                },
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: p.inset,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: p.hairline),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(icon, size: 17, color: p.textSecondary),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w500,
+                            color: p.textPrimary,
+                          ),
+                        ),
+                      ),
+                      Icon(Icons.chevron_right_rounded,
+                          size: 18, color: p.textMuted),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '更多处理与附属资源',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.25,
+                    color: p.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                if (canStudio)
+                  buildToolRow(
+                    icon: Icons.content_cut_rounded,
+                    title: '片段裁剪与多格式转码工坊',
+                    onTap: () => _openCreatorStudioSheet(item),
+                  ),
+                if (canGif)
+                  buildToolRow(
+                    icon: Icons.gif_box_outlined,
+                    title: '导出高清真 GIF 动图',
+                    onTap: () => _enqueueDownload(
+                      item,
+                      item.gifConvertUrl!,
+                      '.gif',
+                      quality: 'GIF',
+                      isVideo: false,
+                    ),
+                  ),
+                if (canZip)
+                  buildToolRow(
+                    icon: Icons.folder_zip_outlined,
+                    title: '打包下载全部原图 ZIP (${item.gallery.length}张)',
+                    onTap: () => _enqueueDownload(
+                      item,
+                      item.zipDownloadUrl!,
+                      '_gallery.zip',
+                      quality: 'ZIP',
+                      isVideo: false,
+                    ),
+                  ),
+                ...item.subtitles.map(
+                  (sub) => buildToolRow(
+                    icon: Icons.subtitles_outlined,
+                    title: '下载外挂字幕 CC ${sub.label}',
+                    onTap: () => _enqueueDownload(
+                      item,
+                      sub.downloadUrl,
+                      '.${sub.lang}.srt',
+                      quality: sub.lang,
+                      isVideo: false,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildQueueCard(_QueueEntry entry) {
     final p = OmniPalette.of(widget.isDark);
 
@@ -2484,13 +2693,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 style: TextStyle(fontSize: 12, color: p.textSecondary),
               ),
             ],
-            const SizedBox(height: 10),
-            OmniMicroPillButton(
-              palette: p,
-              icon: Icons.radar_rounded,
-              label: '尝试 UGE 深度嗅探',
-              onTap: _isExtracting ? null : () => _runUgeSniff(err.url),
-            ),
+            if (!_api.isStandaloneMode) ...[
+              const SizedBox(height: 10),
+              OmniMicroPillButton(
+                palette: p,
+                icon: Icons.radar_rounded,
+                label: '尝试 UGE 深度嗅探',
+                onTap: _isExtracting ? null : () => _runUgeSniff(err.url),
+              ),
+            ],
           ],
         ),
       );
@@ -2503,6 +2714,63 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         : (item.durationSeconds != null && item.durationSeconds! > 0
             ? _fmtSeconds(item.durationSeconds!.toDouble())
             : null);
+
+    // Build unified format choices for compact selector
+    final choices = <
+        ({
+          int index,
+          String label,
+          String url,
+          String suffix,
+          String quality,
+          bool isVideo,
+        })>[];
+    for (var i = 0; i < item.variants.length; i++) {
+      final v = item.variants[i];
+      choices.add((
+        index: i,
+        label: v.label,
+        url: v.downloadUrl,
+        suffix: '.${v.format}',
+        quality: v.quality,
+        isVideo: !v.isAudioOnly,
+      ));
+    }
+    if (item.audioExtractUrl != null &&
+        !item.variants.any((v) => v.format == 'mp3')) {
+      choices.add((
+        index: -1,
+        label: 'MP3 音频',
+        url: item.audioExtractUrl!,
+        suffix: '.mp3',
+        quality: 'MP3',
+        isVideo: false,
+      ));
+    }
+
+    final defaultIdx = (_preset == 'audio' &&
+            choices.any((c) => !c.isVideo))
+        ? choices.firstWhere((c) => !c.isVideo).index
+        : (choices.isNotEmpty ? choices.first.index : 0);
+    final activeIdx = _selectedVariantIdx[item.taskId] ?? defaultIdx;
+    final activeChoice = choices.isEmpty
+        ? null
+        : choices.firstWhere(
+            (c) => c.index == activeIdx,
+            orElse: () => choices.first,
+          );
+
+    final canGif = item.gifConvertUrl != null &&
+        (item.variants.any((v) => v.isGifSource) ||
+            (item.durationSeconds != null && item.durationSeconds! <= 30));
+    final canStudio = item.mediaKind == 'video' &&
+        item.variants.any(
+            (v) => !v.isAudioOnly && _api.extractToken(v.downloadUrl) != null);
+    final canZipSecondary = item.zipDownloadUrl != null &&
+        item.gallery.isNotEmpty &&
+        _isAndroid;
+    final hasMoreTools =
+        canGif || canStudio || canZipSecondary || item.subtitles.isNotEmpty;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -2653,119 +2921,91 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
           const SizedBox(height: 11),
+          // Focused Single-Row Action Bar: 1 Primary CTA + 1 Compact Format Picker + Discreet More Menu
           Wrap(
             spacing: 7,
             runSpacing: 7,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (item.gallery.isNotEmpty &&
-                  (_isAndroid || item.zipDownloadUrl == null))
+              if (item.gallery.isNotEmpty) ...[
+                if (_isAndroid || item.zipDownloadUrl == null)
+                  OmniMicroPillButton(
+                    palette: p,
+                    primary: true,
+                    icon: Icons.photo_library_outlined,
+                    label: '保存全部 (${item.gallery.length}张)',
+                    onTap: item.isDownloading
+                        ? null
+                        : () => _saveAllGalleryToAlbum(item),
+                  )
+                else
+                  OmniMicroPillButton(
+                    palette: p,
+                    primary: true,
+                    icon: Icons.folder_zip_outlined,
+                    label: '打包下载 (${item.gallery.length}张)',
+                    onTap: item.isDownloading
+                        ? null
+                        : () => _enqueueDownload(
+                              item,
+                              item.zipDownloadUrl!,
+                              '_gallery.zip',
+                              quality: 'ZIP',
+                              isVideo: false,
+                            ),
+                  ),
+                if (activeChoice != null)
+                  OmniMicroPillButton(
+                    palette: p,
+                    icon: Icons.music_note_rounded,
+                    label: activeChoice.label,
+                    onTap: item.isDownloading
+                        ? null
+                        : () => _enqueueDownload(
+                              item,
+                              activeChoice.url,
+                              activeChoice.suffix,
+                              quality: activeChoice.quality,
+                              isVideo: activeChoice.isVideo,
+                            ),
+                  ),
+              ] else if (activeChoice != null) ...[
                 OmniMicroPillButton(
                   palette: p,
                   primary: true,
-                  icon: Icons.photo_library_outlined,
-                  label: '保存全部至相册 (${item.gallery.length}张)',
-                  onTap: item.isDownloading
-                      ? null
-                      : () => _saveAllGalleryToAlbum(item),
-                ),
-              ...item.variants.asMap().entries.map((entryVar) {
-                final idx = entryVar.key;
-                final v = entryVar.value;
-                final isPrimaryVariant = idx == 0 && item.gallery.isEmpty;
-                return OmniMicroPillButton(
-                  palette: p,
-                  primary: isPrimaryVariant,
-                  icon: v.isAudioOnly
-                      ? Icons.music_note_rounded
-                      : Icons.south_rounded,
-                  label: v.label,
+                  icon: activeChoice.isVideo
+                      ? Icons.south_rounded
+                      : Icons.music_note_rounded,
+                  label: '下载 ${activeChoice.label}',
                   onTap: item.isDownloading
                       ? null
                       : () => _enqueueDownload(
                             item,
-                            v.downloadUrl,
-                            '.${v.format}',
-                            quality: v.quality,
-                            isVideo: !v.isAudioOnly,
+                            activeChoice.url,
+                            activeChoice.suffix,
+                            quality: activeChoice.quality,
+                            isVideo: activeChoice.isVideo,
                           ),
-                );
-              }),
-              if (item.audioExtractUrl != null &&
-                  !item.variants.any((v) => v.format == 'mp3'))
+                ),
+                if (choices.length > 1)
+                  OmniMicroPillButton(
+                    palette: p,
+                    icon: Icons.unfold_more_rounded,
+                    label: '切换规格 (${choices.length})',
+                    onTap: item.isDownloading
+                        ? null
+                        : () => _openFormatPickerSheet(
+                            item, choices, activeChoice.index),
+                  ),
+              ],
+              if (hasMoreTools)
                 OmniMicroPillButton(
                   palette: p,
-                  icon: Icons.audiotrack_rounded,
-                  label: 'MP3 (含封面)',
+                  icon: Icons.more_horiz_rounded,
+                  label: '更多',
                   onTap: item.isDownloading
                       ? null
-                      : () => _enqueueDownload(
-                            item,
-                            item.audioExtractUrl!,
-                            '.mp3',
-                            quality: 'MP3',
-                            isVideo: false,
-                          ),
-                ),
-              if (item.gifConvertUrl != null &&
-                  (item.variants.any((v) => v.isGifSource) ||
-                      (item.durationSeconds != null &&
-                          item.durationSeconds! <= 30)))
-                OmniMicroPillButton(
-                  palette: p,
-                  icon: Icons.gif_box_outlined,
-                  label: '导出真 GIF',
-                  onTap: item.isDownloading
-                      ? null
-                      : () => _enqueueDownload(
-                            item,
-                            item.gifConvertUrl!,
-                            '.gif',
-                            quality: 'GIF',
-                            isVideo: false,
-                          ),
-                ),
-              if (item.zipDownloadUrl != null && item.gallery.isNotEmpty)
-                OmniMicroPillButton(
-                  palette: p,
-                  icon: Icons.folder_zip_outlined,
-                  label: '打包 ZIP (${item.gallery.length})',
-                  onTap: item.isDownloading
-                      ? null
-                      : () => _enqueueDownload(
-                            item,
-                            item.zipDownloadUrl!,
-                            '_gallery.zip',
-                            quality: 'ZIP',
-                            isVideo: false,
-                          ),
-                ),
-              ...item.subtitles.map(
-                (sub) => OmniMicroPillButton(
-                  palette: p,
-                  icon: Icons.subtitles_outlined,
-                  label: 'CC ${sub.label}',
-                  onTap: item.isDownloading
-                      ? null
-                      : () => _enqueueDownload(
-                            item,
-                            sub.downloadUrl,
-                            '.${sub.lang}.srt',
-                            quality: sub.lang,
-                            isVideo: false,
-                          ),
-                ),
-              ),
-              if (item.mediaKind == 'video' &&
-                  item.variants.any((v) =>
-                      !v.isAudioOnly &&
-                      _api.extractToken(v.downloadUrl) != null))
-                OmniMicroPillButton(
-                  palette: p,
-                  icon: Icons.content_cut_rounded,
-                  label: '裁剪/格式',
-                  onTap: item.isDownloading
-                      ? null
-                      : () => _openCreatorStudioSheet(item),
+                      : () => _openCardToolsSheet(item),
                 ),
             ],
           ),

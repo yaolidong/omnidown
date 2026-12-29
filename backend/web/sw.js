@@ -1,10 +1,11 @@
-const CACHE_NAME = "omnidown-shell-v3.1";
+const CACHE_NAME = "omnidown-shell-v3.4";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/styles.css",
-  "/app.js",
+  "/styles.css?v=3.4",
+  "/app.js?v=3.4",
   "/manifest.webmanifest",
+  "/icons/favicon.svg",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/favicon.png",

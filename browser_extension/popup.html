@@ -10,38 +10,77 @@
     <div class="brand">
       <img src="icons/icon-48.png" alt="OmniDown" class="logo" />
       <div>
-        <div class="title">OmniDown 助手</div>
+        <div class="title">OmniDown <span class="ver-pill">v3.4</span></div>
         <div id="status-line" class="status">检测服务中…</div>
       </div>
     </div>
-    <button id="btn-open-panel" type="button" class="ghost-btn" title="打开完整 Web 面板">面板 ↗</button>
+    <div class="header-actions">
+      <button id="btn-ext-theme" type="button" class="icon-btn" title="切换深色/浅色外观" aria-label="切换深色/浅色外观">
+        <svg id="ext-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="5" />
+          <line x1="12" y1="1" x2="12" y2="3" />
+          <line x1="12" y1="21" x2="12" y2="23" />
+          <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+          <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+          <line x1="1" y1="12" x2="3" y2="12" />
+          <line x1="21" y1="12" x2="23" y2="12" />
+          <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+          <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+        </svg>
+        <svg id="ext-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" hidden>
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+        </svg>
+      </button>
+      <button id="btn-open-panel" type="button" class="ghost-btn" title="打开完整 Web 工作台">
+        <span>工作台</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="7" y1="17" x2="17" y2="7" />
+          <polyline points="7 7 17 7 17 17" />
+        </svg>
+      </button>
+    </div>
   </header>
 
   <section class="card">
     <div id="tab-title" class="tab-title">正在读取当前标签页…</div>
     <div id="tab-url" class="tab-url"></div>
 
-    <label class="toggle-row">
+    <label class="toggle-row" for="chk-auto-cookie">
       <input id="chk-auto-cookie" type="checkbox" checked />
-      <span>自动携带当前网站登录 Cookie（免手抄解风控）</span>
+      <span class="switch-track"><span class="switch-thumb"></span></span>
+      <span class="toggle-copy">自动携带当前站点登录 Cookie</span>
     </label>
 
     <div class="action-row">
-      <button id="btn-send" type="button" class="primary-btn">↓ 一键解析当前页</button>
-      <button id="btn-sniff" type="button" class="secondary-btn" title="对标 Downie UGE：直接从当前已登录页面嗅探播放中的 mp4 / m3u8 媒体流">UGE 嗅探流</button>
+      <button id="btn-send" type="button" class="primary-btn">
+        <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="12" y1="4" x2="12" y2="16" />
+          <polyline points="7.5 11.5 12 16 16.5 11.5" />
+          <line x1="7" y1="20" x2="17" y2="20" />
+        </svg>
+        <span id="btn-send-label">一键解析当前页</span>
+      </button>
+      <button id="btn-sniff" type="button" class="secondary-btn" title="直接从当前已登录页面捕获播放中的 mp4 / m3u8 媒体流">UGE 嗅探流</button>
     </div>
   </section>
 
   <section id="result-box" class="result-box" hidden></section>
 
   <details class="settings-box">
-    <summary>后端地址与访问密钥设置</summary>
-    <div class="server-row">
-      <input id="input-server" type="url" placeholder="http://localhost:8080" />
-    </div>
-    <div class="server-row" style="margin-top:6px;">
-      <input id="input-api-key" type="password" placeholder="API Key（可选，远程/NAS 必填）" />
-      <button id="btn-save-server" type="button" class="secondary-btn">保存</button>
+    <summary class="settings-summary">
+      <span>服务端地址与访问密钥</span>
+      <svg class="settings-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="6 9 12 15 18 9" />
+      </svg>
+    </summary>
+    <div class="settings-body">
+      <div class="server-row">
+        <input id="input-server" type="url" placeholder="http://localhost:8080" />
+      </div>
+      <div class="server-row">
+        <input id="input-api-key" type="password" placeholder="API Key（可选，远程/NAS 必填）" />
+        <button id="btn-save-server" type="button" class="secondary-btn">保存</button>
+      </div>
     </div>
   </details>
 

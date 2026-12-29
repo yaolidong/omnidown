@@ -1,4 +1,4 @@
-/* OmniDown v3.1 Web / PWA Client */
+/* OmniDown v3.4 Web / PWA Client */
 (() => {
   "use strict";
 
@@ -170,7 +170,7 @@
     $("theme-icon-sun").hidden = theme === "light";
     $("theme-icon-moon").hidden = theme === "dark";
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", theme === "dark" ? "#131518" : "#f5f4f0");
+    if (meta) meta.setAttribute("content", theme === "dark" ? "#0c0d10" : "#f6f6f4");
     savePrefs();
   }
 
@@ -880,7 +880,7 @@
           <div class="error-url">${escapeHtml(item.source_url)}</div>
           ${item.hint ? `<p class="error-hint">${escapeHtml(item.hint)}</p>` : ""}
           <div class="error-actions">
-            <button type="button" class="variant-btn" data-action="uge-retry">🔍 尝试 UGE 深度嗅探提取</button>
+            <button type="button" class="variant-btn" data-action="uge-retry">尝试 UGE 深度嗅探提取</button>
           </div>
         `;
         card.querySelector('[data-action="remove"]').addEventListener("click", () => {
@@ -902,56 +902,128 @@
         ? `<img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
         : `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="6" width="20" height="12" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>`;
 
-      const variantButtons = [];
-      (item.variants || []).forEach((v, idx) => {
-        const isPrimary =
-          (state.preset !== "audio" && idx === 0 && !v.is_audio_only) ||
-          (state.preset === "audio" && v.is_audio_only);
+      // Build consolidated format choices (1 Primary CTA + 1 Format Select + Discreet More Menu)
+      const choices = [];
+      const galleryLen = (item.gallery || []).length;
+      if (item.media_kind === "gallery" && item.zip_download_url && galleryLen > 0) {
+        choices.push({
+          label: `打包图集 (${galleryLen}张)`,
+          shortLabel: `打包下载 (${galleryLen}张)`,
+          url: item.zip_download_url,
+          ext: "_gallery.zip",
+          q: "ZIP",
+          isVideo: false,
+          size: 0,
+          isAudio: false,
+        });
+      }
+
+      (item.variants || []).forEach((v) => {
         const sz = v.filesize ? ` · ${formatBytes(v.filesize)}` : "";
-        variantButtons.push(
-          `<button type="button" class="variant-btn${isPrimary ? " is-primary" : ""}" data-dl-url="${escapeHtml(v.download_url)}" data-dl-ext=".${escapeHtml(v.format || "mp4")}" data-dl-q="${escapeHtml(v.quality || "HD")}" data-dl-video="${!v.is_audio_only}" data-dl-size="${v.filesize || 0}">↓ ${escapeHtml(v.label)}${escapeHtml(sz)}</button>`
-        );
+        choices.push({
+          label: `${v.label}${sz}`,
+          shortLabel: `下载 ${v.label}`,
+          url: v.download_url,
+          ext: `.${v.format || "mp4"}`,
+          q: v.quality || "HD",
+          isVideo: !v.is_audio_only,
+          size: v.filesize || 0,
+          isAudio: Boolean(v.is_audio_only),
+        });
       });
 
       if (item.audio_extract_url && !(item.variants || []).some((v) => v.format === "mp3")) {
-        const isPrimary = state.preset === "audio";
-        variantButtons.push(
-          `<button type="button" class="variant-btn${isPrimary ? " is-primary" : ""}" data-dl-url="${escapeHtml(item.audio_extract_url)}" data-dl-ext=".mp3" data-dl-q="MP3" data-dl-video="false">♪ 提取 MP3 (含封面)</button>`
+        choices.push({
+          label: "提取 MP3 音频 (含封面)",
+          shortLabel: "提取 MP3 音频",
+          url: item.audio_extract_url,
+          ext: ".mp3",
+          q: "MP3",
+          isVideo: false,
+          size: 0,
+          isAudio: true,
+        });
+      }
+
+      let activeIdx = 0;
+      if (
+        typeof item._selectedChoiceIdx === "number" &&
+        item._selectedChoiceIdx >= 0 &&
+        item._selectedChoiceIdx < choices.length
+      ) {
+        activeIdx = item._selectedChoiceIdx;
+      } else if (state.preset === "audio") {
+        const audioIdx = choices.findIndex((c) => c.isAudio);
+        if (audioIdx >= 0) activeIdx = audioIdx;
+      }
+
+      const actionControls = [];
+      if (choices.length > 0) {
+        const activeChoice = choices[activeIdx];
+        actionControls.push(
+          `<button type="button" class="variant-btn is-primary" data-dl-url="${escapeHtml(activeChoice.url)}" data-dl-ext="${escapeHtml(activeChoice.ext)}" data-dl-q="${escapeHtml(activeChoice.q)}" data-dl-video="${activeChoice.isVideo}" data-dl-size="${activeChoice.size || 0}">` +
+            `<svg class="variant-dl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="4" x2="12" y2="16"/><polyline points="7.5 11.5 12 16 16.5 11.5"/><line x1="7" y1="20" x2="17" y2="20"/></svg>` +
+            `<span>${escapeHtml(activeChoice.shortLabel)}</span>` +
+          `</button>`
+        );
+      }
+
+      if (choices.length > 1) {
+        const optionsHtml = choices
+          .map(
+            (c, idx) =>
+              `<option value="${idx}"${idx === activeIdx ? " selected" : ""}>${escapeHtml(c.label)}</option>`
+          )
+          .join("");
+        actionControls.push(
+          `<select class="format-picker-select" data-action="select-format" aria-label="切换清晰度或格式">${optionsHtml}</select>`
+        );
+      }
+
+      const primaryVideoVar = (item.variants || []).find((v) => !v.is_audio_only);
+      const primaryToken = primaryVideoVar ? extractTokenFromUrl(primaryVideoVar.download_url) : null;
+
+      const moreMenuItems = [];
+      if (primaryToken) {
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-action="toggle-studio">裁剪与转码工坊</button>`
         );
       }
 
       const hasGifVariant = (item.variants || []).some((v) => v.is_gif_source);
       if (item.gif_convert_url && (hasGifVariant || (item.duration_seconds && item.duration_seconds <= 30))) {
-        variantButtons.push(
-          `<button type="button" class="variant-btn" data-dl-url="${escapeHtml(item.gif_convert_url)}" data-dl-ext=".gif" data-dl-q="GIF" data-dl-video="false">✨ 导出真 GIF</button>`
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(item.gif_convert_url)}" data-dl-ext=".gif" data-dl-q="GIF" data-dl-video="false">导出真 GIF 动图</button>`
         );
       }
 
-      if (item.zip_download_url && (item.gallery || []).length > 0) {
-        variantButtons.push(
-          `<button type="button" class="variant-btn is-primary" data-dl-url="${escapeHtml(item.zip_download_url)}" data-dl-ext="_gallery.zip" data-dl-q="ZIP" data-dl-video="false">打包 ZIP (${item.gallery.length})</button>`
+      if (item.media_kind !== "gallery" && item.zip_download_url && galleryLen > 0) {
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(item.zip_download_url)}" data-dl-ext="_gallery.zip" data-dl-q="ZIP" data-dl-video="false">打包图集 ZIP (${galleryLen}张)</button>`
         );
       }
 
       (item.subtitles || []).forEach((sub) => {
-        variantButtons.push(
-          `<button type="button" class="variant-btn is-subtle" data-dl-url="${escapeHtml(sub.download_url)}" data-dl-ext=".${escapeHtml(sub.lang)}.srt" data-dl-q="${escapeHtml(sub.lang)}" data-dl-video="false">CC ${escapeHtml(sub.label)}</button>`
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(sub.download_url)}" data-dl-ext=".${escapeHtml(sub.lang)}.srt" data-dl-q="${escapeHtml(sub.lang)}" data-dl-video="false">下载字幕 · ${escapeHtml(sub.label)}</button>`
         );
       });
 
-      const primaryVideoVar = (item.variants || []).find((v) => !v.is_audio_only);
-      const primaryToken = primaryVideoVar ? extractTokenFromUrl(primaryVideoVar.download_url) : null;
-      if (primaryToken) {
-        variantButtons.push(
-          `<button type="button" class="variant-btn is-subtle" data-action="toggle-studio">✂ 裁剪/格式工坊</button>`
-        );
-      }
-
-      variantButtons.push(
-        `<button type="button" class="variant-btn is-subtle" data-action="meta">导出 JSON</button>`
+      moreMenuItems.push(
+        `<button type="button" class="variant-btn is-menu-item" data-action="meta">导出元数据 JSON</button>`
       );
 
-      // Creator Clipping & Format Studio Drawer (v2.2)
+      actionControls.push(
+        `<details class="card-more-menu">` +
+          `<summary class="variant-btn is-subtle">` +
+            `<span>更多</span>` +
+            `<svg class="card-more-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>` +
+          `</summary>` +
+          `<div class="card-more-popover">${moreMenuItems.join("")}</div>` +
+        `</details>`
+      );
+
+      // Creator Clipping & Format Studio Drawer
       let studioHtml = "";
       if (primaryToken) {
         const subOpts = (item.subtitles || [])
@@ -1003,7 +1075,7 @@
               </label>
               ${subOpts ? `<label class="studio-field"><select class="studio-sub"><option value="">不内封字幕</option>${subOpts}</select></label>` : ""}
               ${sbHtml}
-              <button type="button" class="primary-btn" style="height:30px;padding:0 12px;font-size:12px;" data-action="run-studio">开始处理并下载</button>
+              <button type="button" class="primary-btn studio-run-btn" data-action="run-studio">开始处理并下载</button>
             </div>
           </div>`;
       }
@@ -1067,7 +1139,6 @@
             <div class="task-top-row">
               <div class="task-badges">
                 <span class="plat-badge ${escapeHtml(item.platform)}">${escapeHtml(item.platform_label || item.platform)}</span>
-                <span class="engine-tag">${escapeHtml(item.extractor_engine || "")}</span>
                 ${(item.sponsor_segments || []).length > 0 ? `<span class="archive-pill">SponsorBlock ${(item.sponsor_segments || []).length}段</span>` : ""}
                 ${item.already_downloaded && !item._completed ? `<span class="archive-pill">已下载过</span>` : ""}
                 ${item._completed ? `<span class="status-pill">已完成</span>` : ""}
@@ -1076,7 +1147,7 @@
             </div>
             <h3 class="task-title">${escapeHtml(item.title)}</h3>
             <div class="task-author">${escapeHtml(item.author)}${item.author_handle ? ` · ${escapeHtml(item.author_handle)}` : ""}</div>
-            <div class="variant-row">${variantButtons.join("")}</div>
+            <div class="variant-row">${actionControls.join("")}</div>
             ${studioHtml}
             ${progressHtml}
           </div>
@@ -1091,6 +1162,20 @@
         renderQueue();
       });
 
+      const formatSelect = card.querySelector('[data-action="select-format"]');
+      if (formatSelect) {
+        formatSelect.addEventListener("change", () => {
+          item._selectedChoiceIdx = Number(formatSelect.value);
+          saveQueue();
+          renderQueue();
+        });
+      }
+
+      const moreDetails = card.querySelector(".card-more-menu");
+      const closeMoreMenu = () => {
+        if (moreDetails) moreDetails.open = false;
+      };
+
       const pauseBtn = card.querySelector('[data-action="pause"]');
       if (pauseBtn) pauseBtn.addEventListener("click", () => pauseDownload(item));
       const resumeBtn = card.querySelector('[data-action="resume"]');
@@ -1099,11 +1184,17 @@
       if (cancelBtn) cancelBtn.addEventListener("click", () => cancelDownload(item));
 
       const metaBtn = card.querySelector('[data-action="meta"]');
-      if (metaBtn) metaBtn.addEventListener("click", () => exportMetadataJson(item));
+      if (metaBtn) {
+        metaBtn.addEventListener("click", () => {
+          closeMoreMenu();
+          exportMetadataJson(item);
+        });
+      }
 
       const toggleStudioBtn = card.querySelector('[data-action="toggle-studio"]');
       if (toggleStudioBtn) {
         toggleStudioBtn.addEventListener("click", () => {
+          closeMoreMenu();
           item._studioOpen = !item._studioOpen;
           const drawer = card.querySelector(".studio-drawer");
           if (drawer) drawer.hidden = !item._studioOpen;
@@ -1170,6 +1261,7 @@
 
       card.querySelectorAll("[data-dl-url]").forEach((btn) => {
         btn.addEventListener("click", () => {
+          closeMoreMenu();
           const dlUrl = btn.getAttribute("data-dl-url");
           const ext = btn.getAttribute("data-dl-ext") || ".mp4";
           const q = btn.getAttribute("data-dl-q") || "HD";
@@ -1190,11 +1282,8 @@
     try {
       const resp = await fetch("/api/v1/health");
       const data = await resp.json();
-      const flags = [`yt-dlp ${data.yt_dlp_version}`];
-      if (data.ffmpeg_available) flags.push("FFmpeg");
-      if (data.aria2_available) flags.push("Aria2");
-      if (data.auth_required) flags.push("密钥保护");
-      engineStatus.textContent = `引擎就绪 v${data.version} · ${flags.join(" · ")}`;
+      state.lastHealth = data;
+      engineStatus.textContent = data.auth_required ? "引擎已就绪 · 密钥保护" : "引擎已就绪";
     } catch (_) {
       engineStatus.textContent = "解析引擎离线";
     }
@@ -1215,7 +1304,7 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.1)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.4)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>
@@ -1308,12 +1397,23 @@
   async function refreshEngineMetaInPrefs() {
     const el = $("engine-detail-meta");
     if (!el) return;
+    const applyFallback = () => {
+      if (state.lastHealth) {
+        const h = state.lastHealth;
+        el.textContent = `yt-dlp ${h.yt_dlp_version}${h.yt_dlp_hot_patched ? " (热更)" : ""} · 已去重账本 ${h.archive_count || 0} 条`;
+      }
+    };
     try {
       const resp = await apiFetch("/api/v1/system/engine");
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        applyFallback();
+        return;
+      }
       const d = await readJsonSafe(resp);
       el.textContent = `yt-dlp ${d.yt_dlp_version}${d.yt_dlp_hot_patched ? " (热更)" : ""} · 已去重账本 ${d.archive_count} 条 · 临时缓存 ${d.temp_cache_mb} MB`;
-    } catch (_) {}
+    } catch (_) {
+      applyFallback();
+    }
   }
 
   function openPrefsModal() {
@@ -1350,10 +1450,10 @@
       const browserCard = `
         <div class="cookie-item">
           <div class="cookie-head">
-            <strong>从本机桌面浏览器一键导入登录态 (v3.1)</strong>
+            <strong>从本机桌面浏览器一键导入登录态</strong>
             <span class="cookie-status">桌面端本地运行可免复制一键同步全部站点 Cookie</span>
           </div>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;">
+          <div class="pref-actions-row cookie-browser-row">
             ${browserBtns}
           </div>
         </div>`;
@@ -1604,8 +1704,16 @@
         toast(err.message, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = "⚡ 在线热更新 yt-dlp 内核";
+        btn.textContent = "在线热更新 yt-dlp 内核";
       }
+    });
+
+    document.addEventListener("click", (e) => {
+      document.querySelectorAll(".card-more-menu[open]").forEach((menu) => {
+        if (!menu.contains(e.target)) {
+          menu.open = false;
+        }
+      });
     });
 
     $("btn-clear-archive").addEventListener("click", async () => {
@@ -1725,6 +1833,48 @@
 
   function handleShareTargetParams() {
     const params = new URLSearchParams(window.location.search);
+    if (params.get("demo") === "1") {
+      if (!state.items.some((x) => x.task_id === "demo_v34")) {
+        state.items.unshift({
+          task_id: "demo_v34",
+          platform: "douyin",
+          platform_label: "抖音",
+          title: "山川云海延时摄影 4K HDR 无水印原片",
+          author: "视觉行者",
+          author_handle: "@visual_walker",
+          duration_seconds: 24,
+          media_kind: "video",
+          already_downloaded: false,
+          audio_extract_url: "/api/v1/audio?token=demo",
+          gif_convert_url: "/api/v1/gif?token=demo",
+          variants: [
+            {
+              id: "v1080",
+              label: "1080p MP4",
+              format: "mp4",
+              quality: "1080p",
+              filesize: 18450000,
+              is_audio_only: false,
+              download_url: "/api/v1/stream?token=demo",
+            },
+            {
+              id: "v720",
+              label: "720p MP4",
+              format: "mp4",
+              quality: "720p",
+              filesize: 9200000,
+              is_audio_only: false,
+              download_url: "/api/v1/stream?token=demo2",
+            },
+          ],
+          subtitles: [
+            { lang: "zh-CN", label: "中文 SRT", download_url: "/api/v1/subtitle?token=sub1" },
+          ],
+        });
+        renderQueue();
+      }
+      return;
+    }
     const shared = [params.get("url"), params.get("text"), params.get("title")]
       .filter(Boolean)
       .join(" ")

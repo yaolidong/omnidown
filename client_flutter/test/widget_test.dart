@@ -12,7 +12,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  testWidgets('OmniDown v3.0 renders omnibox, playlist/UGE actions, and H.264 bar',
+  testWidgets('OmniDown v3.4 renders clean omnibox, desktop actions, H.264 bar, and subtracted empty state',
       (WidgetTester tester) async {
     await tester.pumpWidget(const OmniDownApp());
     await tester.pump();
@@ -24,6 +24,9 @@ void main() {
     expect(find.text('最佳 MP4'), findsOneWidget);
     expect(find.text('仅 MP3'), findsOneWidget);
     expect(find.text('H.264'), findsOneWidget);
+    // v3.4 subtraction: empty state must not show redundant fake-clickable platform pills
+    expect(find.text('1000+ 站点'), findsNothing);
+    expect(find.text('等待分享或粘贴链接'), findsOneWidget);
   });
 
   test('ExtractedMedia round-trips v3.0 chapters, SponsorBlock, subtitles, GIF, and archive state', () {
