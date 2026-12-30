@@ -160,6 +160,8 @@
 
   // Track membership separately so a late progress callback can never insert a row.
   const knownTasks = new Set();
+  // Cover both server cancellation and the subsequent asynchronous queue commit.
+  const stopping = new WeakSet();
   function storedQueue() {
     const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("omnidown_queue_v2") ||
       localStorage.getItem("omnidown_queue_v1");
@@ -177,32 +179,34 @@
     return copy;
   }
 
+  function restoreQueueItem(it) {
+    delete it._chunks;
+    if (it._confirmationVersion !== 1) {
+      if (it._completed) it._progress = null;
+      it._completed = false;
+      if (!it._serverArchive) {
+        it.already_downloaded = false;
+        delete it.archived_outputs;
+      }
+      delete it._savedOutputs;
+    }
+    const job = it._dlOpts?.jobPayload;
+    if (job?.subtitle_token && !MODE_EXT_MAP[job.mode]?.endsWith(".mp4")) {
+      job.subtitle_token = null;
+      it._dlJobSig = JSON.stringify(job);
+    }
+    it._receivedBytes = 0;
+    if (it._progress?.active) {
+      it._progress = it._dlTargetUrl ? { ...it._progress, queued: false, paused: true,
+        label: it._jobId ? "可继续查询原转码任务" : "下载中断，继续时将核对缓存" } : null;
+    }
+    return it;
+  }
+
   function loadQueue() {
     try {
-      state.items = storedQueue();
-      for (const it of state.items) {
-        knownTasks.add(it.task_id);
-        delete it._chunks;
-        if (it._confirmationVersion !== 1) {
-          if (it._completed) it._progress = null;
-          it._completed = false;
-          if (!it._serverArchive) {
-            it.already_downloaded = false;
-            delete it.archived_outputs;
-          }
-          delete it._savedOutputs;
-        }
-        const job = it._dlOpts?.jobPayload;
-        if (job?.subtitle_token && !MODE_EXT_MAP[job.mode]?.endsWith(".mp4")) {
-          job.subtitle_token = null;
-          it._dlJobSig = JSON.stringify(job);
-        }
-        it._receivedBytes = 0;
-        if (it._progress?.active) {
-          it._progress = it._dlTargetUrl ? { ...it._progress, queued: false, paused: true,
-            label: it._jobId ? "可继续查询原转码任务" : "下载中断，继续时将核对缓存" } : null;
-        }
-      }
+      state.items = storedQueue().map(restoreQueueItem);
+      for (const it of state.items) knownTasks.add(it.task_id);
     } catch (_) {}
   }
 
@@ -213,34 +217,38 @@
   async function saveQueue(changed, { remove = [], historyOnly = false } = {}) {
     try {
       const removed = new Set(remove.map(it => it.task_id));
-      const additions = [];
-      const changes = new Map();
-      if (changed) {
-        changes.set(changed.task_id, structuredClone(queueRecord(changed)));
-      } else if (!removed.size) {
-        for (const it of state.items) {
-          if (it._skeleton || knownTasks.has(it.task_id)) continue;
-          additions.push(structuredClone(queueRecord(it)));
-          knownTasks.add(it.task_id);
-        }
-      }
-      if (!removed.size && !additions.length && !changes.size) return true;
+      const update = changed && structuredClone(queueRecord(changed));
+      const candidates = removed.size ? [] : (changed ? [changed] : state.items)
+        .filter(it => !it._skeleton && !knownTasks.has(it.task_id));
+      if (!removed.size && !candidates.length && !update) return true;
 
       const commit = () => {
-        // Do not clear a task resumed while this tab waited for the lock.
+        const latest = storedQueue();
+        const resumed = new Map();
         if (historyOnly) {
+          // A task may have resumed here or in another tab while waiting for the lock.
           for (const it of state.items) {
             if (!isCompletedHistory(it)) removed.delete(it.task_id);
           }
+          for (const it of latest) {
+            if (!isCompletedHistory(it) && removed.delete(it.task_id)) resumed.set(it.task_id, it);
+          }
         }
-        // Updates can only replace existing rows. A missing row was deleted elsewhere.
-        const latest = storedQueue().filter(it => !removed.has(it.task_id) ||
-          (historyOnly && !isCompletedHistory(it)));
+        // Retry a failed first write, but never insert a late progress update for
+        // a previously committed row deleted in this tab or another tab.
+        const additions = candidates.filter(it => !knownTasks.has(it.task_id) && state.items.includes(it));
         const rows = new Map(additions.map(it => [it.task_id, it]));
-        for (const it of latest) rows.set(it.task_id, changes.get(it.task_id) || it);
+        for (const it of latest) {
+          if (!removed.has(it.task_id)) rows.set(it.task_id, update?.task_id === it.task_id ? update : it);
+        }
         let history = 0;
         const persist = [...rows.values()].filter(it => !it._completed || ++history <= 80);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(persist.map(queueRecord)));
+        for (const it of additions) knownTasks.add(it.task_id);
+        if (resumed.size) {
+          state.items = state.items.map(it => resumed.has(it.task_id)
+            ? restoreQueueItem(resumed.get(it.task_id)) : it);
+        }
         // A disappearing card must already be absent on immediate reload.
         if (removed.size) {
           state.items = state.items.filter(it => !removed.has(it.task_id));
@@ -418,7 +426,7 @@
   }
 
   function pickDefaultDownload(item) {
-    if (item._skeleton || item._error || item._handedOff || item._failed || item._progress?.active) return null;
+    if (stopping.has(item) || item._skeleton || item._error || item._handedOff || item._failed || item._progress?.active) return null;
     const { choices, activeIdx } = downloadChoices(item);
     const target = choices[activeIdx];
     if (!target) return null;
@@ -540,7 +548,7 @@
   }
 
   async function enqueueDownload(item, rawUrl, filename, opts = {}) {
-    if (cancelling.has(item)) return;
+    if (stopping.has(item) || cancelling.has(item) || !state.items.includes(item)) return;
     if (item._progress && item._progress.active && !item._progress.paused) {
       toast("该任务正在处理中", "info");
       return;
@@ -676,18 +684,23 @@
   }
 
   async function cancelDownload(item, { remove = false } = {}) {
-    const qIdx = dlWaitQueue.findIndex((q) => q.item.task_id === item.task_id);
-    if (qIdx >= 0) dlWaitQueue.splice(qIdx, 1);
-    const ctrl = dlControllers.get(item.task_id);
-    ctrl?.abort("CANCEL");
-    if (!await cancelServerJob(item)) return false;
-    transfers.discard(item);
-    item._progress = null;
-    item._failed = item._refreshRequested = false;
-    // Removing a card is a single write, without an intermediate cancelled row.
-    const saved = remove ? await saveQueue(null, { remove: [item] }) : await saveQueue(item);
-    renderQueue();
-    return saved;
+    if (stopping.has(item) || cancelling.has(item)) return false;
+    stopping.add(item);
+    try {
+      const qIdx = dlWaitQueue.findIndex((q) => q.item.task_id === item.task_id);
+      if (qIdx >= 0) dlWaitQueue.splice(qIdx, 1);
+      dlControllers.get(item.task_id)?.abort("CANCEL");
+      renderQueue();
+      if (!await cancelServerJob(item)) return false;
+      transfers.discard(item);
+      item._progress = null;
+      item._failed = item._refreshRequested = false;
+      // Keep controls disabled until this write succeeds or fails.
+      return await (remove ? saveQueue(null, { remove: [item] }) : saveQueue(item));
+    } finally {
+      stopping.delete(item);
+      renderQueue();
+    }
   }
 
   function directBrowserDownload(url, filename) {
@@ -1368,6 +1381,10 @@
         });
       });
 
+      if (stopping.has(item)) {
+        card.setAttribute("aria-busy", "true");
+        card.querySelectorAll("button, input, select").forEach(control => { control.disabled = true; });
+      }
       queueList.appendChild(card);
       card.querySelectorAll("img[data-preview]").forEach(showPreview);
     }

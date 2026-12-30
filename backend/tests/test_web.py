@@ -304,11 +304,17 @@ def test_stale_tab_removal_during_active_download(web, explicit_remove):
     other.locator('[data-action="remove"]' if explicit_remove else '#btn-clear-history').click()
     rows = other.evaluate("navigator.locks.request('omnidown_queue_v3', "
                           "() => JSON.parse(localStorage.omnidown_queue_v3))")
-    pending.pop().fallback()
-    if explicit_remove:
-        assert rows == []
-    else:
-        assert len(rows) == 1 and rows[0]['_progress']['active']
+    try:
+        if explicit_remove:
+            assert rows == []
+            expect(other.locator('.task-card')).to_have_count(0)
+        else:
+            assert len(rows) == 1 and rows[0]['_progress']['active']
+            expect(other.locator('.task-card')).to_have_count(1)
+            expect(other.locator('.task-card.is-done')).to_have_count(0, timeout=900)
+            expect(other.locator('[data-action="resume"]')).to_be_visible(timeout=900)
+    finally:
+        pending.pop().fallback()
     expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
     other.reload()
     if explicit_remove:
@@ -350,6 +356,78 @@ def test_browser_archive_key_round_trip(web, tmp_path, monkeypatch):
         storage.reset_db_connection_for_tests()
 
 
+def hold_queue_lock(page):
+    other = page.context.new_page()
+    other.goto(page.url)
+    other.evaluate('''() => new Promise(ready => {
+        navigator.locks.request('omnidown_queue_v3', () => new Promise(release => {
+            window.releaseQueue = release;
+            ready();
+        }));
+    })''')
+    page.bring_to_front()
+    return other
+
+
+def wait_for_pending_write(page):
+    page.wait_for_function('''async () => (await navigator.locks.query()).pending
+        .some(lock => lock.name === 'omnidown_queue_v3')''')
+
+
+def test_pending_remove_cannot_start_an_untracked_download(web):
+    page, _, calls = web
+    item = sample()
+    item.update(_dlTargetUrl=item['variants'][0]['download_url'], _dlFilename='test.mp4',
+                _dlOpts={'isVideo': True}, _progress={'active': True, 'pct': 15})
+    restore_task(page, item)
+    expect(page.locator('[data-action="resume"]')).to_be_enabled()
+    other = hold_queue_lock(page)
+    downloads = []
+    page.on('download', downloads.append)
+    try:
+        page.locator('[data-action="remove"]').click()
+        wait_for_pending_write(page)
+        # Use the native button click method, which honors disabled controls.
+        page.evaluate('''() => {
+            document.querySelector('[data-action="resume"]')?.click();
+            document.querySelector('#btn-resume-all').click();
+            document.querySelector('#btn-download-all').click();
+        }''')
+        page.locator('[data-filter="video"]').click()
+        assert page.locator('.task-card .is-primary').is_disabled()
+        assert page.locator('#btn-download-all').is_disabled()
+    finally:
+        other.evaluate('window.releaseQueue()')
+    expect(page.locator('.task-card')).to_have_count(0)
+    assert page.evaluate("navigator.locks.request('omnidown_queue_v3', "
+                         "() => JSON.parse(localStorage.omnidown_queue_v3))") == []
+    assert not downloads and not any(p.endswith(('/stream', '/jobs')) for p, _ in calls)
+
+
+def test_queue_add_retries_after_storage_quota_recovered(web):
+    page, _, _ = web
+    # Fill only this test origin until Chromium itself refuses another record.
+    page.evaluate('''() => {
+        let i = 0;
+        for (const size of [1048576, 65536, 4096, 256]) {
+            try {
+                while (i < 100) localStorage.setItem('pad' + i++, 'x'.repeat(size));
+            } catch (error) {
+                if (error.name !== 'QuotaExceededError') throw error;
+            }
+        }
+    }''')
+    extract(page)
+    assert page.evaluate('localStorage.omnidown_queue_v3') is None
+    page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('pad')).forEach(k => localStorage.removeItem(k))")
+    page.locator('[data-action="select-format"]').select_option('1')
+    rows = page.evaluate("navigator.locks.request('omnidown_queue_v3', "
+                         "() => JSON.parse(localStorage.omnidown_queue_v3 || '[]'))")
+    assert [(it['task_id'], it['_selectedChoiceIdx']) for it in rows] == [('t1', 1)]
+    page.reload()
+    expect(page.locator('[data-action="select-format"]')).to_have_value('1')
+
+
 @pytest.mark.parametrize('action', ['remove', 'clear-history'])
 def test_queue_deletion_is_visible_only_after_commit(web, action):
     page, _, _ = web
@@ -357,21 +435,11 @@ def test_queue_deletion_is_visible_only_after_commit(web, action):
         extract(page)
     else:
         confirm_source_with_h264_available(web)
-    other = page.context.new_page()
-    other.goto(page.url)
-    # Another writer owns the real Web Lock. A disappearing card must be safe
-    # to refresh immediately, including when a different control repaints it.
-    other.evaluate('''() => new Promise(ready => {
-        navigator.locks.request('omnidown_queue_v3', () => new Promise(release => {
-            window.releaseQueue = release;
-            ready();
-        }));
-    })''')
+    other = hold_queue_lock(page)
     try:
-        page.bring_to_front()
         page.locator('[data-action="remove"]' if action == 'remove' else '#btn-clear-history').click()
-        page.wait_for_function('''async () => (await navigator.locks.query()).pending
-            .some(lock => lock.name === 'omnidown_queue_v3')''')
+        wait_for_pending_write(page)
+        page.locator('[data-filter="video"]').click()
         assert page.evaluate('JSON.parse(localStorage.omnidown_queue_v3).length') == 1
         assert page.locator('.task-card').count() == 1
     finally:
