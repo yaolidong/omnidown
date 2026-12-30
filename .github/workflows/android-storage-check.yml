@@ -1,0 +1,56 @@
+name: Android MediaStore recovery
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [benchmark-video-downloader-improvements]
+    paths:
+      - .github/workflows/android-storage-check.yml
+      - client_flutter/android/tests/storage-check.sh
+      - client_flutter/android/app/src/androidTest/**/StorageCheck.kt
+      - client_flutter/android/app/build.gradle.kts
+      - client_flutter/android/app/src/main/kotlin/com/omnidown/omnidown_client/MediaFiles.kt
+      - client_flutter/android/app/src/main/kotlin/com/omnidown/omnidown_client/Transfers.kt
+      - client_flutter/android/app/src/main/kotlin/com/omnidown/omnidown_client/MainActivity.kt
+
+permissions:
+  contents: read
+
+jobs:
+  storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build debug app and instrumentation before starting the emulator
+        working-directory: client_flutter
+        run: |
+          flutter pub get
+          # Flutter supplies the untracked wrapper and local.properties on a fresh checkout.
+          flutter build apk --debug --no-pub --target-platform android-x64
+          cd android
+          ./gradlew -Ptarget-platform=android-x64 :app:assembleDebugAndroidTest
+          ./gradlew --stop
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        env:
+          STORAGE_RUNNER: ${{ runner.environment }}
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash client_flutter/android/tests/storage-check.sh

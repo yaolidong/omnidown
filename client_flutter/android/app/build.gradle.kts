@@ -27,6 +27,7 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        testInstrumentationRunner = "com.omnidown.omnidown_client.StorageCheck"
     }
 
     // Leave release APKs unsigned. Only the isolated signing job holds the private key.
