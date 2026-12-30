@@ -2566,7 +2566,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
 
-                // Sleek Single-Row Minimalist Bottom Preset Dock
+                // Responsive Minimalist Bottom Preset Dock (zero clipping on narrow mobile screens)
                 Container(
                   decoration: BoxDecoration(
                     color: p.barGlass,
@@ -2577,70 +2577,105 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 14, vertical: 9),
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            minWidth: MediaQuery.of(context).size.width - 28 > 0
-                                ? (isWide
-                                    ? 872
-                                    : MediaQuery.of(context).size.width - 28)
-                                : 0,
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final presetCapsule = OmniSegmentedCapsule<String>(
+                            palette: p,
+                            items: const [
+                              ('best', '最佳 MP4'),
+                              ('audio', '仅 MP3'),
+                              ('manual', '手动'),
+                            ],
+                            selected: _preset,
+                            onChanged: (v) {
+                              setState(() => _preset = v);
+                              _savePrefs();
+                            },
+                          );
+                          final autoToggle = OmniTogglePill(
+                            palette: p,
+                            label: '自动下载',
+                            value: _preset != 'manual' && _autoDownload,
+                            onChanged: (v) {
+                              if (_preset == 'manual') {
+                                _showSnack('手动模式会等待你选择格式');
+                                return;
+                              }
+                              setState(() => _autoDownload = v);
+                              _savePrefs();
+                            },
+                          );
+                          final h264Toggle = OmniTogglePill(
+                            palette: p,
+                            label: 'H.264',
+                            value: _forceH264,
+                            onChanged: (v) {
+                              setState(() => _forceH264 = v);
+                              _savePrefs();
+                            },
+                          );
+                          final directHint = Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              OmniSegmentedCapsule<String>(
-                                palette: p,
-                                items: const [
-                                  ('best', '最佳 MP4'),
-                                  ('audio', '仅 MP3'),
-                                  ('manual', '手动'),
-                                ],
-                                selected: _preset,
-                                onChanged: (v) {
-                                  setState(() => _preset = v);
-                                  _savePrefs();
-                                },
+                              Icon(
+                                Icons.info_outline_rounded,
+                                size: 13,
+                                color: p.textMuted,
                               ),
-                              const SizedBox(width: 10),
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (_api.isStandaloneMode)
-                                    const TextButton(
-                                      onPressed: null,
-                                      child: Text('H.264 · 直连不支持转码，请连接服务端'),
-                                    )
-                                  else
-                                    OmniTogglePill(
-                                      palette: p,
-                                      label: 'H.264',
-                                      value: _forceH264,
-                                      onChanged: (v) {
-                                        setState(() => _forceH264 = v);
-                                        _savePrefs();
-                                      },
-                                    ),
-                                  const SizedBox(width: 6),
-                                  OmniTogglePill(
-                                    palette: p,
-                                    label: '自动下载',
-                                    value: _preset != 'manual' && _autoDownload,
-                                    onChanged: (v) {
-                                      if (_preset == 'manual') {
-                                        _showSnack('手动模式会等待你选择格式');
-                                        return;
-                                      }
-                                      setState(() => _autoDownload = v);
-                                      _savePrefs();
-                                    },
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  'H.264 · 直连不支持转码，请连接服务端',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: p.textMuted,
+                                    height: 1.25,
                                   ),
-                                ],
+                                ),
                               ),
                             ],
-                          ),
-                        ),
+                          );
+
+                          final controls = SizedBox(
+                            width: double.infinity,
+                            child: Wrap(
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                presetCapsule,
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (!_api.isStandaloneMode) ...[
+                                      h264Toggle,
+                                      const SizedBox(width: 6),
+                                    ] else if (constraints.maxWidth >= 620) ...[
+                                      directHint,
+                                      const SizedBox(width: 10),
+                                    ],
+                                    autoToggle,
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+
+                          if (_api.isStandaloneMode &&
+                              constraints.maxWidth < 620) {
+                            return Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                controls,
+                                const SizedBox(height: 6),
+                                directHint,
+                              ],
+                            );
+                          }
+                          return controls;
+                        },
                       ),
                     ),
                   ),

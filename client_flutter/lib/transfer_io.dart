@@ -384,6 +384,39 @@ class _NativeTransfer {
     });
   }
 
+  static bool _isTextTarget(String path) {
+    final ext = paths.extension(path).toLowerCase();
+    return const {'.srt', '.vtt', '.ass', '.ssa', '.lrc', '.txt'}.contains(ext);
+  }
+
+  static String? _rejectPrefixBytes(List<int> raw) {
+    var start = 0;
+    if (raw.length >= 3 &&
+        raw[0] == 0xEF &&
+        raw[1] == 0xBB &&
+        raw[2] == 0xBF) {
+      start = 3;
+    }
+    while (start < raw.length && raw[start] <= 0x20) {
+      start++;
+    }
+    if (start >= raw.length) return null;
+    final sample = String.fromCharCodes(
+      raw.sublist(start, math.min(raw.length, start + 96)),
+    ).toLowerCase();
+    if (sample.startsWith('#extm3u')) {
+      return '检测到 HLS 流媒体索引（.m3u8），手机直连无法保存为 MP4，请连接服务端下载';
+    }
+    if (sample.startsWith('<mpd') ||
+        (sample.startsWith('<?xml') && sample.contains('<mpd'))) {
+      return '检测到 DASH 流媒体索引，手机直连无法保存为 MP4，请连接服务端下载';
+    }
+    if (sample.startsWith('<!doctype html') || sample.startsWith('<html')) {
+      return '响应不是可下载的媒体，请检查登录状态';
+    }
+    return null;
+  }
+
   Future<String> _receive(String url, Map<String, String>? headers) async {
     final source = sha256
         .convert(utf8.encode(service.resolveUrl(url)))
@@ -402,6 +435,11 @@ class _NativeTransfer {
         throw DownloadFailure.response(status, response.headers);
       }
       final type = response.headers['content-type']?.toLowerCase() ?? '';
+      if (type.contains('mpegurl') || type.contains('dash+xml')) {
+        throw const DownloadFailure(
+          '检测到 HLS/DASH 流媒体索引（.m3u8），手机直连无法保存为 MP4，请连接服务端下载',
+        );
+      }
       if (type.startsWith('text/html') ||
           type.startsWith('application/json') ||
           type.startsWith('application/xhtml') ||
@@ -455,6 +493,9 @@ class _NativeTransfer {
         checkpointSize = received;
       }
 
+      final sniffBinary = received == 0 && !_isTextTarget(partial.target.path);
+      final sniffBuffer = <int>[];
+      var discardPartial = false;
       final chunks = StreamIterator(response.stream);
       final file = await partial.data.open(
         mode: received > 0 ? FileMode.append : FileMode.write,
@@ -471,6 +512,17 @@ class _NativeTransfer {
             throw const DownloadFailure('响应超出文件长度', status: 416);
           }
           token.check(received);
+          if (sniffBinary && sniffBuffer.length < 128) {
+            final need = 128 - sniffBuffer.length;
+            sniffBuffer.addAll(
+              chunk.length <= need ? chunk : chunk.sublist(0, need),
+            );
+            final rejected = _rejectPrefixBytes(sniffBuffer);
+            if (rejected != null) {
+              discardPartial = true;
+              throw DownloadFailure(rejected);
+            }
+          }
           await file.writeFrom(chunk);
           digest?.add(chunk);
           received += chunk.length;
@@ -499,7 +551,9 @@ class _NativeTransfer {
       } finally {
         unawaited(chunks.cancel());
         await file.close();
-        if (!token.isCanceled && (received < total || token.isPaused)) {
+        if (discardPartial) {
+          await partial.reset();
+        } else if (!token.isCanceled && (received < total || token.isPaused)) {
           await checkpoint();
         }
       }

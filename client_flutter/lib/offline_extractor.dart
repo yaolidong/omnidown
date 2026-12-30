@@ -823,6 +823,17 @@ class OfflineExtractor {
     return null;
   }
 
+  static bool _isManifestStreamUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || !const {'http', 'https'}.contains(uri.scheme)) {
+      return false;
+    }
+    final path = uri.path.toLowerCase();
+    return path.endsWith('.m3u8') ||
+        path.endsWith('.m3u') ||
+        path.endsWith('.mpd');
+  }
+
   static ExtractedMedia? parseKuaishouHtml(
       String html, String sourceUrl, String resolvedUrl) {
     final state = _extractBalancedJson(html, 'window.__APOLLO_STATE__') ??
@@ -837,61 +848,113 @@ class OfflineExtractor {
 
     final photoId = (photoNode['id'] ?? photoNode['photoId'] ?? 'ks').toString();
     final title = (photoNode['caption'] ?? '快手无水印作品').toString();
-    final authorNode = _findFirstMapWithKey(state, 'name');
-    final author = (authorNode?['name'] ?? '快手创作者').toString();
+    final directUser = photoNode['userName']?.toString().trim() ?? '';
+    final authorNode = directUser.isEmpty ? _findFirstMapWithKey(state, 'name') : null;
+    final author = directUser.isNotEmpty
+        ? directUser
+        : (authorNode?['name'] ?? '快手创作者').toString();
 
     final variants = <MediaVariant>[];
     final gallery = <GalleryItem>[];
-    String? cover = photoNode['coverUrl']?.toString();
+    final seenUrls = <String>{};
+    var sawManifest = false;
+
+    String? cover = _normHttps(photoNode['coverUrl']?.toString());
+    if (cover == null) {
+      final coverUrls = photoNode['coverUrls'] as List<dynamic>? ?? const [];
+      for (final entry in coverUrls) {
+        final raw = entry is Map ? entry['url']?.toString() : entry?.toString();
+        final norm = _normHttps(raw);
+        if (norm != null) {
+          cover = norm;
+          break;
+        }
+      }
+    }
+
+    bool acceptDirectVideoUrl(String u) {
+      final trimmed = u.trim();
+      if (!trimmed.startsWith('http')) return false;
+      if (_isManifestStreamUrl(trimmed)) {
+        sawManifest = true;
+        return false;
+      }
+      return seenUrls.add(trimmed);
+    }
 
     final manifest = photoNode['manifest'] as Map<String, dynamic>?;
     final adaptList = manifest?['adaptationSet'] as List<dynamic>? ?? [];
     for (final a in adaptList.whereType<Map<String, dynamic>>()) {
       final reps = a['representation'] as List<dynamic>? ?? [];
       for (final r in reps.whereType<Map<String, dynamic>>()) {
-        final u = (r['url'] ?? '').toString();
-        if (u.startsWith('http')) {
+        final candidates = <String>[
+          (r['url'] ?? '').toString(),
+          for (final b in (r['backupUrl'] as List<dynamic>? ?? const []))
+            b.toString(),
+        ];
+        String? chosen;
+        for (final c in candidates) {
+          if (acceptDirectVideoUrl(c)) {
+            chosen = c.trim();
+            break;
+          }
+        }
+        if (chosen != null) {
           final h = r['height'] is int ? r['height'] as int : null;
+          final w = r['width'] is int ? r['width'] as int : null;
           final q = (r['qualityLabel'] ?? (h != null ? '${h}p' : 'HD')).toString();
           variants.add(MediaVariant(
             id: 'off_ks_${variants.length + 1}',
             label: '$q 无水印 MP4',
             format: 'mp4',
             quality: q,
+            width: w,
             height: h,
             isAudioOnly: false,
-            downloadUrl: u,
+            downloadUrl: chosen,
+          ));
+        }
+      }
+    }
+
+    final photoHeight = photoNode['height'] is int ? photoNode['height'] as int : null;
+    final photoWidth = photoNode['width'] is int ? photoNode['width'] as int : null;
+    final defaultQuality = photoHeight != null ? '${photoHeight}p' : 'HD';
+
+    if (variants.isEmpty) {
+      for (final key in const ['photoUrl', 'photoH265Url']) {
+        final pUrl = (photoNode[key] ?? '').toString();
+        if (acceptDirectVideoUrl(pUrl)) {
+          variants.add(MediaVariant(
+            id: 'off_ks_${variants.length + 1}',
+            label: '$defaultQuality 无水印 MP4',
+            format: 'mp4',
+            quality: defaultQuality,
+            width: photoWidth,
+            height: photoHeight,
+            isAudioOnly: false,
+            downloadUrl: pUrl.trim(),
           ));
         }
       }
     }
 
     if (variants.isEmpty) {
-      final pUrl = (photoNode['photoUrl'] ?? '').toString();
-      if (pUrl.startsWith('http')) {
-        variants.add(MediaVariant(
-          id: 'off_ks_1',
-          label: '高清无水印 MP4',
-          format: 'mp4',
-          quality: 'HD',
-          isAudioOnly: false,
-          downloadUrl: pUrl,
-        ));
-      } else {
-        final mvList = photoNode['mainMvUrls'] as List<dynamic>? ?? [];
-        for (final m in mvList.whereType<Map<String, dynamic>>()) {
-          final u = (m['url'] ?? '').toString();
-          if (u.startsWith('http')) {
-            variants.add(MediaVariant(
-              id: 'off_ks_1',
-              label: '高清无水印 MP4',
-              format: 'mp4',
-              quality: 'HD',
-              isAudioOnly: false,
-              downloadUrl: u,
-            ));
-            break;
-          }
+      final mvList = photoNode['mainMvUrls'] as List<dynamic>? ?? [];
+      for (final m in mvList.whereType<Map<String, dynamic>>()) {
+        final u = (m['url'] ?? '').toString();
+        if (acceptDirectVideoUrl(u)) {
+          variants.add(MediaVariant(
+            id: 'off_ks_${variants.length + 1}',
+            label: '$defaultQuality 无水印 MP4',
+            format: 'mp4',
+            quality: defaultQuality,
+            width: photoWidth,
+            height: photoHeight,
+            isAudioOnly: false,
+            downloadUrl: u.trim(),
+          ));
+          break;
         }
       }
     }
@@ -917,7 +980,12 @@ class OfflineExtractor {
       }
     }
 
-    if (variants.isEmpty && gallery.isEmpty) return null;
+    if (variants.isEmpty && gallery.isEmpty) {
+      if (sawManifest) {
+        throw Exception('快手该作品仅提供 HLS（.m3u8）流媒体，手机直连不支持合并，请连接服务端下载');
+      }
+      return null;
+    }
 
     return ExtractedMedia(
       taskId: 'off_ks_$photoId',
@@ -944,6 +1012,7 @@ class OfflineExtractor {
     String url, {
     String? cookie,
   }) async {
+    Object? manifestFailure;
     for (final ua in const [_desktopUa, _mobileUa]) {
       final hdrs = <String, String>{
         'User-Agent': ua,
@@ -955,7 +1024,14 @@ class OfflineExtractor {
             await _fetchHtmlFollowRedirects(url, headers: hdrs);
         final parsed = parseKuaishouHtml(html, url, resolved);
         if (parsed != null) return parsed;
-      } catch (_) {}
+      } catch (e) {
+        if (e.toString().contains('.m3u8')) {
+          manifestFailure = e;
+        }
+      }
+    }
+    if (manifestFailure != null) {
+      throw manifestFailure;
     }
     throw Exception('快手页面触发滑块验证，请在右上角设置中填入快手 Cookie 后重试');
   }
@@ -1005,7 +1081,7 @@ class OfflineExtractor {
     for (final entry in pbList.whereType<Map<String, dynamic>>()) {
       final playInfo = entry['play_info'] as Map<String, dynamic>? ?? {};
       final u = (playInfo['url'] ?? '').toString();
-      if (u.startsWith('http') && seenUrls.add(u)) {
+      if (u.startsWith('http') && !_isManifestStreamUrl(u) && seenUrls.add(u)) {
         final qDesc = (playInfo['quality_desc'] ?? playInfo['label'] ?? 'HD').toString();
         final h = playInfo['height'] is int ? playInfo['height'] as int : null;
         variants.add(MediaVariant(
@@ -1028,7 +1104,7 @@ class OfflineExtractor {
       ('SD', 'stream_url'),
     ]) {
       final u = (mediaInfo[entry.$2] ?? '').toString();
-      if (u.startsWith('http') && seenUrls.add(u)) {
+      if (u.startsWith('http') && !_isManifestStreamUrl(u) && seenUrls.add(u)) {
         variants.add(MediaVariant(
           id: 'off_wb_${variants.length + 1}',
           label: '${entry.$1} MP4',

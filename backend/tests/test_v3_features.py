@@ -456,6 +456,78 @@ def test_kuaishou_detector_and_apollo_parser():
     assert media.gif_convert_url is not None
 
 
+def test_kuaishou_prefers_direct_mp4_over_hls_and_marks_hls_proxy_entry():
+    from app.proxy import _extract_token_from_url, store
+
+    init_state = {
+        "page": {
+            "photo": {
+                "photoId": "3xzgftrr5zvdp7q",
+                "caption": "快手 HLS 与直链共存测试",
+                "userName": "真实作者",
+                "duration": 22000,
+                "height": 720,
+                "width": 1536,
+                "coverUrls": [{"url": "https://p2.a.kwimgs.com/cover.jpg"}],
+                "soundTrack": {"name": "背景原声"},
+                "manifest": {
+                    "adaptationSet": [
+                        {
+                            "representation": [
+                                {
+                                    "url": "https://v23-vod-3.kwaicdn.com/vod-rt-remux/hls-ts/v0/enc_519_b.mp4/519_1446_hlsob.m3u8?pkey=1",
+                                    "height": 720,
+                                    "width": 1536,
+                                    "qualityLabel": "高清",
+                                    "avgBitrate": 900,
+                                },
+                                {
+                                    "url": "https://v23-vod-3.kwaicdn.com/bs3/video-hls/519_2480_hlsfsl200hd15.m3u8?pkey=2",
+                                    "height": 720,
+                                    "width": 1536,
+                                    "qualityLabel": "高清",
+                                    "avgBitrate": 628,
+                                },
+                            ]
+                        }
+                    ]
+                },
+                "mainMvUrls": [
+                    {
+                        "cdn": "tymov2.a.kwimgs.com",
+                        "url": "https://tymov2.a.kwimgs.com/upic/2026/10/21/09/direct_video.mp4?clientCacheKey=3xzgftrr5zvdp7q_b.mp4",
+                    }
+                ],
+            }
+        }
+    }
+    html = f"<html><script>window.INIT_STATE = {json.dumps(init_state)};</script></html>"
+    media = parse_kuaishou_page_data(
+        html,
+        "https://www.kuaishou.com/short-video/3xzgftrr5zvdp7q",
+        "https://m.gifshow.com/fw/photo/3xzgftrr5zvdp7q",
+    )
+    assert media is not None
+    assert media.author == "真实作者"
+    assert media.cover_url is not None
+    assert len(media.variants) >= 2
+    first_tok = _extract_token_from_url(media.variants[0].download_url)
+    first_entry = store.get(first_tok)
+    assert first_entry is not None
+    assert first_entry.target_url.startswith("https://tymov2.a.kwimgs.com/")
+    assert first_entry.is_hls is False
+
+    hls_entries = []
+    for variant in media.variants[1:]:
+        tok = _extract_token_from_url(variant.download_url)
+        entry = store.get(tok)
+        assert entry is not None
+        if ".m3u8" in entry.target_url:
+            hls_entries.append(entry)
+    assert hls_entries, "expected HLS fallback variants to remain available on server"
+    assert all(entry.is_hls is True for entry in hls_entries)
+
+
 def test_weibo_detector_and_mobile_status_video_and_livephoto():
     assert detect_platform("https://weibo.com/tv/show/1034:5012345678901234") == "weibo"
     assert extract_weibo_refs("https://weibo.com/12345/O9abcDEF") == ("O9abcDEF", None)

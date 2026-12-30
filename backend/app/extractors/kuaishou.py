@@ -5,6 +5,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -70,6 +71,11 @@ def _extract_balanced_json(html: str, marker: str) -> dict[str, Any] | None:
                 except json.JSONDecodeError:
                     return None
     return None
+
+
+def _is_hls_url(url: str) -> bool:
+    path = urlparse(url.strip()).path.lower()
+    return path.endswith(".m3u8") or path.endswith(".m3u")
 
 
 def _normalize_cdn_url(u: str, domain_host: str = "") -> str:
@@ -150,7 +156,8 @@ def parse_kuaishou_page_data(
     safe_base = sanitize_filename(f"{author_name}_{title[:40]}")
     headers = {"User-Agent": _DESKTOP_UA, "Referer": "https://www.kuaishou.com/"}
 
-    variants: list[MediaVariant] = []
+    direct_variants: list[MediaVariant] = []
+    hls_variants: list[MediaVariant] = []
     gallery: list[GalleryImage] = []
     seen_urls: set[str] = set()
 
@@ -173,6 +180,7 @@ def parse_kuaishou_page_data(
                     if not u.startswith("http") or u in seen_urls:
                         continue
                     seen_urls.add(u)
+                    hls = _is_hls_url(u)
                     h = r.get("height")
                     w = r.get("width")
                     q = f"{h}p" if h else (str(r.get("qualityLabel") or "HD"))
@@ -181,16 +189,18 @@ def parse_kuaishou_page_data(
                         headers=headers,
                         filename=f"{safe_base}_{q}.mp4",
                         content_type="video/mp4",
+                        is_hls=hls,
                         meta_title=title,
                         meta_author=author_name,
                         duration_seconds=duration_seconds,
                         platform="kuaishou",
                         source_page_url=source_url,
                     )
-                    variants.append(
+                    bucket = hls_variants if hls else direct_variants
+                    bucket.append(
                         MediaVariant(
-                            id=f"ks_rep_{len(variants) + 1}",
-                            label=f"{q} 无水印 MP4",
+                            id=f"ks_rep_{len(direct_variants) + len(hls_variants) + 1}",
+                            label=f"{q} 无水印 {'HLS' if hls else 'MP4'}",
                             format="mp4",
                             quality=q,
                             width=w,
@@ -208,6 +218,7 @@ def parse_kuaishou_page_data(
         raw_u = str(pnode.get(key) or "").strip()
         if raw_u.startswith("http") and raw_u not in seen_urls:
             seen_urls.add(raw_u)
+            hls = _is_hls_url(raw_u)
             h = pnode.get("height") if isinstance(pnode.get("height"), int) else None
             w = pnode.get("width") if isinstance(pnode.get("width"), int) else None
             q = f"{h}p" if h else "HD"
@@ -216,13 +227,15 @@ def parse_kuaishou_page_data(
                 headers=headers,
                 filename=f"{safe_base}_{q}.mp4",
                 content_type="video/mp4",
+                is_hls=hls,
                 meta_title=title,
                 meta_author=author_name,
                 duration_seconds=duration_seconds,
                 platform="kuaishou",
                 source_page_url=source_url,
             )
-            variants.append(
+            bucket = hls_variants if hls else direct_variants
+            bucket.append(
                 MediaVariant(
                     id=f"ks_{key}",
                     label=f"{q} {tag_label}",
@@ -240,26 +253,36 @@ def parse_kuaishou_page_data(
             u = str(mv.get("url") or "").strip()
             if u.startswith("http") and u not in seen_urls:
                 seen_urls.add(u)
+                hls = _is_hls_url(u)
+                h = pnode.get("height") if isinstance(pnode.get("height"), int) else None
+                w = pnode.get("width") if isinstance(pnode.get("width"), int) else None
+                q = f"{h}p" if h else "HD"
                 tok = register_proxy_token(
                     u,
                     headers=headers,
-                    filename=f"{safe_base}.mp4",
+                    filename=f"{safe_base}_{q}.mp4",
                     content_type="video/mp4",
+                    is_hls=hls,
                     meta_title=title,
                     meta_author=author_name,
                     duration_seconds=duration_seconds,
                     platform="kuaishou",
                     source_page_url=source_url,
                 )
-                variants.append(
+                bucket = hls_variants if hls else direct_variants
+                bucket.append(
                     MediaVariant(
-                        id=f"ks_mv_{len(variants) + 1}",
-                        label="高清无水印 MP4",
+                        id=f"ks_mv_{len(direct_variants) + len(hls_variants) + 1}",
+                        label=f"{q} 高清无水印 MP4" if not hls else f"{q} 无水印 HLS",
                         format="mp4",
-                        quality="HD",
+                        quality=q,
+                        width=w,
+                        height=h,
                         download_url=f"/api/v1/stream?token={tok}",
                     )
                 )
+
+    variants = direct_variants + hls_variants
 
     # 3. Atlas image gallery notes
     if atlas_node:
