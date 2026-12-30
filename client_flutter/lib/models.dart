@@ -250,6 +250,7 @@ class ExtractedMedia {
   String? gifConvertUrl;
   String? zipDownloadUrl;
   bool alreadyDownloaded;
+  final Set<String> archivedOutputs = {};
   final String extractorEngine;
   Map<String, String>? directHeaders;
 
@@ -387,6 +388,10 @@ class ExtractedMedia {
       }
     }
     if (url == null || url.isEmpty) return false;
+    if (activeForceH264 && (fresh.extractorEngine.startsWith('offline_') ||
+        !isConversionStream(url, activeService ?? ''))) {
+      return false;
+    }
     final job = activeJobPayload;
     if (job != null) {
       final token = Uri.tryParse(url)?.queryParameters['token'];
@@ -472,13 +477,18 @@ class ExtractedMedia {
     final variant = variants
         .where((v) => v.downloadUrl == activeDownloadUrl)
         .firstOrNull;
+    _delivered[part] = _spec(part, variant, savingGallery, activeForceH264);
+    return _deliveryKey;
+  }
+
+  String _spec(String part, MediaVariant? variant, bool savingGallery, bool activeForceH264) {
     final photos = [...gallery]
       ..sort(
         (a, b) => (a.identity ?? a.index.toString()).compareTo(
           b.identity ?? b.index.toString(),
         ),
       );
-    _delivered[part] = jsonEncode(
+    return jsonEncode(
       part == 'gallery'
           ? [
               savingGallery ? 'album' : 'zip',
@@ -496,11 +506,60 @@ class ExtractedMedia {
               activeForceH264 ? 'h264' : 'source',
             ],
     );
+  }
+
+  String? get _deliveryKey {
     if (!_requiredMembers.every(_delivered.containsKey)) return null;
     final parts = _requiredMembers.toList()..sort();
     return jsonEncode([
       for (final id in parts) [id, jsonDecode(_delivered[id]!)],
     ]);
+  }
+
+  bool shouldSkipOutput(String preset, {
+    bool explicit = false,
+    bool forceH264 = false,
+    bool album = false,
+    Iterable<ExtractedMedia> history = const [],
+  }) {
+    if (explicit || preset == 'manual' || _requiredMembers.length != 1) return false;
+    final part = _requiredMembers.single;
+    MediaVariant? variant;
+    if (part == 'gallery') {
+      if (selectedIndex != null || preset == 'audio' || gallery.isEmpty ||
+          gallery.any((g) => g.identity == null)) {
+        return false;
+      }
+      album = album || zipDownloadUrl == null;
+    } else {
+      final choice = selectedOutput(preset, selectedIndex);
+      if (choice == null || choice.index < 0 || _outputMember(choice.url) != part) return false;
+      variant = variants[choice.index];
+      final primary = variants.where((v) => mediaKind == 'audio' || !v.isAudioOnly);
+      if (variant.memberId?.isNotEmpty != true && primary.length > 1 &&
+          (platform == 'twitter_x' || primary.map((v) => v.quality).toSet().length != primary.length)) {
+        return false;
+      }
+      forceH264 = forceH264 && choice.isVideo;
+    }
+    final key = jsonEncode([[part, jsonDecode(_spec(part, variant, album, forceH264))]]);
+    if (archivedOutputs.contains(key)) return true;
+    return sourceUrl.isNotEmpty && history.any((old) =>
+      old.platform == platform && old.sourceUrl == sourceUrl &&
+      old.resolvedUrl == resolvedUrl && old._deliveryKey == key);
+  }
+
+  static bool isConversionStream(String url, String base) {
+    final uri = Uri.tryParse(url);
+    final endpoint = Uri.tryParse('${base.replaceFirst(RegExp(r'/+$'), '')}/api/v1/stream');
+    if (uri == null || uri.userInfo.isNotEmpty ||
+        uri.queryParameters['token']?.trim().isNotEmpty != true) {
+      return false;
+    }
+    if (!uri.hasAuthority && !uri.hasScheme) return uri.path == '/api/v1/stream';
+    return endpoint != null && uri.scheme == endpoint.scheme &&
+        uri.host == endpoint.host && uri.port == endpoint.port &&
+        uri.path == endpoint.path;
   }
 
   List<DownloadChoice> get outputChoices => [
@@ -617,6 +676,8 @@ class ExtractedMedia {
       savedPath: json['saved_path']?.toString(),
       statusText: (json['status_text'] ?? '').toString(),
     );
+    final archived = json['archived_outputs'];
+    if (archived is List) media.archivedOutputs.addAll(archived.whereType<String>());
     final deliveries = json['delivered'];
     if (deliveries is Map<String, dynamic>) {
       for (final key in media._requiredMembers) {
@@ -750,6 +811,7 @@ class PlaylistEntryItem {
           ? (json['duration_seconds'] as num).toDouble()
           : null,
       alreadyDownloaded: json['already_downloaded'] == true,
+      selected: json['already_downloaded'] != true,
     );
   }
 }

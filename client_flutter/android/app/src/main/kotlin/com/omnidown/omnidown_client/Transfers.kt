@@ -32,20 +32,48 @@ internal fun allowedFile(path: String, roots: List<File>): File {
     return canonical
 }
 
+internal data class Publication(val path: String, val uri: String, val size: Long, val stamp: Long) {
+    fun release(source: String, roots: List<File>, key: String) {
+        if (source != path) return
+        val file = ownedStage(source, roots, key) ?: return
+        releaseStagedCopy(file, roots, size, stamp)
+    }
+
+    fun recover(source: String, visible: (String, Long) -> Boolean): String? =
+        uri.takeIf { source == path && uri.isNotEmpty() && size > 0 && visible(uri, size) }
+}
+
+internal fun ownedStage(path: String, roots: List<File>, key: String): File? {
+    if (!Regex("[a-f0-9]{32}(/album/[0-9]+)?").matches(key)) return null
+    val attempt = File(path).parentFile ?: return null
+    if (!Regex("[a-f0-9]{32}").matches(attempt.name) ||
+        attempt.parentFile?.name != key.replace('/', '-')) return null
+    return runCatching { strictStage(path, roots) }.getOrNull()
+}
+
+private fun strictStage(path: String, roots: List<File>): File {
+    val root = roots.first { path.startsWith(it.path + "/.exports/") }
+    require(root.canonicalFile == File(root.parentFile!!.canonicalFile, root.name))
+    val file = allowedFile(path, listOf(File(root, ".exports")))
+    require(File(path).path == path && file.path == root.canonicalPath + path.removePrefix(root.path))
+    return file
+}
+
 // Public files and user-selected directories never enter the cleanup path.
 internal fun releaseStagedCopy(file: File, roots: List<File>, expected: Long, stamp: Long) {
     runCatching {
-        val staged = allowedFile(file.path, roots.map { File(it, ".exports") })
+        val staged = strictStage(file.path, roots)
         if (staged.length() == expected && staged.lastModified() == stamp) staged.delete()
     }
 }
 
 internal fun publish(
     expected: Long, copy: () -> Long, size: () -> Long, commit: () -> Int,
-    visible: () -> Boolean, rollback: () -> Int
+    visible: () -> Boolean, rollback: () -> Int, beforeCommit: () -> Unit = {}
 ) {
     try {
         check(expected > 0 && copy() == expected && size() == expected) { "Incomplete MediaStore copy" }
+        beforeCommit()
         check(commit() == 1 && visible()) { "MediaStore publication failed" }
     } catch (failure: Throwable) {
         try {

@@ -1094,22 +1094,28 @@ class OfflineExtractor {
     String? cookie,
   }) async {
     var resolved = url;
-    final bvRe = RegExp(r'(BV[0-9A-Za-z]{10})');
-    var bvMatch = bvRe.firstMatch(resolved);
+    final bvRe = RegExp(r'(?:^|/)(BV[0-9A-Za-z]{10})(?:/|$)');
+    var bvMatch = bvRe.firstMatch(Uri.parse(resolved).path);
     if (bvMatch == null) {
       final (fin, _, _) = await _fetchHtmlFollowRedirects(
         url,
         headers: const {'User-Agent': _mobileUa},
       );
       resolved = fin;
-      bvMatch = bvRe.firstMatch(resolved);
+      bvMatch = bvRe.firstMatch(Uri.parse(resolved).path);
     }
     final bvid = bvMatch?.group(1);
     if (bvid == null) {
       throw Exception('未能从 B站链接中识别出 BV 号');
     }
 
-    final pageParam = int.tryParse(Uri.tryParse(resolved)?.queryParameters['p'] ?? '1') ?? 1;
+    final params = Uri.parse(url).queryParametersAll['p'] ??
+        Uri.parse(resolved).queryParametersAll['p'] ?? const ['1'];
+    final rawPage = params.singleOrNull ?? '';
+    final pageParam = int.tryParse(rawPage);
+    if (!RegExp(r'^\d+$').hasMatch(rawPage) || pageParam == null || pageParam < 1) {
+      throw Exception('B站分 P 参数无效，请检查链接');
+    }
     final hdrs = <String, String>{
       'User-Agent': _desktopUa,
       'Referer': 'https://www.bilibili.com/video/$bvid',
@@ -1125,37 +1131,87 @@ class OfflineExtractor {
       throw Exception('B站视频信息获取失败: ${viewJson['message'] ?? viewResp.statusCode}');
     }
 
-    final pages = (vData['pages'] as List<dynamic>? ?? [])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    var cid = vData['cid'];
-    if (pages.isNotEmpty) {
-      final idx = (pageParam - 1).clamp(0, pages.length - 1);
-      cid = pages[idx]['cid'] ?? cid;
+    final pages = vData['pages'] as List? ?? const [];
+    final numbered = pages.whereType<Map>().any((p) => p.containsKey('page'));
+    final page = numbered
+        ? pages.whereType<Map>().where((p) => '${p['page']}' == '$pageParam').singleOrNull
+        : pages.isEmpty && pageParam == 1 && (vData['videos'] ?? 1) == 1
+            ? vData
+            : pages.elementAtOrNull(pageParam - 1);
+    final cid = page is Map ? int.tryParse('${page['cid']}') : null;
+    if (page is! Map || cid == null || cid <= 0) {
+      throw Exception('未找到 B站第 $pageParam P，请检查分 P 范围');
+    }
+    final duration = page['duration'] ?? (pages.length <= 1 ? vData['duration'] : null);
+    final dur = duration is num ? duration.toDouble() : null;
+    final base = 'https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80';
+    Future<Map?> play(String options) async {
+      final response = await _platformApi(Uri.parse('$base&$options'), headers: hdrs);
+      final body = jsonDecode(utf8.decode(response.bodyBytes));
+      if (body is! Map || (body['code'] ?? 0) != 0) return null;
+      final data = body['data'];
+      if (data is! Map || '${data['cid'] ?? cid}' != '$cid' ||
+          (data['bvid'] ?? bvid) != bvid) {
+        return null;
+      }
+      return data;
     }
 
-    final playResp = await _platformApi(
-          Uri.parse(
-              'https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80&platform=html5&high_quality=1'),
-          headers: hdrs,
-        )
-        .timeout(const Duration(seconds: 12));
-    final playJson = jsonDecode(utf8.decode(playResp.bodyBytes)) as Map<String, dynamic>;
-    final pData = playJson['data'] as Map<String, dynamic>?;
-    final durlList = (pData?['durl'] as List<dynamic>? ?? [])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    if (durlList.isEmpty || !(durlList.first['url']?.toString().startsWith('http') ?? false)) {
-      throw Exception('未能获取 B站 MP4 直链');
+    final initial = await play('platform=html5&high_quality=1');
+    final originalLength = initial?['timelength'];
+    Map? completeMp4(Map? data) {
+      final segments = data?['durl'];
+      if (segments is! List || segments.length != 1) return null;
+      final file = segments.single;
+      if (file is! Map || (file['order'] ?? 1) != 1) return null;
+      final uri = Uri.tryParse('${file['url']}');
+      final format = data?['format']?.toString().toLowerCase();
+      if (uri == null || !['http', 'https'].contains(uri.scheme) || uri.host.isEmpty ||
+          !(format?.contains('mp4') ?? uri.path.toLowerCase().endsWith('.mp4'))) {
+        return null;
+      }
+      final original = initial?['durl'];
+      final length = file['length'] ?? data?['timelength'];
+      if (original is List && original.length > 1) {
+        if (length is! num || length <= 0) return null;
+        for (final segment in original.whereType<Map>()) {
+          final part = Uri.tryParse('${segment['url']}');
+          if (part?.host == uri.host && part?.path == uri.path) return null;
+        }
+      }
+      if (length is num) {
+        for (final expected in [originalLength, data?['timelength'], dur == null ? null : dur * 1000]) {
+          if (expected is num && expected > 0 && (length - expected).abs() > 1500) {
+            return null;
+          }
+        }
+      }
+      return file;
     }
 
-    final mp4Url = durlList.first['url'].toString();
-    final fsize = durlList.first['size'] is int ? durlList.first['size'] as int : null;
-    final title = (vData['title'] ?? 'Bilibili_$bvid').toString();
+    var stream = initial;
+    var file = completeMp4(stream);
+    if (file == null) {
+      // fnval=1 requests a progressive MP4 for the same page, never DASH fragments.
+      try {
+        stream = await play('platform=pc&fnval=1&fnver=0&otype=json');
+        file = completeMp4(stream);
+      } on Exception {
+        file = null;
+      }
+    }
+    if (file == null) {
+      throw Exception('B站第 $pageParam P 为分段或无法确认完整 MP4，请连接服务端下载');
+    }
+    final mp4Url = file['url'] as String;
+    final fsize = file['size'] is int ? file['size'] as int : null;
+    final quality = stream?['quality'] == null ? 'MP4' : 'QN${stream!['quality']}';
+    final part = page['part']?.toString().trim() ?? '';
+    final title = '${vData['title'] ?? 'Bilibili_$bvid'}${pages.length > 1 ? ' · P$pageParam $part' : ''}';
     final owner = (vData['owner'] as Map<String, dynamic>? ?? {});
     final author = (owner['name'] ?? 'B站 UP主').toString();
     final cover = _normHttps(vData['pic']?.toString());
-    final dur = vData['duration'] is num ? (vData['duration'] as num).toDouble() : null;
+
 
     return ExtractedMedia(
       taskId: 'off_bili_${bvid}_$pageParam',
@@ -1171,9 +1227,9 @@ class OfflineExtractor {
       variants: [
         MediaVariant(
           id: 'off_bili_mp4',
-          label: '高清 MP4 直链',
+          label: '$quality · MP4 直链',
           format: 'mp4',
-          quality: 'HD',
+          quality: quality,
           filesize: fsize,
           isAudioOnly: false,
           downloadUrl: mp4Url,

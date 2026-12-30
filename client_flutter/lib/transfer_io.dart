@@ -127,6 +127,49 @@ class _PrefixDigest {
   }
 }
 
+Future<bool> _safeDirectory(Directory root, Directory child) async {
+  var current = child.absolute;
+  while (true) {
+    if (await FileSystemEntity.type(current.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return false;
+    }
+    if (paths.equals(current.path, root.absolute.path)) return true;
+    if (!paths.isWithin(root.absolute.path, current.path)) return false;
+    current = current.parent;
+  }
+}
+
+// Only called for a newly published private download. The random directory is
+// part of pending_export, so old history and new requests cannot share a receipt.
+Future<String> stageExport(File source, String key) async {
+  if (!RegExp(r'^[a-f0-9]{32}(/album/[0-9]+)?$').hasMatch(key)) {
+    throw const DownloadFailure('无效的导出任务');
+  }
+  final random = math.Random.secure();
+  final nonce = List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  final owner = Directory(paths.join(source.parent.path, key.replaceAll('/', '-')));
+  await owner.create();
+  if (!await _safeDirectory(source.parent, owner)) {
+    throw const DownloadFailure('暂存目录无效');
+  }
+  final attempt = Directory(paths.join(owner.path, nonce));
+  await attempt.create();
+  if (!await _safeDirectory(owner, attempt)) throw const DownloadFailure('暂存目录无效');
+  final dest = File(paths.join(attempt.path, paths.basename(source.path)));
+  await dest.create(exclusive: true);
+  return (await source.rename(dest.path)).path;
+}
+
+Future<String?> recoverExport(ExtractedMedia item,
+    Future<String?> Function(String key, String path) lookup) async {
+  final path = item.pendingExport;
+  if (path == null) return null;
+  final saved = await lookup(item.transferKey, path);
+  if (saved == null && !await File(path).exists()) item.pendingExport = null;
+  return saved;
+}
+
 class _PartialFile {
   final File target;
   final File data;

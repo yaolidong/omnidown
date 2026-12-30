@@ -52,13 +52,15 @@ class MainActivity : FlutterActivity() {
         mediaChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_CHANNEL)
         mediaChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
-                "scanMediaFile", "exportToPublicMediaStore", "openMedia" -> {
+                "scanMediaFile", "exportToPublicMediaStore", "openMedia",
+                "recoverExport", "discardExport", "forgetExport" -> {
                     val path = call.argument<String>("path")
                         ?: if (call.method == "openMedia") call.argument<String>("uri") else null
                     if (path.isNullOrBlank()) {
                         result.error("invalid_path", "Missing media path", null)
                         return@setMethodCallHandler
                     }
+                    val key = call.argument<String>("transferKey")
                     val context = applicationContext
                     Thread {
                         val outcome = runCatching {
@@ -66,7 +68,14 @@ class MainActivity : FlutterActivity() {
                             when (call.method) {
                                 "openMedia" -> media.viewIntent(path)
                                 "scanMediaFile" -> { media.scan(path); true }
-                                else -> media.export(path)
+                                else -> synchronized(MediaFiles::class.java) {
+                                    when (call.method) {
+                                        "recoverExport" -> media.recover(path, requireNotNull(key))
+                                        "discardExport" -> { media.discard(path, requireNotNull(key)); true }
+                                        "forgetExport" -> { media.forget(path, requireNotNull(key)); true }
+                                        else -> media.export(path, key)
+                                    }
+                                }
                             }
                         }
                         runOnUiThread {

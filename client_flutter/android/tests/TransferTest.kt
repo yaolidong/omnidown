@@ -5,7 +5,60 @@ import java.nio.file.Files
 
 private fun fails(block: () -> Unit) = check(runCatching(block).isFailure)
 
+private fun storage351() {
+    val dir = Files.createTempDirectory("storage351").toFile().canonicalFile
+    try {
+        val root = File(dir, "Downloads").apply { mkdir() }
+        val real = File(dir, "other/.exports").apply { mkdirs() }
+        val secret = File(real, "clip.mp4").apply { writeText("keep") }
+        val alias = Files.createSymbolicLink(File(dir, "alias").toPath(), real.parentFile!!.toPath()).toFile()
+        releaseStagedCopy(File(alias, ".exports/clip.mp4"), listOf(alias), 4, secret.lastModified())
+        check(secret.exists()) { "linked parent escaped staging" }
+        val key = "a".repeat(32) + "/album/0"
+        val stage = File(root, ".exports/${key.replace('/', '-')}/${"b".repeat(32)}/clip.mp4")
+        stage.parentFile!!.mkdirs()
+        stage.writeText("data")
+        check(ownedStage(stage.path, listOf(root), key) == stage)
+        check(ownedStage(stage.path, listOf(root), key + "1") == null)
+        check(ownedStage(secret.path, listOf(root), key) == null)
+        check(ownedStage(stage.path.replace("clip", "../clip"), listOf(root), key) == null)
+        val link = Files.createSymbolicLink(File(stage.parentFile, "other").toPath(), secret.toPath())
+        check(ownedStage(link.toString(), listOf(root), key) == null)
+        val receipt = Publication(stage.path, "content://media/external/video/media/7", 4, stage.lastModified())
+        check(receipt.recover(stage.path) { _, _ -> false } == null)
+        check(receipt.recover(stage.path + "new") { _, _ -> true } == null)
+        check(stage.exists())
+        var durable: Publication? = null
+        var visible = false
+        fails {
+            publish(4, { 4 }, { 4 }, { visible = true; 1 }, { true }, { 1 },
+                beforeCommit = { error("disk full") })
+        }
+        check(!visible && stage.exists())
+        fails {
+            publish(4, { 4 }, { 4 }, {
+                check(durable == receipt)
+                visible = true
+                error("interrupted after update")
+            }, { true }, { if (visible) 0 else 1 }, beforeCommit = { durable = receipt })
+        }
+        check(durable?.recover(stage.path) { _, _ -> visible } == receipt.uri)
+        val roots = listOf(root)
+        receipt.release(stage.path, roots, key + "1")
+        receipt.copy(path = secret.path).release(stage.path, roots, key)
+        receipt.copy(stamp = receipt.stamp + 1).release(stage.path, roots, key)
+        check(stage.exists() && secret.exists())
+        val failed = receipt.copy(uri = "")
+        check(failed.recover(stage.path) { _, _ -> error("unpublished") } == null)
+        failed.release(stage.path, roots, key)
+        check(secret.exists())
+        check(!stage.exists())
+        check(receipt.recover(stage.path) { uri, size -> uri == receipt.uri && size == 4L } == receipt.uri)
+    } finally { dir.deleteRecursively() }
+}
+
 fun main() {
+    storage351()
     val tasks = Transfers()
     val first = Any()
     val second = Any()

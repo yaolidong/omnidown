@@ -37,7 +37,40 @@ internal class MediaFiles(private val context: Context) {
         return checkNotNull(scanned) { "Media scan failed" }
     }
 
-    fun export(path: String): String {
+    private val journal = context.getSharedPreferences("media_exports", Context.MODE_PRIVATE)
+
+    private fun remember(key: String, receipt: Publication) {
+        val record = org.json.JSONArray().put(receipt.path).put(receipt.uri)
+            .put(receipt.size).put(receipt.stamp)
+        check(journal.edit().putString(key, record.toString()).commit())
+    }
+
+    private fun receipt(key: String): Publication? {
+        val record = org.json.JSONArray(journal.getString(key, null) ?: return null)
+        return Publication(record.getString(0), record.getString(1), record.getLong(2), record.getLong(3))
+    }
+
+    fun recover(path: String, key: String): String? {
+        val record = receipt(key) ?: return null
+        val saved = record.recover(path) { uri, size -> visible(Uri.parse(uri), size) } ?: return null
+        record.release(path, privateDirs(), key)
+        return saved
+    }
+
+    fun discard(path: String, key: String) {
+        receipt(key)?.release(path, privateDirs(), key)
+    }
+
+    fun forget(path: String, key: String) {
+        if (receipt(key)?.path == path) check(journal.edit().remove(key).commit())
+    }
+
+    fun export(path: String, key: String?): String {
+        if (key != null) recover(path, key)?.let { return it }
+        val staged = key?.let { ownedStage(path, privateDirs(), it) }
+        if (key != null && staged != null && receipt(key)?.path != path) {
+            remember(key, Publication(path, "", staged.length(), staged.lastModified()))
+        }
         check(Build.VERSION.SDK_INT >= 29) { "MediaStore export requires Android 10" }
         val srcFile = allowedFile(path, privateDirs() + publicDir)
         val expected = srcFile.length()
@@ -85,19 +118,25 @@ internal class MediaFiles(private val context: Context) {
             }
         }, size = {
             checkNotNull(resolver.openFileDescriptor(uri, "r")).use { it.statSize }
+        }, beforeCommit = {
+            // A crash inside update() must leave a durable URI to query.
+            if (key != null) remember(key, Publication(path, uri.toString(), expected, stamp))
         }, commit = {
             val done = ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
-        }, visible = { visible(uri, expected) }, rollback = { resolver.delete(uri, null, null) })
-        releaseStagedCopy(srcFile, privateDirs(), expected, stamp)
+        }, visible = { visible(uri, expected) }, rollback = {
+            // An ambiguous update or query failure must never unlink a published item.
+            resolver.delete(uri, "${MediaColumns.IS_PENDING}=1", null)
+        })
+        if (staged != null) releaseStagedCopy(staged, privateDirs(), expected, stamp)
         return uri.toString()
     }
 
     private fun visible(uri: Uri, expected: Long): Boolean {
         val columns = arrayOf(MediaColumns.IS_PENDING, MediaColumns.SIZE)
-        return resolver.query(uri, columns, null, null, null)?.use {
+        return checkNotNull(resolver.query(uri, columns, null, null, null)).use {
             it.moveToFirst() && !it.isNull(0) && it.getInt(0) == 0 && it.getLong(1) == expected && expected > 0
-        } == true
+        }
     }
 
     fun viewIntent(path: String): Intent {

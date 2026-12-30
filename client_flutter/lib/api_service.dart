@@ -433,14 +433,15 @@ class OmniDownApiService {
     final id = item.jobId ?? item.requestId;
     try {
       if (relative != null && relative.isNotEmpty) {
-        await _PartialFile(
-          await resolveDownloadDirectory(),
-          relative,
-          transferKey,
-        ).reset();
+        final custom = customSaveDir?.trim() ?? '';
+        final root = custom.isEmpty ? await resolveDownloadDirectory() : Directory(custom);
+        final partial = _PartialFile(root, relative, transferKey);
+        if (await _safeDirectory(root, partial.target.parent)) {
+          await partial.reset();
+        }
       }
-    } catch (error) {
-      throw _safeFailure(error);
+    } on Exception {
+      // Unmounted or invalid storage must never prevent remote cancellation.
     }
     await _deleteJob(id);
     item.jobId = item.requestId = null;
@@ -607,6 +608,10 @@ class OmniDownApiService {
       if (item?.savingGallery == true) {
         item?.jobId = null;
         item?.requestId = null;
+      }
+      if (Platform.isAndroid && (customSaveDir?.trim().isEmpty ?? true) &&
+          transferKey != null && item != null) {
+        return await stageExport(File(saved), transferKey);
       }
       return saved;
     } on DownloadPausedException {

@@ -230,7 +230,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _preset = savedPreset;
         }
         if (savedAuto != null) _autoDownload = savedAuto;
-        if (savedH264 != null) _forceH264 = savedH264;
+        _forceH264 = savedH264 == true && !_api.isStandaloneMode;
+        if (savedH264 == true && _api.isStandaloneMode) {
+          _showSnack('直连不支持 H.264 转码，已关闭。下载将保留原编码');
+        }
         if (savedConc != null && savedConc >= 1 && savedConc <= 5) {
           _maxConcurrency = savedConc;
         }
@@ -239,6 +242,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     if (!mounted) return;
+    if (savedH264 == true && _api.isStandaloneMode) {
+      await prefs.setBool(_prefH264Key, false);
+    }
     if (loadedItems.isNotEmpty) await _persistHistory();
     if (!mounted) return;
     _setupAndroidShareChannel();
@@ -371,7 +377,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '服务端 v${info['version'] ?? '3.5.0'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            '服务端 v${info['version'] ?? '3.5.1'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
@@ -405,7 +411,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _runExtract([String? overrideText]) async {
+  Future<void> _runExtract([String? overrideText, bool explicit = false]) async {
     final text = (overrideText ?? _inputCtrl.text).trim();
     if (text.isEmpty) {
       _showSnack('请粘贴视频链接或分享口令', isError: true);
@@ -419,9 +425,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
 
     try {
-      final result =
-          await _api.extract(text, preset: _preset, forceH264: _forceH264);
+      final api = _api;
+      final requestedH264 = _forceH264;
+      final result = await api.extract(text, preset: _preset, forceH264: requestedH264);
       if (!mounted) return;
+      if (api != _api) {
+        _showSnack('服务设置已更改，请重新解析');
+        return;
+      }
       setState(() {
         for (final err in result.errors) {
           _queue.insert(0, _QueueEntry.error(err));
@@ -439,12 +450,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
       if (result.items.isNotEmpty) {
         _inputCtrl.clear();
-        _showSnack(result.usedOfflineEngine
-            ? '已通过本机离线引擎直连解析 ${result.items.length} 个作品'
-            : '成功解析 ${result.items.length} 个任务');
+        if (!mounted || api != _api) return;
+        final blocked = result.usedOfflineEngine && (requestedH264 || _forceH264);
+        _showSnack(blocked
+            ? '服务端不可用，直连不支持 H.264 转码。请恢复连接后重新解析，或关闭 H.264 保存原片'
+            : result.usedOfflineEngine
+                ? '已通过本机离线引擎直连解析 ${result.items.length} 个作品'
+                : '成功解析 ${result.items.length} 个任务', isError: blocked);
         if (_autoDownload && _preset != 'manual') {
           for (final item in result.items) {
-            if (!item.alreadyDownloaded) _downloadDefault(item);
+            if (blocked && item.selectedOutput(_preset, item.selectedIndex)?.isVideo == true) continue;
+            if (!item.shouldSkipOutput(_preset,
+                explicit: explicit, forceH264: _forceH264, album: _isAndroid,
+                history: _queue.map((e) => e.media).whereType<ExtractedMedia>())) {
+              _downloadDefault(item);
+            }
           }
         }
       } else if (result.errors.isNotEmpty) {
@@ -574,7 +594,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 overflow: TextOverflow.ellipsis,
                               ),
                               subtitle: entry.alreadyDownloaded
-                                  ? const Text('历史已下载过',
+                                  ? const Text('历史已下载过，勾选可重新下载',
                                       style: TextStyle(fontSize: 11))
                                   : null,
                               onChanged: (v) {
@@ -595,7 +615,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     .map((e) => e.url)
                                     .join('\n');
                                 Navigator.pop(ctx);
-                                _runExtract(urls);
+                                _runExtract(urls, true);
                               },
                         child: Text('批量加入队列 ($selCount)'),
                       ),
@@ -681,12 +701,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _showSnack('请先继续或取消当前任务，再下载其他规格');
       return;
     }
-    final convert =
-        !album &&
-        isVideo &&
-        _forceH264 &&
-        jobPayload == null &&
-        relativeUrl.contains('/api/v1/stream');
+    final convert = !album && isVideo && _forceH264 && jobPayload == null;
+    if (convert && !_canProcessVideo(item, relativeUrl)) {
+      _showSnack('此直链不支持 H.264 转码，请连接服务端重新解析或关闭 H.264 保存原片', isError: true);
+      return;
+    }
     item
       ..activeIsVideo = isVideo
       ..activeDownloadUrl = relativeUrl
@@ -745,12 +764,44 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   bool _backgroundWarning = false;
 
-  Future<String> _exportMedia(String path) async {
+  // Normal progress writes report errors but swallow them. Publication and
+  // receipt retirement both need a confirmed history write, in the same queue.
+  Future<void> _exportCheckpoint() {
+    final write = _historyWrites.then((_) async {
+      final prefs = await SharedPreferences.getInstance();
+      var completed = 0;
+      final rows = <Map<String, dynamic>>[];
+      for (final entry in _queue) {
+        final item = entry.media;
+        if (item == null || (item.canClearHistory && ++completed > 60)) continue;
+        rows.add(item.toJson());
+      }
+      if (!await prefs.setString(_prefHistoryKey, jsonEncode(rows))) {
+        throw const DownloadFailure('无法保存导出进度，请检查空间后重试');
+      }
+    });
+    _historyWrites = write.catchError((Object _) {});
+    return write;
+  }
+
+  Future<void> _releaseExport(String key, String path, {bool cancel = false}) async {
+    final args = {'path': path, 'transferKey': key};
+    try {
+      await _exportCheckpoint();
+      if (cancel) await _mediaChannel.invokeMethod('discardExport', args);
+      await _mediaChannel.invokeMethod('forgetExport', args);
+    } on Exception {
+      // Keep the receipt when history or storage is unavailable.
+      if (mounted) _showSnack('未能保存导出状态或清理暂存文件', isError: true);
+    }
+  }
+
+  Future<String> _exportMedia(String path, String key) async {
     if (!_isAndroid) return path;
     try {
       final saved = await _mediaChannel.invokeMethod<String>(
         'exportToPublicMediaStore',
-        {'path': path},
+        {'path': path, 'transferKey': key},
       );
       if (saved != null && saved.trim().isNotEmpty) return saved;
     } on PlatformException {
@@ -795,6 +846,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     var lastCheckpoint = 0;
     var lastNotification = 0;
     final count = item.savingGallery ? item.albumOutputs.length : 1;
+    final publish = _isAndroid && (api.customSaveDir?.trim().isEmpty ?? true);
+    String? completedExport;
     try {
       if (item.activeService != null && item.activeService != api.baseUrl) {
         throw const DownloadFailure('服务地址已改变，请切回原服务继续或取消任务');
@@ -827,10 +880,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               quality: item.activeQuality ?? 'HD',
               organizeByPlatform: _organizeByPlatform,
             );
-        if (item.pendingExport != null &&
-            !await File(item.pendingExport!).exists()) {
-          item.pendingExport = null;
-        }
+        final recovered = await recoverExport(item, (key, path) async {
+          if (!publish) return null;
+          return _mediaChannel.invokeMethod<String>('recoverExport', {
+            'path': path, 'transferKey': key,
+          });
+        });
         await _persistHistory();
         for (var refreshes = 0; item.pendingExport == null; refreshes++) {
           token.check();
@@ -871,16 +926,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             await _refreshOutput(api, item, token);
           }
         }
-        await _persistHistory();
+        final key = item.transferKey;
+        final path = item.pendingExport!;
+        if (publish) {
+          await _exportCheckpoint();
+        } else {
+          await _persistHistory();
+        }
         token.check();
-        item.savedPath = (api.customSaveDir?.isNotEmpty ?? false)
-            ? item.pendingExport!
-            : await _exportMedia(item.pendingExport!);
-        item.pendingExport = null;
+        item.savedPath = recovered ?? (publish ? await _exportMedia(path, key) : path);
         if (item.savingGallery) {
+          item.pendingExport = null;
           item.galleryCursor = i + 1;
           item.activeRelativePath = null;
-          await _persistHistory();
+          if (publish) {
+            await _releaseExport(key, path);
+          } else {
+            await _persistHistory();
+          }
+        } else if (publish) {
+          // Concurrent progress writes must retain the receipt until the
+          // single-file task stops serializing an in-flight transfer.
+          completedExport = path;
+        } else {
+          item.pendingExport = null;
         }
       }
       if (token.isCanceled) throw const DownloadCanceledException();
@@ -892,11 +961,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ..requestId = null
         ..statusText = outputKey == null ? '已保存所选文件，作品其余内容仍可下载' :
             item.savingGallery ? '已保存全部 $count 项图片和实况' : '已保存所选作品';
-      if (outputKey != null) await _recordDelivery(item, api, outputKey);
+      if (outputKey != null) {
+        // A completed row must never be persisted with pending_export set
+        // while the archive request is in flight.
+        if (completedExport != null) item.pendingExport = null;
+        await _recordDelivery(item, api, outputKey);
+      }
     } on DownloadPausedException {
       item.isPaused = true;
       item.statusText = '已暂停，继续时将核对文件';
     } on DownloadCanceledException {
+      completedExport = null;
       await _discard(item, api);
     } catch (e) {
       if (token.isCanceled) {
@@ -916,11 +991,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _showSnack(item.statusText, isError: true);
     } finally {
       item.isDownloading = false;
+      if (completedExport != null && !item.isFailed) {
+        item.pendingExport = null;
+        unawaited(_releaseExport(item.transferKey, completedExport));
+      }
       _activeTokens.remove(item.queueId);
       _runningDownloads--;
       _notifyAndroidProgress(item, false);
       if (mounted) setState(() {});
-      unawaited(_persistHistory());
+      if (completedExport == null || item.isFailed) unawaited(_persistHistory());
       _pumpWaitQueue();
     }
   }
@@ -948,6 +1027,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _discard(ExtractedMedia item, OmniDownApiService api) async {
+    final path = item.pendingExport;
     if (item.activeRelativePath != null || item.jobId != null || item.requestId != null) {
       final sameServer = api.baseUrl == item.activeService;
       try {
@@ -976,6 +1056,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ..activeRelativePath = null
       ..progress = 0
       ..statusText = '已取消';
+    if (_isAndroid && path != null && (api.customSaveDir?.trim().isEmpty ?? true)) {
+      item.isDownloading = false;
+      // Let the caller retire its token before a new request can start. The
+      // serialized checkpoint and path match protect a newer attempt.
+      unawaited(_releaseExport(item.transferKey, path, cancel: true));
+    }
   }
 
   Future<void> _cancelItem(ExtractedMedia item) async {
@@ -1184,7 +1270,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             border: Border.all(color: p.hairline),
                           ),
                           child: Text(
-                            'v3.5.0',
+                            'v3.5.1',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -1586,6 +1672,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               apiKey: newKey,
                               localCookies: updatedCookies,
                             );
+                            if (_api.isStandaloneMode && _forceH264) {
+                              _forceH264 = false;
+                              _showSnack('已切换到直连，H.264 转码已关闭，下载将保留原编码');
+                            }
                             _namingTemplate = tplCtrl.text.trim().isEmpty
                                 ? '{author}_{title}'
                                 : tplCtrl.text.trim();
@@ -1622,18 +1712,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return '$m:${rem.toString().padLeft(2, '0')}';
   }
 
+  bool _canProcessVideo(ExtractedMedia item, String url) =>
+      !item.extractorEngine.startsWith('offline_') && _api.isServiceUrl(url) &&
+      ExtractedMedia.isConversionStream(url, _api.baseUrl);
+
   Future<void> _openCreatorStudioSheet(ExtractedMedia item) async {
     final p = OmniPalette.of(widget.isDark);
-    final vidVar = item.variants.firstWhere(
-      (v) => !v.isAudioOnly,
-      orElse: () => item.variants.first,
-    );
-    final tok = _api.extractToken(vidVar.downloadUrl);
-    if (tok == null) {
+    final videos = item.variants.indexed.where((entry) =>
+        !entry.$2.isAudioOnly && _canProcessVideo(item, entry.$2.downloadUrl)).toList();
+    if (videos.isEmpty) {
       _showSnack('手机直连任务无需转码即可直存原片；高级裁剪请连接服务端使用', isError: true);
       return;
     }
 
+    var input = videos.where((v) => v.$1 == item.selectedIndex).firstOrNull ?? videos.first;
     final startCtrl = TextEditingController();
     final endCtrl = TextEditingController();
     var mode = 'h264_mp4';
@@ -1690,6 +1782,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         letterSpacing: -0.3,
                         color: p.textPrimary,
                       ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text('输入视频与画质'),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final video in videos)
+                          OmniMicroPillButton(
+                            palette: p,
+                            primary: input.$1 == video.$1,
+                            label: '${video.$1 + 1} · ${video.$2.label} · ${video.$2.quality}',
+                            onTap: () => setSheetState(() => input = video),
+                          ),
+                      ],
                     ),
                     const SizedBox(height: 12),
                     if (item.chapters.isNotEmpty) ...[
@@ -1753,11 +1860,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           palette: p,
                           primary: sel,
                           label: opt.value,
-                          onTap: () => setSheetState(() => mode = opt.key),
+                          onTap: () => setSheetState(() {
+                            mode = opt.key;
+                            if (!mode.endsWith('_mp4')) subToken = null;
+                          }),
                         );
                       }).toList(),
                     ),
-                    if (item.subtitles.any((s) => s.token != null)) ...[
+                    if (mode.endsWith('_mp4') && item.subtitles.any((s) => s.token != null)) ...[
                       const SizedBox(height: 14),
                       Text('内封软字幕',
                           style: TextStyle(
@@ -1823,12 +1933,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           final st = startCtrl.text.trim();
                           final ed = endCtrl.text.trim();
                           final suffix = modeExts[mode] ?? '.mp4';
+                          final vidVar = input.$2;
                           final payload = <String, dynamic>{
-                            'token': tok,
+                            'token': _api.extractToken(vidVar.downloadUrl),
                             'mode': mode,
                             'start_time': st.isEmpty ? null : st,
                             'end_time': ed.isEmpty ? null : ed,
-                            'subtitle_token': subToken,
+                            if (mode.endsWith('_mp4')) 'subtitle_token': subToken,
                             'remove_sponsor': removeSponsor,
                             'sponsor_segments': removeSponsor
                                 ? item.sponsorSegments
@@ -1843,8 +1954,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             vidVar.downloadUrl,
                             suffix,
                             quality: mode.toUpperCase(),
-                            isVideo: !['mp3', 'm4a', 'flac', 'wav', 'opus', 'gif']
-                                .contains(mode),
+                            isVideo: mode.endsWith('_mp4'),
                             jobPayload: payload,
                           );
                         },
@@ -2475,15 +2585,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  OmniTogglePill(
-                                    palette: p,
-                                    label: 'H.264',
-                                    value: _forceH264,
-                                    onChanged: (v) {
-                                      setState(() => _forceH264 = v);
-                                      _savePrefs();
-                                    },
-                                  ),
+                                  if (_api.isStandaloneMode)
+                                    const TextButton(
+                                      onPressed: null,
+                                      child: Text('H.264 · 直连不支持转码，请连接服务端'),
+                                    )
+                                  else
+                                    OmniTogglePill(
+                                      palette: p,
+                                      label: 'H.264',
+                                      value: _forceH264,
+                                      onChanged: (v) {
+                                        setState(() => _forceH264 = v);
+                                        _savePrefs();
+                                      },
+                                    ),
                                   const SizedBox(width: 6),
                                   OmniTogglePill(
                                     palette: p,
@@ -2625,7 +2741,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             (item.durationSeconds != null && item.durationSeconds! <= 30));
     final canStudio = item.mediaKind == 'video' &&
         item.variants.any(
-            (v) => !v.isAudioOnly && _api.extractToken(v.downloadUrl) != null);
+            (v) => !v.isAudioOnly && _canProcessVideo(item, v.downloadUrl));
     final canZip = item.zipDownloadUrl != null && item.gallery.isNotEmpty;
 
     await showModalBottomSheet<void>(
@@ -2833,7 +2949,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             (item.durationSeconds != null && item.durationSeconds! <= 30));
     final canStudio = item.mediaKind == 'video' &&
         item.variants.any(
-            (v) => !v.isAudioOnly && _api.extractToken(v.downloadUrl) != null);
+            (v) => !v.isAudioOnly && _canProcessVideo(item, v.downloadUrl));
     final canZipSecondary = item.zipDownloadUrl != null &&
         item.gallery.isNotEmpty &&
         _isAndroid;
