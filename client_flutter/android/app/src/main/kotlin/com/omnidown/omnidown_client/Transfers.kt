@@ -44,7 +44,9 @@ internal data class Publication(val path: String, val uri: String, val size: Lon
         if (source != path) return
         val file = ownedStage(source, roots, key) ?: return
         if (identity.isNotEmpty() && runCatching { identify(file) }.getOrNull() != identity) return
-        if (!releaseStagedCopy(file, roots, size, stamp)) return
+        // Keep the same spelling as the registered root when checking the path again.
+        // Android may canonicalize /data/user/0 to /data/data above the private root.
+        if (!releaseStagedCopy(File(source), roots, size, stamp, file)) return
         // Only the nonce and transfer directories belong to this staging layout.
         // A sibling download or any unrelated entry keeps its directory alive.
         runCatching {
@@ -76,10 +78,12 @@ private fun strictStage(path: String, roots: List<File>): File {
 }
 
 // Public files and user-selected directories never enter the cleanup path.
-internal fun releaseStagedCopy(file: File, roots: List<File>, expected: Long, stamp: Long): Boolean =
+internal fun releaseStagedCopy(file: File, roots: List<File>, expected: Long, stamp: Long,
+                               verified: File? = null): Boolean =
     runCatching {
         val staged = strictStage(file.path, roots)
-        staged.length() == expected && staged.lastModified() == stamp && staged.delete()
+        (verified == null || staged == verified) && staged.length() == expected &&
+            staged.lastModified() == stamp && staged.delete()
     }.getOrDefault(false)
 
 internal fun publish(

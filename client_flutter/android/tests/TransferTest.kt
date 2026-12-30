@@ -91,9 +91,33 @@ private fun preExport351() {
     } finally { root.deleteRecursively() }
 }
 
+private fun stageUnderSystemAlias() {
+    // Android can expose the same application directory via /data/user/0 and /data/data.
+    val dir = Files.createTempDirectory("stage-alias").toFile().canonicalFile
+    try {
+        val privateFiles = File(dir, "app/files").apply { mkdirs() }
+        val alias = Files.createSymbolicLink(File(dir, "user0").toPath(), privateFiles.toPath()).toFile()
+        val root = File(alias, "OmniDown")
+        val roots = listOf(root)
+        val key = "c".repeat(32)
+        val stage = File(root, ".exports/$key/${"a".repeat(32)}/frame.png")
+        for (uri in listOf("", "content://media/external/images/media/17")) {
+            check(stage.parentFile!!.mkdirs())
+            stage.writeText("data")
+            check(stage.path != stage.canonicalPath && ownedStage(stage.path, roots, key) == stage.canonicalFile)
+            val record = stageReceipt(stage.path, roots, key) { "original" }.copy(uri = uri)
+            record.release(stage.path, roots, key) { "replaced" }
+            check(stage.isFile)
+            record.release(stage.path, roots, key) { "original" }
+            check(!stage.exists() && !stage.parentFile!!.exists()) { "Verified stage survived parent alias" }
+        }
+    } finally { dir.deleteRecursively() }
+}
+
 fun main() {
     storage351()
     preExport351()
+    stageUnderSystemAlias()
     val tasks = Transfers()
     val first = Any()
     val second = Any()
