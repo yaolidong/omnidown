@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app import accelerator, proxy, storage
+from app import accelerator, media_validation, proxy, storage
 from app.models import ExtractedMedia, GalleryImage, TranscodeJobCreateRequest
 from app.sanitizer import build_safe_async_client
 from app.binaries import resolve_ffmpeg
@@ -95,6 +95,60 @@ def test_zip_images(monkeypatch, fmt):
     assert r.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r.content)) as z:
         assert z.read('01_image.' + fmt.lower()) == data
+
+
+def animation_bytes(fmt):
+    buf = io.BytesIO()
+    Image.new('RGB', (32, 32), 'red').save(buf, fmt, save_all=True, duration=100,
+        append_images=[Image.new('RGB', (32, 32), 'blue')], lossless=True)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize('fmt', ['GIF', 'WEBP', 'PNG'])
+def test_zip_animation(monkeypatch, fmt):
+    data = animation_bytes(fmt)
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.n_frames == 2
+    r = gallery(monkeypatch, httpx.Response(200, content=data))
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        assert z.read('01_image.' + fmt.lower()) == data
+
+
+@pytest.mark.parametrize('fmt,keep_trailer', [('GIF', False), ('GIF', True), ('WEBP', True)])
+def test_zip_animation_rejects_broken_second_frame(monkeypatch, fmt, keep_trailer):
+    data = bytearray(animation_bytes(fmt))
+    if fmt == 'GIF':
+        del data[-20:]
+        if keep_trailer:
+            data.extend(b'\x00;')
+    else:
+        # Damage the second lossless bitstream without changing RIFF chunk lengths.
+        start = data.rindex(b'VP8L')
+        size = int.from_bytes(data[start + 4:start + 8], 'little')
+        data[start + 8 + size - 1] ^= 0xff
+    with Image.open(io.BytesIO(data)) as image:
+        image.load()
+        image.seek(1)
+        with pytest.raises(OSError):
+            image.load()
+    r = gallery(monkeypatch, httpx.Response(200, content=bytes(data)))
+    assert r.status_code == 502 and '0/1' in r.json()['detail']
+
+
+def test_zip_animation_rejects_missing_gif_trailer(monkeypatch):
+    data = animation_bytes('GIF')[:-1]
+    r = gallery(monkeypatch, httpx.Response(200, content=data))
+    assert r.status_code == 502 and '0/1' in r.json()['detail']
+
+
+@pytest.mark.parametrize('limit,minimum', [('_MAX_FRAMES', 2), ('_MAX_TOTAL_PIXELS', 2 * 32 * 32)])
+def test_animation_budget(monkeypatch, limit, minimum):
+    data = animation_bytes('GIF')
+    monkeypatch.setattr(media_validation, limit, minimum)
+    assert media_validation.gallery_decodes(data, '.gif')
+    monkeypatch.setattr(media_validation, limit, minimum - 1)
+    assert not media_validation.gallery_decodes(data, '.gif')
 
 
 @pytest.mark.parametrize('mode', ['gif', 'mp3', 'wav', 'flac', 'opus', 'm4a'])

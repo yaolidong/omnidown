@@ -244,8 +244,10 @@ def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -
 
     # Unknown sites can route by case, port, repeated query fields or fragment.
     # A false miss costs a repeat download. A false hit silently skips a work.
+    # A third-party media ID is optional, site-local metadata. The same exact
+    # source must also match when the next client supplies only its URL.
     identity = json.dumps([parsed.scheme, parsed.netloc.lower(), parsed.path,
-                           parsed.params, parsed.query, parsed.fragment, media_id])
+                           parsed.params, parsed.query, parsed.fragment])
     return f"{platform}:url:{hashlib.sha256(identity.encode()).hexdigest()}"
 
 

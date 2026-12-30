@@ -83,7 +83,7 @@ def test_universal_ids_are_local_to_a_site_and_do_not_expose_queries():
 def test_output_evidence_returned_on_extract_is_scoped_to_source(monkeypatch):
     url = 'https://media.example/watch?id=101'
     spec = '[["media:main",["mp4","720p","source"]]]'
-    storage.mark_archived(platform='universal', source_url=url, output_key=spec)
+    storage.mark_archived(platform='universal', source_url=url, media_id='101', output_key=spec)
     storage.mark_archived(platform='universal', source_url=url)
     storage.mark_archived(platform='universal', source_url=url + '0', output_key='unrelated')
     monkeypatch.setattr(yt, 'validate_public_url', lambda url: None)

@@ -17,11 +17,38 @@ from app.binaries import resolve_ffmpeg, resolve_ffprobe
 
 _IMAGE_FORMATS = {'.jpg': 'JPEG', '.png': 'PNG', '.gif': 'GIF', '.webp': 'WEBP', '.avif': 'AVIF'}
 _MAX_PIXELS = 40_000_000
+_MAX_FRAMES = 512
+_MAX_TOTAL_PIXELS = 120_000_000
+
+
+def _decode_frames(image: Image.Image) -> bool:
+    # GIF.n_frames scans the entire stream. Seek sequentially instead, treating
+    # EOF only at the next GIF frame boundary as normal termination.
+    count = None if image.format == 'GIF' else getattr(image, 'n_frames', 1)
+    if count is not None and not 1 <= count <= _MAX_FRAMES:
+        return False
+    remaining = _MAX_TOTAL_PIXELS
+    for index in range(_MAX_FRAMES):
+        pixels = image.width * image.height
+        if pixels > _MAX_PIXELS or pixels > remaining:
+            return False
+        remaining -= pixels
+        image.load()
+        if index + 1 == count:
+            return True
+        try:
+            image.seek(index + 1)
+        except EOFError:
+            return count is None
+    return False
 
 
 def gallery_decodes(data: bytes, ext: str) -> bool:
     """Decode before archiving. Run off the event loop, with bounded parallelism."""
     if len(data) > 128 * 1024 * 1024:
+        return False
+    # Pillow treats missing GIF trailers as normal EOF when seeking.
+    if ext == '.gif' and not data.endswith(b'\x00;'):
         return False
     fmt = _IMAGE_FORMATS.get(ext)
     if fmt and ext in Image.registered_extensions():
@@ -31,11 +58,10 @@ def gallery_decodes(data: bytes, ext: str) -> bool:
                 with Image.open(io.BytesIO(data), formats=[fmt]) as png:
                     png.verify()
             with Image.open(io.BytesIO(data), formats=[fmt]) as image:
-                if image.width * image.height > _MAX_PIXELS:
-                    return False
-                image.load()
-                return True
-        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                return _decode_frames(image)
+        except Exception:
+            # Pillow plugins can also raise struct.error, IndexError or RuntimeError
+            # for malformed frames. Fail closed at the untrusted decoder boundary.
             return False
 
     # Seekable input also handles MP4s with moov at EOF. Require a decoded
