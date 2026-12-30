@@ -1,4 +1,4 @@
-/* OmniDown v3.4 Web / PWA Client */
+/* OmniDown v3.4.1 Web / PWA Client */
 (() => {
   "use strict";
 
@@ -146,6 +146,8 @@
         .map((it) => {
           const copy = { ...it };
           delete copy._chunks;
+          delete copy._receivedBytes;
+          delete copy._totalBytes;
           return copy;
         });
       localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
@@ -178,7 +180,8 @@
     document.querySelectorAll(".preset-bar .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.preset === state.preset);
     });
-    $("toggle-auto-download").checked = state.autoDownload;
+    $("toggle-auto-download").disabled = state.preset === "manual";
+    $("toggle-auto-download").checked = state.preset !== "manual" && state.autoDownload;
     $("toggle-h264").checked = state.forceH264;
   }
 
@@ -257,32 +260,110 @@
     }
   }
 
+  function downloadChoices(item) {
+    const choices = [];
+    const galleryLen = (item.gallery || []).length;
+    if (item.media_kind === "gallery" && item.zip_download_url && galleryLen > 0) {
+      choices.push({
+        label: `打包图集 (${galleryLen}张)`,
+        shortLabel: `打包下载 (${galleryLen}张)`,
+        url: item.zip_download_url,
+        ext: "_gallery.zip",
+        q: "ZIP",
+        isVideo: false,
+        size: 0,
+        isAudio: false,
+      });
+    }
+
+    (item.variants || []).forEach((v) => {
+      const sz = v.filesize ? ` · ${formatBytes(v.filesize)}` : "";
+      choices.push({
+        label: `${v.label}${sz}`,
+        shortLabel: `下载 ${v.label}`,
+        url: v.download_url,
+        ext: `.${v.format || "mp4"}`,
+        q: v.quality || "HD",
+        isVideo: !v.is_audio_only,
+        size: v.filesize || 0,
+        isAudio: Boolean(v.is_audio_only),
+      });
+    });
+
+    if (item.audio_extract_url && !(item.variants || []).some((v) => v.format === "mp3")) {
+      choices.push({
+        label: "提取 MP3 音频 (含封面)",
+        shortLabel: "提取 MP3 音频",
+        url: item.audio_extract_url,
+        ext: ".mp3",
+        q: "MP3",
+        isVideo: false,
+        size: 0,
+        isAudio: true,
+      });
+    }
+
+    let activeIdx = item._selectedChoiceIdx;
+    if (!Number.isInteger(activeIdx) || !choices[activeIdx]) {
+      if (state.preset === "audio") {
+        activeIdx = choices.findIndex((c) => c.isAudio && c.ext === ".mp3");
+        if (activeIdx < 0) activeIdx = choices.findIndex((c) => c.isAudio);
+      } else {
+        activeIdx = choices.findIndex((c) => !c.isAudio);
+        if (activeIdx < 0 && choices.length) activeIdx = 0;
+      }
+    }
+    return { choices, activeIdx };
+  }
+
   function pickDefaultDownload(item) {
-    if (state.preset === "audio") {
-      if (item.audio_extract_url) {
-        const name = formatFilename(item, ".mp3", "MP3");
-        return { url: item.audio_extract_url, name, isVideo: false, mode: "mp3" };
+    if (item._skeleton || item._error || item._completed || item._handedOff ||
+        item._progress?.active || item.already_downloaded) return null;
+    const { choices, activeIdx } = downloadChoices(item);
+    const target = choices[activeIdx];
+    if (!target) return null;
+    return { ...target, name: formatFilename(item, target.ext, target.q), filesize: target.size };
+  }
+
+  function awaitSaveConfirmation(item, filename) {
+    item._chunks = [];
+    item._receivedBytes = 0;
+    item._handedOff = true;
+    item._progress = { active: false, pct: 100, label: `已交给浏览器 · ${filename}` };
+    saveQueue();
+    renderQueue();
+  }
+
+  async function confirmSaved(item, button) {
+    if (!item._handedOff || button.disabled) return;
+    button.disabled = true;
+    const url = item._dlTargetUrl;
+    const whole = !item._dlOpts?.jobPayload && (
+      (item.media_kind === "gallery" && url === item.zip_download_url) ||
+      (item.media_kind !== "gallery" && item.variants?.some((v) =>
+        v.download_url === url && (!v.is_audio_only || item.media_kind === "audio")))
+    );
+    try {
+      if (whole) {
+        const { platform, source_url, title, author } = item;
+        const response = await apiFetch("/api/v1/archive/mark", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ platform, source_url, title, author }),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        item.already_downloaded = true;
       }
-      const audioVar = (item.variants || []).find((v) => v.is_audio_only);
-      if (audioVar) {
-        const name = formatFilename(item, `.${audioVar.format}`, audioVar.quality);
-        return { url: audioVar.download_url, name, isVideo: false };
-      }
+      if (item._dlTargetUrl !== url || !item._handedOff) return;
+      item._completed = true;
+      item._handedOff = false;
+      item._progress = { active: false, pct: 100, label: `已保存 · ${item._dlFilename}` };
+      saveQueue();
+      renderQueue();
+    } catch (_) {
+      button.disabled = false;
+      toast("保存记录未同步，请再次确认，无需重新下载", "error");
     }
-    if (item.media_kind === "gallery" && item.zip_download_url) {
-      const name = formatFilename(item, "_gallery.zip", "ZIP");
-      return { url: item.zip_download_url, name, isVideo: false };
-    }
-    if (item.variants && item.variants.length > 0) {
-      const vid = item.variants.find((v) => !v.is_audio_only) || item.variants[0];
-      const name = formatFilename(item, `.${vid.format || "mp4"}`, vid.quality);
-      return { url: vid.download_url, name, isVideo: !vid.is_audio_only, filesize: vid.filesize };
-    }
-    if (item.zip_download_url) {
-      const name = formatFilename(item, "_gallery.zip", "ZIP");
-      return { url: item.zip_download_url, name, isVideo: false };
-    }
-    return null;
   }
 
   function exportMetadataJson(item) {
@@ -313,8 +394,14 @@
       return;
     }
 
+    item._completed = false;
+    item._handedOff = false;
+    item._failed = false;
+    if (opts.isVideo && state.forceH264 && !opts.jobPayload && rawUrl.includes("/api/v1/stream")) {
+      filename = filename.replace(/\.[^.]+$/, ".mp4");
+    }
     const jobSig = opts.jobPayload ? JSON.stringify(opts.jobPayload) : "";
-    if (item._dlTargetUrl !== rawUrl || item._dlJobSig !== jobSig) {
+    if (item._dlTargetUrl !== rawUrl || item._dlJobSig !== jobSig || item._dlFilename !== filename) {
       item._chunks = [];
       item._receivedBytes = 0;
       item._totalBytes = 0;
@@ -363,10 +450,17 @@
     const job = await createResp.json();
     if (!createResp.ok) throw new Error(job.detail || "创建转码任务失败");
 
+    let delay = 1500;
     while (true) {
       if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      await new Promise((r) => setTimeout(r, 650));
+      await new Promise((r) => setTimeout(r, delay));
       const stResp = await apiFetch(`/api/v1/jobs/${job.job_id}`, { signal: controller.signal });
+      if (stResp.status === 429) {
+        const retry = Number(stResp.headers.get("Retry-After"));
+        delay = Math.max(1500, Math.min(120000, (retry || 5) * 1000));
+        continue;
+      }
+      delay = 1500;
       const st = await stResp.json();
       if (!stResp.ok) throw new Error(st.detail || "查询进度失败");
       if (st.status === "failed") throw new Error(st.error || "FFmpeg 处理失败");
@@ -401,15 +495,7 @@
       activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
       dlControllers.delete(item.task_id);
       directBrowserDownload(fetchUrl, filename);
-      item._completed = true;
-      item.already_downloaded = true;
-      item._progress = {
-        active: false,
-        pct: 100,
-        label: `大文件 (${formatBytes(opts.filesize)}) 已交由浏览器原生流式落盘`,
-      };
-      saveQueue();
-      renderQueue();
+      awaitSaveConfirmation(item, filename);
       pumpWaitQueue();
       return;
     }
@@ -465,15 +551,7 @@
       if (total > thresholdBytes && (item._receivedBytes || 0) === 0) {
         controller.abort("LARGE_FILE_OFFLOAD");
         directBrowserDownload(fetchUrl, filename);
-        item._completed = true;
-        item.already_downloaded = true;
-        item._progress = {
-          active: false,
-          pct: 100,
-          label: `大文件 (${formatBytes(total)}) 已自动切换浏览器流式直下`,
-        };
-        saveQueue();
-        renderQueue();
+        awaitSaveConfirmation(item, filename);
         return;
       }
 
@@ -513,14 +591,7 @@
         saveBlob(blob, filename);
       }
 
-      item._chunks = [];
-      item._receivedBytes = 0;
-      item._completed = true;
-      item.already_downloaded = true;
-      item._progress = { active: false, pct: 100, label: `下载完成 · ${filename}` };
-      saveQueue();
-      renderQueue();
-      toast(`已完成下载：${filename}`, "success");
+      awaitSaveConfirmation(item, filename);
     } catch (err) {
       if (controller.signal.aborted) {
         const reason = controller.signal.reason;
@@ -551,14 +622,11 @@
       }
       item._chunks = [];
       item._receivedBytes = 0;
-      item._progress = null;
+      item._failed = true;
+      item._progress = { active: false, pct: 0, label: `下载失败 · ${err.message}` };
+      saveQueue();
       renderQueue();
-      if (!opts.jobPayload) {
-        directBrowserDownload(fetchUrl, filename);
-        toast(`已交由浏览器直接下载（${err.message}）`, "info");
-      } else {
-        toast(`工坊任务失败：${err.message}`, "error");
-      }
+      toast(item._progress.label, "error");
     } finally {
       dlControllers.delete(item.task_id);
       activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
@@ -681,7 +749,7 @@
         toast(`成功解析 ${addedItems.length} 个任务`, "success");
         urlInput.value = "";
         btnClearInput.hidden = true;
-        if (state.autoDownload) {
+        if (state.autoDownload && state.preset !== "manual") {
           for (const media of addedItems) {
             const target = pickDefaultDownload(media);
             if (target) {
@@ -844,7 +912,7 @@
   function renderQueue() {
     const validCount = state.items.filter((x) => !x._skeleton && !x._error).length;
     queueCountBadge.textContent = String(validCount);
-    btnDownloadAll.disabled = validCount === 0;
+    btnDownloadAll.disabled = !state.items.some(pickDefaultDownload);
 
     Array.from(queueList.querySelectorAll(".task-card, .skeleton-card")).forEach((el) => el.remove());
 
@@ -902,63 +970,11 @@
         ? `<img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
         : `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="6" width="20" height="12" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>`;
 
-      // Build consolidated format choices (1 Primary CTA + 1 Format Select + Discreet More Menu)
-      const choices = [];
       const galleryLen = (item.gallery || []).length;
-      if (item.media_kind === "gallery" && item.zip_download_url && galleryLen > 0) {
-        choices.push({
-          label: `打包图集 (${galleryLen}张)`,
-          shortLabel: `打包下载 (${galleryLen}张)`,
-          url: item.zip_download_url,
-          ext: "_gallery.zip",
-          q: "ZIP",
-          isVideo: false,
-          size: 0,
-          isAudio: false,
-        });
-      }
-
-      (item.variants || []).forEach((v) => {
-        const sz = v.filesize ? ` · ${formatBytes(v.filesize)}` : "";
-        choices.push({
-          label: `${v.label}${sz}`,
-          shortLabel: `下载 ${v.label}`,
-          url: v.download_url,
-          ext: `.${v.format || "mp4"}`,
-          q: v.quality || "HD",
-          isVideo: !v.is_audio_only,
-          size: v.filesize || 0,
-          isAudio: Boolean(v.is_audio_only),
-        });
-      });
-
-      if (item.audio_extract_url && !(item.variants || []).some((v) => v.format === "mp3")) {
-        choices.push({
-          label: "提取 MP3 音频 (含封面)",
-          shortLabel: "提取 MP3 音频",
-          url: item.audio_extract_url,
-          ext: ".mp3",
-          q: "MP3",
-          isVideo: false,
-          size: 0,
-          isAudio: true,
-        });
-      }
-
-      let activeIdx = 0;
-      if (
-        typeof item._selectedChoiceIdx === "number" &&
-        item._selectedChoiceIdx >= 0 &&
-        item._selectedChoiceIdx < choices.length
-      ) {
-        activeIdx = item._selectedChoiceIdx;
-      } else if (state.preset === "audio") {
-        const audioIdx = choices.findIndex((c) => c.isAudio);
-        if (audioIdx >= 0) activeIdx = audioIdx;
-      }
+      const { choices, activeIdx } = downloadChoices(item);
 
       const actionControls = [];
-      if (choices.length > 0) {
+      if (activeIdx >= 0) {
         const activeChoice = choices[activeIdx];
         actionControls.push(
           `<button type="button" class="variant-btn is-primary" data-dl-url="${escapeHtml(activeChoice.url)}" data-dl-ext="${escapeHtml(activeChoice.ext)}" data-dl-q="${escapeHtml(activeChoice.q)}" data-dl-video="${activeChoice.isVideo}" data-dl-size="${activeChoice.size || 0}">` +
@@ -968,7 +984,10 @@
         );
       }
 
-      if (choices.length > 1) {
+      if (activeIdx < 0 && choices.length) {
+        actionControls.push('<span class="archive-pill">无音轨，请选择其他格式</span>');
+      }
+      if (choices.length > 1 || (activeIdx < 0 && choices.length)) {
         const optionsHtml = choices
           .map(
             (c, idx) =>
@@ -976,7 +995,7 @@
           )
           .join("");
         actionControls.push(
-          `<select class="format-picker-select" data-action="select-format" aria-label="切换清晰度或格式">${optionsHtml}</select>`
+          `<select class="format-picker-select" data-action="select-format" aria-label="切换清晰度或格式">${activeIdx < 0 ? '<option selected disabled>选择格式</option>' : ""}${optionsHtml}</select>`
         );
       }
 
@@ -1099,7 +1118,7 @@
           `</div>`;
       }
 
-      const showProgress = item._progress && (item._progress.active || item._completed);
+      const showProgress = Boolean(item._progress);
       let ctrlBtnsHtml = "";
       if (item._progress && item._progress.active) {
         if (item._progress.paused) {
@@ -1115,6 +1134,12 @@
               <button type="button" class="mini-ctrl-btn danger" data-action="cancel">取消</button>
             </div>`;
         }
+      }
+
+      if (item._handedOff) {
+        ctrlBtnsHtml = '<button type="button" class="mini-ctrl-btn" data-action="confirm-save">确认已保存</button>';
+      } else if (item._failed) {
+        ctrlBtnsHtml = '<button type="button" class="mini-ctrl-btn" data-action="retry">重试</button>';
       }
 
       const progressHtml = showProgress
@@ -1176,6 +1201,10 @@
         if (moreDetails) moreDetails.open = false;
       };
 
+      const confirm = card.querySelector('[data-action="confirm-save"]');
+      if (confirm) confirm.addEventListener("click", () => confirmSaved(item, confirm));
+      const retry = card.querySelector('[data-action="retry"]');
+      if (retry) retry.addEventListener("click", () => resumeDownload(item));
       const pauseBtn = card.querySelector('[data-action="pause"]');
       if (pauseBtn) pauseBtn.addEventListener("click", () => pauseDownload(item));
       const resumeBtn = card.querySelector('[data-action="resume"]');
@@ -1304,7 +1333,7 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.4)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.4.1)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>
@@ -1600,11 +1629,10 @@
     });
 
     $("btn-clear-history").addEventListener("click", () => {
-      state.items.forEach((it) => cancelDownload(it));
-      state.items = [];
+      state.items = state.items.filter((it) => !it._completed || it._progress?.active);
       saveQueue();
       renderQueue();
-      toast("已清空任务队列历史", "info");
+      toast("已清空已完成记录", "info");
     });
 
     btnDownloadAll.addEventListener("click", () => {

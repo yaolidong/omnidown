@@ -9,10 +9,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.main import _apply_h264_flag, app
+from app.main import APP_VERSION, _apply_h264_flag, app
 from app.models import ExtractedMedia, MediaVariant
 from app.proxy import _extract_token_from_url, register_proxy_token, store, vtt_to_srt
 from app.sanitizer import apply_naming_template
@@ -253,7 +254,7 @@ def test_async_ffmpeg_h264_transcode_job_lifecycle(tmp_path: Path):
     assert probe.stdout.strip() == "h264"
 
 
-def test_uge_import_and_force_h264_flag():
+def test_uge_import_and_force_h264_flag(sample_public_dns):
     resp = client.post(
         "/api/v1/uge/import",
         json={
@@ -287,7 +288,7 @@ def test_browser_extension_zip_and_clients_v2_info():
     info_resp = client.get("/api/v1/clients/info")
     assert info_resp.status_code == 200
     info = info_resp.json()
-    assert info["version"] == "3.4.0"
+    assert info["version"] == APP_VERSION
     assert info["browser_extension"]["ready"] is True
     assert info["browser_extension"]["download_url"] == "/api/v1/clients/browser-extension.zip"
 
@@ -303,6 +304,7 @@ def test_browser_extension_zip_and_clients_v2_info():
         assert manifest["manifest_version"] == 3
 
 
+@pytest.mark.live
 def test_live_playlist_inspect_and_second_clip_extract_on_multi_video_tweet():
     tweet_url = "https://x.com/CTVJLaidlaw/status/1600649710662213632"
     resp = client.post("/api/v1/playlist/inspect", json={"url": tweet_url})

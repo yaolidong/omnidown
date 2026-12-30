@@ -123,8 +123,12 @@ async def concurrent_hls_prefetch_ts(
             base_url = str(resp.url)
             manifest = resp.text
 
-            # Defer master playlists or encrypted streams to FFmpeg's native HLS demuxer
-            if "#EXT-X-STREAM-INF" in manifest or "#EXT-X-KEY" in manifest:
+            # Only concatenate self-contained segments. Byte ranges and timeline
+            # changes must be interpreted by the HLS demuxer, not plain GETs.
+            if not manifest.lstrip().startswith("#EXTM3U") or any(tag in manifest for tag in (
+                "#EXT-X-STREAM-INF", "#EXT-X-KEY", "#EXT-X-BYTERANGE", "BYTERANGE=",
+                "#EXT-X-DISCONTINUITY", "#EXT-X-GAP", "#EXT-X-PART", "#EXT-X-SKIP",
+            )) or manifest.count("#EXT-X-MAP:") > 1:
                 return None
 
             init_map_url: str | None = None

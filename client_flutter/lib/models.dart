@@ -176,6 +176,15 @@ class GalleryItem {
       };
 }
 
+typedef DownloadChoice = ({
+  int index,
+  String label,
+  String url,
+  String suffix,
+  String quality,
+  bool isVideo,
+});
+
 class ExtractedMedia {
   final String taskId;
   final String platform;
@@ -196,7 +205,7 @@ class ExtractedMedia {
   final String? audioExtractUrl;
   final String? gifConvertUrl;
   final String? zipDownloadUrl;
-  final bool alreadyDownloaded;
+  bool alreadyDownloaded;
   final String extractorEngine;
   final Map<String, String>? directHeaders;
 
@@ -209,9 +218,54 @@ class ExtractedMedia {
   String statusText = '';
   String? savedPath;
   String? activeDownloadUrl;
+  bool activeIsVideo = true;
   String? activeSuffix;
   String? activeQuality;
   Map<String, dynamic>? activeJobPayload;
+
+  bool get canClearHistory =>
+      isCompleted && !isDownloading && !isQueued && !isPaused;
+
+  bool isWholeOutput(String url, {bool customJob = false}) {
+    if (customJob) return false;
+    if (mediaKind == 'gallery') return url == zipDownloadUrl;
+    return variants.any((v) => v.downloadUrl == url &&
+        (!v.isAudioOnly || mediaKind == 'audio'));
+  }
+
+  List<DownloadChoice> get outputChoices => [
+    for (final (i, v) in variants.indexed)
+      (
+        index: i,
+        label: v.label,
+        url: v.downloadUrl,
+        suffix: '.${v.format}',
+        quality: v.quality,
+        isVideo: !v.isAudioOnly,
+      ),
+    if (audioExtractUrl != null &&
+        !variants.any((v) => v.isAudioOnly && v.format == 'mp3'))
+      (
+        index: -1,
+        label: 'MP3 音频',
+        url: audioExtractUrl!,
+        suffix: '.mp3',
+        quality: 'MP3',
+        isVideo: false,
+      ),
+  ];
+
+  DownloadChoice? selectedOutput(String preset, int? selected) {
+    final choices = outputChoices;
+    final manual = choices.where((c) => c.index == selected).firstOrNull;
+    if (manual != null) return manual;
+    if (preset == 'audio') {
+      final audio = choices.where((c) => !c.isVideo);
+      return audio.where((c) => c.suffix == '.mp3').firstOrNull ??
+          audio.firstOrNull;
+    }
+    return choices.where((c) => c.isVideo).firstOrNull ?? choices.firstOrNull;
+  }
 
   ExtractedMedia({
     required this.taskId,

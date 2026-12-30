@@ -205,7 +205,7 @@ def _build_variants_from_info(
         if len(variants) >= 6:
             break
 
-    # Best video-only stream if higher resolution than progressive options
+    # Offer one muxable DASH option per missing height, highest bitrate first.
     video_only = [
         f
         for f in formats
@@ -215,9 +215,14 @@ def _build_variants_from_info(
         and str(f.get("url")).startswith("http")
     ]
     video_only.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-    max_prog_h = max((v.height or 0 for v in variants), default=0)
-    if video_only and best_audio and (video_only[0].get("height") or 0) > max_prog_h:
-        vf = video_only[0]
+    offered = {v.height or 0 for v in variants}
+    for vf in video_only:
+        if not best_audio or len(offered) >= 16:
+            break
+        height = vf.get("height") or 0
+        if height in offered:
+            continue
+        offered.add(height)
         hdrs = dict(default_headers)
         if isinstance(vf.get("http_headers"), dict):
             hdrs.update(vf["http_headers"])
@@ -234,8 +239,7 @@ def _build_variants_from_info(
             cover_target_url=cover_target_url,
             duration_seconds=duration_seconds,
         )
-        variants.insert(
-            0,
+        variants.append(
             MediaVariant(
                 id=f"{clip_prefix}mux_{vf.get('format_id', 'best')}",
                 label=_format_label(vf, needs_mux=True, clip_prefix=clip_prefix),
@@ -251,6 +255,8 @@ def _build_variants_from_info(
                 download_url=f"/api/v1/stream?token={tok}",
             ),
         )
+
+    variants.sort(key=lambda v: (v.height or 0, v.format == "mp4", v.bitrate or 0), reverse=True)
 
     # Fallback direct top-level url
     if not variants and info.get("url") and str(info["url"]).startswith("http"):

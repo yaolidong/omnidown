@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!backend/
+!backend/app/
+!backend/app/**
+!backend/requirements.txt
+!backend/web/
+!backend/web/**
+!browser_extension/
+!browser_extension/**
+**/__pycache__
+**/*.pyc
+**/.env
+**/*.key
+**/*.keystore
+**/*.p12
+**/*.jks

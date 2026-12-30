@@ -1,0 +1,31 @@
+name: Upload a verified platform build
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: artifacts
+      - name: Upload with SHA-256 checksums
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT: ${{ inputs.artifact }}
+        run: |
+          set -euo pipefail
+          sha256sum -- ./* > "$ARTIFACT.sha256"
+          gh release upload "$GITHUB_REF_NAME" ./* --clobber

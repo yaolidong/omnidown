@@ -2,7 +2,7 @@ name: OmniDown CI & Cross-Platform Release
 
 on:
   push:
-    branches: [main]
+    branches: [main, benchmark-video-downloader-improvements]
     tags: ["v*"]
   pull_request:
     branches: [main]
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   backend-tests:
@@ -28,6 +28,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg zip
       - name: Install Python dependencies
         run: pip install -r backend/requirements.txt
+      - name: Verify Compose environment without printing secrets
+        run: |
+          export OMNIDOWN_API_KEY="$(openssl rand -hex 24)"
+          docker compose config --format json | python -c 'import json,os,sys; assert json.load(sys.stdin)["services"]["omnidown"]["environment"]["OMNIDOWN_API_KEY"] == os.environ["OMNIDOWN_API_KEY"]'
       - name: Run pytest (full suite)
         working-directory: backend
         run: pytest -v
@@ -56,26 +60,67 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
-      - name: Build Android Release APKs (Xiaomi arm64 + Universal)
+      - name: Build unsigned Android packages
         working-directory: client_flutter
         run: |
+          set -euo pipefail
+          mkdir -p ../unsigned
           flutter build apk --release --split-per-abi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release*.apk ../unsigned/OmniDown-xiaomi-arm64.apk
           flutter build apk --release
-      - name: Stage artifacts
+          cp build/app/outputs/flutter-apk/app-release*.apk ../unsigned/OmniDown-Android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-android
+          path: unsigned/*.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-android:
+    name: Sign Android & check certificate
+    needs: build-android
+    if: >-
+      github.repository == 'yaolidong/omnidown' &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' ||
+       github.ref == 'refs/heads/benchmark-video-downloader-improvements' ||
+       startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-android
+          path: unsigned
+      - name: Sign and verify both APKs
+        env:
+          KEYSTORE_B64: ${{ secrets.OMNIDOWN_ANDROID_KEYSTORE }}
+          STORE_PASS: ${{ secrets.OMNIDOWN_ANDROID_PASSWORD }}
+          EXPECTED: ${{ vars.OMNIDOWN_ANDROID_CERT_SHA256 }}
         run: |
-          mkdir -p android_dist
-          cp client_flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk android_dist/OmniDown-xiaomi-arm64.apk
-          cp client_flutter/build/app/outputs/flutter-apk/app-release.apk android_dist/OmniDown-Android.apk
+          set -euo pipefail
+          umask 077
+          test -n "$KEYSTORE_B64" && test -n "$STORE_PASS"
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          sdk="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          store="$(mktemp "$RUNNER_TEMP/release-XXXXXX")"
+          trap 'rm -f "$store"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$store"
+          unset KEYSTORE_B64
+          mkdir android_dist
+          for name in OmniDown-xiaomi-arm64.apk OmniDown-Android.apk; do
+            "$sdk/zipalign" -f -P 16 4 "unsigned/$name" "$RUNNER_TEMP/aligned.apk"
+            "$sdk/apksigner" sign --ks "$store" --ks-key-alias omnidown-release \
+              --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out "android_dist/$name" "$RUNNER_TEMP/aligned.apk"
+            actual="$("$sdk/apksigner" verify --print-certs "android_dist/$name" | awk '/certificate SHA-256 digest:/ {print $NF}')"
+            test "$actual" = "$EXPECTED"
+            "$sdk/zipalign" -c -P 16 4 "android_dist/$name"
+            echo "$name passed signing and alignment checks."
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: OmniDown-Android
           path: android_dist/*.apk
-      - name: Publish Android APKs to GitHub Release immediately on tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: android_dist/*.apk
-          generate_release_notes: true
+          if-no-files-found: error
 
   build-macos:
     name: Build macOS (.dmg + Sidecar)
@@ -160,17 +205,49 @@ jobs:
           name: OmniDown-Windows-x64
           path: OmniDown-Windows-x64.zip
 
-  release:
-    name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [backend-tests, build-android, build-macos, build-windows]
+  prepare-release:
+    name: Create release for version tag
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: release_assets
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: release_assets/*
-          generate_release_notes: true
+      - name: Create once, allow missing assets to be retried
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+
+  publish-android:
+    needs: [prepare-release, sign-android]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/upload-platform.yml
+    with:
+      artifact: OmniDown-Android
+
+  publish-macos:
+    needs: [prepare-release, build-macos]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/upload-platform.yml
+    with:
+      artifact: OmniDown-macOS
+
+  publish-windows:
+    needs: [prepare-release, build-windows]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/upload-platform.yml
+    with:
+      artifact: OmniDown-Windows-x64
+
+  publish-extension:
+    needs: [prepare-release, backend-tests]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/upload-platform.yml
+    with:
+      artifact: OmniDown-Browser-Extension

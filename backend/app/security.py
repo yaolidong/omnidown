@@ -116,6 +116,10 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
         if any(path.startswith(p) for p in _HEAVY_API_PREFIXES):
             limit = get_rate_limit_per_min()
             ip = _client_ip(request)
+            # Status reads share a bounded bucket separate from job creation.
+            if request.method == "GET" and path.startswith("/api/v1/jobs/"):
+                ip = "job-read:" + ip
+                limit = max(limit, 600)
             now = time.monotonic()
             window = 60.0
             with _RATE_LOCK:

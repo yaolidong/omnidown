@@ -3,6 +3,7 @@ import zipfile
 from unittest.mock import patch
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -18,7 +19,7 @@ def test_health_endpoint():
     data = resp.json()
     assert data["status"] == "ok"
     assert data["ffmpeg_available"] is True
-    assert data["yt_dlp_version"].startswith("2026.")
+    assert data["yt_dlp_version"].split(".")[0].isdigit()
     assert len(data["supported_platforms"]) == 6
 
 
@@ -71,6 +72,7 @@ def test_static_web_shell_served():
     assert "manifest.webmanifest" in resp.text
 
 
+@pytest.mark.live
 def test_live_x_extraction_and_stream_range():
     """Live smoke test against a verified public X video tweet."""
     url = "https://x.com/CTVJLaidlaw/status/1600649710662213632"

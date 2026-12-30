@@ -173,6 +173,16 @@ _ID_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    qs = parse_qs(parsed.query)
+    if host == "bilibili.com" or host.endswith(".bilibili.com"):
+        bv = re.search(r"/(BV[0-9A-Za-z]{10})(?:/|$)", parsed.path)
+        if bv:
+            raw = qs.get("p", ["1"])[0]
+            part = int(raw) if re.fullmatch(r"[0-9]{1,8}", raw) else 1
+            # Keep old, unsuffixed first-page records readable.
+            return f"bilibili:{bv[1]}" + (f":p{part}" if part > 1 else "")
     if explicit_id and explicit_id.strip():
         return f"{platform}:{explicit_id.strip()}"
 
@@ -182,9 +192,6 @@ def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -
             matched = m.group(1) if m.lastindex else m.group(0)
             return f"{tag}:{matched}"
 
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    qs = parse_qs(parsed.query)
     if "youtube.com" in host and qs.get("v"):
         return f"youtube:{qs['v'][0]}"
     if host == "youtu.be" and parsed.path.strip("/"):

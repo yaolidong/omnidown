@@ -360,7 +360,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '服务端 v${info['version'] ?? '3.4'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            '服务端 v${info['version'] ?? '3.4.1'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
@@ -418,6 +418,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _queue.insert(0, _QueueEntry.error(err));
         }
         for (final item in result.items) {
+          if (_api.isStandaloneMode && _queue.any((entry) =>
+              entry.media?.sourceUrl == item.sourceUrl &&
+              entry.media?.alreadyDownloaded == true)) {
+            item.alreadyDownloaded = true;
+          }
           _queue.insert(0, _QueueEntry.media(item));
         }
       });
@@ -428,9 +433,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _showSnack(result.usedOfflineEngine
             ? '已通过本机离线引擎直连解析 ${result.items.length} 个作品'
             : '成功解析 ${result.items.length} 个任务');
-        if (_autoDownload) {
+        if (_autoDownload && _preset != 'manual') {
           for (final item in result.items) {
-            _downloadDefault(item);
+            if (!item.alreadyDownloaded) _downloadDefault(item);
           }
         }
       } else if (result.errors.isNotEmpty) {
@@ -601,17 +606,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _downloadDefault(ExtractedMedia item) {
-    if (_preset == 'audio' && item.audioExtractUrl != null) {
-      _enqueueDownload(
-        item,
-        item.audioExtractUrl!,
-        '.mp3',
-        quality: 'MP3',
-        isVideo: false,
-      );
-      return;
-    }
-    if (item.mediaKind == 'gallery' && item.gallery.isNotEmpty) {
+    final selected = _selectedVariantIdx[item.taskId];
+    final choice = item.selectedOutput(_preset, selected);
+    if (selected == null && _preset != 'audio' &&
+        item.mediaKind == 'gallery' && item.gallery.isNotEmpty) {
       if (_isAndroid || item.zipDownloadUrl == null) {
         _saveAllGalleryToAlbum(item);
         return;
@@ -627,18 +625,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return;
       }
     }
-    if (item.variants.isNotEmpty) {
-      final v = item.variants.firstWhere(
-        (x) => !x.isAudioOnly,
-        orElse: () => item.variants.first,
-      );
-      _enqueueDownload(
-        item,
-        v.downloadUrl,
-        '.${v.format}',
-        quality: v.quality,
-        isVideo: !v.isAudioOnly,
-      );
+    if (choice == null) {
+      _showSnack('没有可用音轨，请手动选择其他格式', isError: true);
+      return;
+    }
+    _enqueueDownload(item, choice.url, choice.suffix,
+        quality: choice.quality, isVideo: choice.isVideo);
+  }
+
+  Future<void> _recordDelivery(ExtractedMedia item) async {
+    item.alreadyDownloaded = true;
+    try {
+      await _api.markArchived(item);
+    } catch (_) {
+      _showSnack('文件已保存，去重记录未同步', isError: true);
     }
   }
 
@@ -707,6 +707,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         );
       }
 
+      await _recordDelivery(item);
       _notifyAndroidProgress(
         '图集已存入相册：${item.title}',
         '共 $savedCount 项原图/实况已写入系统相册',
@@ -760,6 +761,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _showSnack('Web 版请直接使用内置 Web/PWA 界面下载');
       return;
     }
+    if (item.isDownloading || item.isQueued) return;
+    if (isVideo && _forceH264 && jobPayload == null &&
+        relativeUrl.contains('/api/v1/stream')) {
+      suffix = '.mp4';
+    }
+    item.isCompleted = false;
+    item.activeIsVideo = isVideo;
     item.activeDownloadUrl = relativeUrl;
     item.activeSuffix = suffix;
     item.activeQuality = quality;
@@ -892,6 +900,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         },
       );
       final saved = await _exportAndScanAndroidMedia(rawSaved);
+      if (item.isWholeOutput(relativeUrl, customJob: jobPayload != null)) {
+        await _recordDelivery(item);
+      }
       _notifyAndroidProgress('下载完成：${item.title}', '已写入公共媒体库与系统相册', 100, false);
       if (!mounted) return;
       setState(() {
@@ -961,6 +972,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       item.activeDownloadUrl!,
       item.activeSuffix ?? '.mp4',
       quality: item.activeQuality ?? 'HD',
+      isVideo: item.activeIsVideo,
       jobPayload: item.activeJobPayload,
     );
   }
@@ -1073,7 +1085,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             border: Border.all(color: p.hairline),
                           ),
                           child: Text(
-                            'v3.4',
+                            'v3.4.1',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -2225,17 +2237,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             InkWell(
                               borderRadius: BorderRadius.circular(6),
                               onTap: () {
-                                for (final e in _queue) {
-                                  if (e.media != null) _cancelItem(e.media!);
-                                }
-                                setState(() => _queue.clear());
+                                setState(() => _queue.removeWhere(
+                                    (entry) => entry.media?.canClearHistory == true));
                                 _persistHistory();
                               },
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 6, vertical: 3),
                                 child: Text(
-                                  '清空历史',
+                                  '清空已完成',
                                   style: TextStyle(
                                     fontSize: 12,
                                     color: p.textMuted,
@@ -2374,8 +2384,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   OmniTogglePill(
                                     palette: p,
                                     label: '自动下载',
-                                    value: _autoDownload,
+                                    value: _preset != 'manual' && _autoDownload,
                                     onChanged: (v) {
+                                      if (_preset == 'manual') {
+                                        _showSnack('手动模式会等待你选择格式');
+                                        return;
+                                      }
                                       setState(() => _autoDownload = v);
                                       _savePrefs();
                                     },
@@ -2399,16 +2413,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _openFormatPickerSheet(
     ExtractedMedia item,
-    List<
-            ({
-              int index,
-              String label,
-              String url,
-              String suffix,
-              String quality,
-              bool isVideo,
-            })>
-        choices,
+    List<DownloadChoice> choices,
     int currentIdx,
   ) async {
     final p = OmniPalette.of(widget.isDark);
@@ -2715,50 +2720,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ? _fmtSeconds(item.durationSeconds!.toDouble())
             : null);
 
-    // Build unified format choices for compact selector
-    final choices = <
-        ({
-          int index,
-          String label,
-          String url,
-          String suffix,
-          String quality,
-          bool isVideo,
-        })>[];
-    for (var i = 0; i < item.variants.length; i++) {
-      final v = item.variants[i];
-      choices.add((
-        index: i,
-        label: v.label,
-        url: v.downloadUrl,
-        suffix: '.${v.format}',
-        quality: v.quality,
-        isVideo: !v.isAudioOnly,
-      ));
-    }
-    if (item.audioExtractUrl != null &&
-        !item.variants.any((v) => v.format == 'mp3')) {
-      choices.add((
-        index: -1,
-        label: 'MP3 音频',
-        url: item.audioExtractUrl!,
-        suffix: '.mp3',
-        quality: 'MP3',
-        isVideo: false,
-      ));
-    }
-
-    final defaultIdx = (_preset == 'audio' &&
-            choices.any((c) => !c.isVideo))
-        ? choices.firstWhere((c) => !c.isVideo).index
-        : (choices.isNotEmpty ? choices.first.index : 0);
-    final activeIdx = _selectedVariantIdx[item.taskId] ?? defaultIdx;
-    final activeChoice = choices.isEmpty
-        ? null
-        : choices.firstWhere(
-            (c) => c.index == activeIdx,
-            orElse: () => choices.first,
-          );
+    final choices = item.outputChoices;
+    final activeChoice = item.selectedOutput(
+        _preset, _selectedVariantIdx[item.taskId]);
 
     final canGif = item.gifConvertUrl != null &&
         (item.variants.any((v) => v.isGifSource) ||
@@ -2998,6 +2962,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             item, choices, activeChoice.index),
                   ),
               ],
+              if (activeChoice == null && choices.isNotEmpty && item.gallery.isEmpty)
+                OmniMicroPillButton(
+                  palette: p,
+                  icon: Icons.unfold_more_rounded,
+                  label: '无音轨，选择其他格式',
+                  onTap: item.isDownloading
+                      ? null
+                      : () => _openFormatPickerSheet(item, choices, -2),
+                ),
               if (hasMoreTools)
                 OmniMicroPillButton(
                   palette: p,

@@ -42,7 +42,6 @@ from app.storage import (
     enforce_temp_cache_quota,
     load_proxy_token,
     load_task_media,
-    mark_archived,
     persist_proxy_token,
     persist_task_media,
     prune_expired_sqlite_rows,
@@ -242,20 +241,6 @@ def register_proxy_token(
 
 def register_task_media(media: ExtractedMedia) -> None:
     store.put_task(media.task_id, media)
-
-
-def _record_entry_archived(entry: ProxyEntry) -> None:
-    if not entry.source_page_url:
-        return
-    try:
-        mark_archived(
-            platform=entry.platform or "universal",
-            source_url=entry.source_page_url,
-            title=entry.meta_title or Path(entry.filename).stem,
-            author=entry.meta_author or "",
-        )
-    except Exception:
-        pass
 
 
 _KNOWN_MEDIA_EXTS = {
@@ -616,8 +601,6 @@ async def proxy_stream(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    _record_entry_archived(entry)
-
     is_video = entry.filename.lower().endswith((".mp4", ".webm", ".mov", ".mkv")) or "video" in entry.content_type
     if (
         entry.audio_url_for_mux
@@ -888,7 +871,6 @@ async def extract_audio_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    _record_entry_archived(entry)
     ext, media_type = _AUDIO_FORMAT_META[format]
     stem = sanitize_filename(Path(entry.filename).stem)
     out_name = _safe_override_filename(filename, f"{stem}{ext}")
@@ -975,7 +957,6 @@ async def convert_video_to_gif(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    _record_entry_archived(entry)
     stem = sanitize_filename(Path(entry.filename).stem)
     gif_name = _safe_override_filename(filename, f"{stem}.gif")
     tmp_dir = tempfile.mkdtemp(prefix="omnidown_gif_")
@@ -1294,7 +1275,6 @@ async def _run_async_ffmpeg_job(
                 job.tmp_dir = None
                 return
 
-            _record_entry_archived(entry)
             job.out_path = out_path
             job.progress_pct = 100
             job.stage = "处理完成"
@@ -1412,16 +1392,6 @@ async def download_gallery_zip(
     if not media.gallery:
         raise HTTPException(status_code=400, detail="This task has no gallery images to archive")
 
-    try:
-        mark_archived(
-            platform=media.platform,
-            source_url=media.source_url,
-            title=media.title,
-            author=media.author,
-        )
-    except Exception:
-        pass
-
     sem = asyncio.Semaphore(5)
 
     async def fetch_entry(token: str, default_ext: str) -> tuple[bytes, str] | None:
@@ -1436,7 +1406,7 @@ async def download_gallery_zip(
             async with build_safe_async_client(timeout=30.0) as client:
                 try:
                     r = await client.get(entry.target_url, headers=entry.headers)
-                    if r.status_code < 400 and r.content:
+                    if r.status_code == 200 and r.content and not r.headers.get("content-type", "").startswith("text/"):
                         return r.content, _guess_ext(r.headers.get("content-type", ""), default_ext)
                 except (httpx.HTTPError, ValueError):
                     return None
@@ -1473,8 +1443,9 @@ async def download_gallery_zip(
                 zf.writestr(f"{label}{ext}", data)
                 added += 1
 
-    if added == 0:
-        raise HTTPException(status_code=502, detail="Failed to download any gallery items from upstream")
+    expected = sum(1 + bool(image.live_video_url) for image in media.gallery)
+    if added != expected:
+        raise HTTPException(status_code=502, detail=f"图集仅获取 {added}/{expected} 项，请重新解析后重试。")
 
     zip_name = _safe_override_filename(filename, f"{sanitize_filename(media.title)}_gallery.zip")
     return Response(

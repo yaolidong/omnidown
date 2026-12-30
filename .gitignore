@@ -30,3 +30,10 @@ client_flutter/linux/flutter/ephemeral/
 .DS_Store
 Thumbs.db
 *.log
+
+# Android release identity (never commit private material)
+*.keystore
+*.jks
+*.p12
+*.pfx
+key.properties

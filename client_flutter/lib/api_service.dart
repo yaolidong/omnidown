@@ -326,6 +326,23 @@ class OmniDownApiService {
     return parts.join(Platform.pathSeparator);
   }
 
+  Future<void> markArchived(ExtractedMedia item) async {
+    if (isStandaloneMode) return;
+    final response = await http.post(
+      Uri.parse('${_cleanBase()}/api/v1/archive/mark'),
+      headers: _authHeaders(json: true),
+      body: jsonEncode({
+        'source_url': item.sourceUrl,
+        'platform': item.platform,
+        'title': item.title,
+        'author': item.author,
+      }),
+    ).timeout(const Duration(seconds: 6));
+    if (response.statusCode != 200) {
+      throw Exception('HTTP ${response.statusCode}');
+    }
+  }
+
   Future<String> _pollAsyncTranscodeJob({
     required Map<String, dynamic> payload,
     required DownloadCancelToken cancelToken,
@@ -342,15 +359,22 @@ class OmniDownApiService {
       throw Exception(job['detail']?.toString() ?? '转码任务提交失败');
     }
     final jobId = job['job_id'].toString();
+    var delay = const Duration(milliseconds: 1500);
 
     while (true) {
       if (cancelToken.isCanceled) throw const DownloadCanceledException();
       if (cancelToken.isPaused) throw const DownloadPausedException(0);
-      await Future<void>.delayed(const Duration(milliseconds: 650));
+      await Future<void>.delayed(delay);
       final stResp = await http.get(
         Uri.parse('${_cleanBase()}/api/v1/jobs/$jobId'),
         headers: _authHeaders(),
       );
+      if (stResp.statusCode == 429) {
+        final retry = int.tryParse(stResp.headers['retry-after'] ?? '') ?? 5;
+        delay = Duration(seconds: retry.clamp(1, 120).toInt());
+        continue;
+      }
+      delay = const Duration(milliseconds: 1500);
       final st =
           jsonDecode(utf8.decode(stResp.bodyBytes)) as Map<String, dynamic>;
       if (stResp.statusCode >= 400) {

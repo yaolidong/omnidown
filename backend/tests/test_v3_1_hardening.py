@@ -45,7 +45,7 @@ def _probe_json(file_path: str) -> dict:
     return json.loads(proc.stdout)
 
 
-def test_redirect_hop_ssrf_blocked_by_safe_async_client():
+def test_redirect_hop_ssrf_blocked_by_safe_async_client(sample_public_dns):
     """Verify a 302 redirect from a public URL to 127.0.0.1 / 169.254.169.254 is blocked before connecting."""
 
     def _handler(request: httpx.Request) -> httpx.Response:

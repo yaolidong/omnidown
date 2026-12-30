@@ -1,10 +1,22 @@
-# OmniDown v3.1
+# OmniDown v3.4.1
 
-**OmniDown v3.1** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
+**OmniDown v3.4.1** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
 
 ---
 
-## 核心特性 (v3.1 Full Feature Matrix)
+## 3.4.1 稳定性更新
+
+- 只有完整保存才能归档。网页交给浏览器处理后，请检查文件再点“确认已保存”。单张图片、片段和从视频提取的音频不影响整部作品的去重。旧版误记的历史需要手动复查。
+- B 站分 P 独立去重。复杂 HLS 交给 FFmpeg。转码查询独立限流，遇到 429 等待后继续查询同一任务。
+- 手动选择优先，自动下载在手动模式下停用。清空已完成会保留失败、排队、暂停和下载中的项目。
+
+### Android 安装和发布
+
+旧版 APK 使用过不同的调试证书。切换前请先备份文件，记录服务地址、偏好及待下载链接，确认数据已移出应用私有目录。系统若提示签名冲突，需要卸载旧版后安装，卸载会清除应用数据。后续请选择同一架构的固定签名安装包升级。
+
+本地 release 构建只生成未签名 APK。受信任的 GitHub Actions 构建从两个仓库 Secret 读取 PKCS12 和口令，用仓库变量 `OMNIDOWN_ANDROID_CERT_SHA256` 核验证书。PR 不签名。只有推送版本标签时才会创建 Release。各平台独立上传文件与 SHA-256 清单，缺件可在同一运行中单独重试失败的任务。
+
+## 核心特性
 
 ### 1. 六大引擎无水印解析管道（v3.0/v3.1）
 - **抖音 (Douyin)**：`v.douyin.com` 短链追踪 → `_ROUTER_DATA` / `RENDER_DATA`（含 Playwright 移动端兜底）→ `playwm` 转无水印 `play` H.264 / `snssdk` 原画流、图文原图集、LivePhoto 与原声 BGM，支持**博主主页与合集嗅探**。
@@ -42,8 +54,11 @@
 
 ### 1. Docker Compose（服务端 / NAS 部署，支持可选访问密码）
 ```bash
-OMNIDOWN_API_KEY=your_optional_secret docker compose up -d --build
+# 在未纳入版本控制的 .env 中设置 OMNIDOWN_API_KEY，再启动服务
+docker compose up -d --build
 ```
+
+向局域网或公网开放前请先启用访问密钥和 HTTPS，核对 `/api/v1/health` 的 `auth_required` 为真，未认证访问 `/api/v1/archive` 应返回 401。仅在受控反向代理后启用 `OMNIDOWN_TRUST_PROXY`。
 
 ### 2. 本地运行后端 + Web/PWA
 ```bash
