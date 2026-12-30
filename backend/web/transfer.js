@@ -47,14 +47,25 @@
     item._receivedBytes = item._totalBytes = 0;
   }
 
+  const strongTag = value => typeof value === "string" && /^"[!#-~\x80-\xff]*"$/.test(value);
+
+  async function digest(data) {
+    const hash = await crypto.subtle.digest("SHA-256", await data.arrayBuffer());
+    return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+  }
+
   async function restore(item) {
     if (item._chunks?.length && item._validator) return;
     const rows = await cache(item._cacheKey, "read").catch(() => []);
     item._chunks = [];
     item._receivedBytes = 0;
     for (const part of rows) {
-      if (!part.validator || part.offset !== item._receivedBytes ||
-          (part.offset && (item._validator !== part.validator || item._totalBytes !== part.total))) {
+      if (!strongTag(part.validator) || part.offset !== item._receivedBytes ||
+          !(part.data instanceof Blob) || !part.data.size || !Number.isSafeInteger(part.total) ||
+          part.offset + part.data.size >= part.total ||
+          (item._validator && item._validator !== part.validator) ||
+          (part.offset && item._totalBytes !== part.total) || !crypto.subtle ||
+          !part.sha256 || part.sha256 !== await digest(part.data).catch(() => null)) {
         discard(item);
         break;
       }
@@ -71,7 +82,7 @@
       throw error("服务返回网页或错误信息，请检查访问权限");
     }
     const tag = resp.headers.get("etag");
-    const validator = tag?.startsWith('"') ? tag : resp.headers.get("last-modified");
+    const validator = strongTag(tag) ? tag : null;
     const length = Number(resp.headers.get("content-length") || 0);
     let total = length;
     if (resp.status === 206) {
@@ -110,21 +121,33 @@
     if (variant) {
       const matches = (fresh.variants || []).filter(v => v.format === variant.format &&
         v.quality === variant.quality && Boolean(v.is_audio_only) === Boolean(variant.is_audio_only));
-      const v = matches.find(v => v.id === variant.id) || (matches.length === 1 && matches[0]);
-      url = v?.download_url;
+      const candidates = matches.filter(v => variant.member_id ? v.member_id === variant.member_id :
+        variant.id && v.id === variant.id);
+      const exact = candidates.filter(v => v.id === variant.id);
+      const selected = exact.length ? exact : candidates;
+      url = selected.length === 1 && selected[0].download_url;
     }
     for (const sub of item.subtitles || []) {
       if (sub.download_url === prev) url = fresh.subtitles?.find(t => t.lang === sub.lang)?.download_url;
     }
     for (const image of item.gallery || []) {
       for (const prop of ["live_video_url", "download_url"]) {
-        if (image[prop] === prev) url = fresh.gallery?.find(g => g.index === image.index)?.[prop];
+        if (image[prop] !== prev) continue;
+        const matches = fresh.gallery?.filter(g => image.member_id && g.member_id === image.member_id);
+        url = matches?.length === 1 && matches[0][prop];
       }
     }
     if (!url || fresh.platform !== item.platform || fresh.media_kind !== item.media_kind) {
       throw error("原选规格已不可用，请重新选择画质或音轨");
     }
     if (url === prev) throw error("链接仍不可用，请检查访问权限");
+    const previousMembers = new Set(item.variants?.map(v => v.member_id).filter(Boolean));
+    if ([...previousMembers].some(id => !fresh.variants?.some(v => v.member_id === id)) ||
+        (item.gallery?.length || 0) !== (fresh.gallery?.length || 0) ||
+        item.gallery?.some(g => !g.member_id || !fresh.gallery?.some(next =>
+          next.member_id === g.member_id && Boolean(next.live_video_url) === Boolean(g.live_video_url)))) {
+      throw error("作品成员已变化，请重新选择");
+    }
     const job = item._dlOpts.jobPayload;
     if (job) {
       const token = new URL(url, location.origin).searchParams.get("token");
@@ -138,9 +161,8 @@
       job.token = token;
       item._dlJobSig = JSON.stringify(job);
     }
-    const selected = item.variants?.find(v => v.download_url === prev);
     Object.assign(item, fresh, {task_id: item.task_id, _dlTargetUrl: url, _jobId: null, _requestId: null});
-    if (selected && item._selectedChoiceIdx != null) {
+    if (variant) {
       const next = item.variants.findIndex(v => v.download_url === url);
       if (next >= 0) item._selectedChoiceIdx = next + (item.media_kind === "gallery" && item.zip_download_url ? 1 : 0);
     }
@@ -151,7 +173,8 @@
     async function request(url, options) {
       const resp = await api(url, options);
       if (!resp.ok) {
-        const e = error(statusMessage[resp.status] || `HTTP ${resp.status}`, resp.status);
+        const status = resp.status === 502 && resp.headers.get("X-OmniDown-Error") === "expired" ? 410 : resp.status;
+        const e = error(statusMessage[status] || `HTTP ${status}`, status);
         e.retryAfter = Math.min(120000, Number(resp.headers.get("retry-after")) * 1000 || 0);
         await resp.body?.cancel();
         throw e;
@@ -227,7 +250,7 @@
         return handoff(url, filename, signal);
       }
 
-      if (!item._validator && item._receivedBytes) discard(item);
+      if (!strongTag(item._validator) && item._receivedBytes) discard(item);
       const start = item._receivedBytes || 0;
       const headers = start ? {Range: `bytes=${start}-`, "If-Range": item._validator} : {};
       const response = await request(url, {headers, signal});
@@ -260,7 +283,8 @@
         const data = new Blob(buffered);
         buffered = [];
         try {
-          await cache(item._cacheKey, "write", {data, offset, validator, total});
+          const sha256 = await digest(data);
+          await cache(item._cacheKey, "write", {data, offset, validator, total, sha256});
           offset += data.size;
           save();
         } catch (_) {
@@ -281,7 +305,7 @@
             return handoff(url, filename, signal);
           }
           item._chunks.push(value);
-          if (validator && total && !item._cacheUnavailable) buffered.push(value);
+          if (validator && total && crypto.subtle && !item._cacheUnavailable) buffered.push(value);
           const elapsed = Math.max((performance.now() - since) / 1000, 0.1);
           const pct = total ? Math.min(99, Math.floor(item._receivedBytes / total * 100)) : 0;
           item._progress = {active: true, pct,
@@ -307,15 +331,33 @@
       saveBlob(blob, filename);
     }
 
+    async function refresh(item, signal) {
+      item._progress.label = "正在重新解析原链接…";
+      update(item);
+      const resp = await request("/api/v1/extract", {
+        method: "POST", signal, headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({text: item.source_url, quality_preset: "manual", force_h264: false}),
+      });
+      const {items = []} = await resp.json();
+      abort(signal);
+      if (items.length !== 1) throw error("重新解析失败，请检查原链接与登录状态");
+      remap(item, items[0]);
+      item._refreshRequested = false;
+      save();
+      render();
+    }
+
     async function run(item, signal) {
-      await restore(item);
-      let refreshed = false;
+      let refreshed = Boolean(item._refreshRequested);
+      if (refreshed) await refresh(item, signal);
+      else await restore(item);
       let restarted = false;
       let retries = 0;
       while (true) {
         abort(signal);
         try {
-          await transfer(item, signal);
+          item._nativeHandoff = Boolean(await transfer(item, signal));
+          abort(signal);
           discard(item);
           return;
         } catch (e) {
@@ -333,17 +375,7 @@
           }
           if ([403, 404, 410].includes(e.status) && !refreshed && item.source_url) {
             refreshed = true;
-            item._progress.label = "地址已失效，正在重新解析原链接…";
-            update(item);
-            const resp = await request("/api/v1/extract", {
-              method: "POST", signal, headers: {"Content-Type": "application/json"},
-              body: JSON.stringify({text: item.source_url, quality_preset: "manual", force_h264: false}),
-            });
-            const {items = []} = await resp.json();
-            if (items.length !== 1) throw error("重新解析失败，请检查原链接与登录状态");
-            remap(item, items[0]);
-            save();
-            render();
+            await refresh(item, signal);
             continue;
           }
           if (retries < 2 && (e instanceof TypeError || e.name === "TimeoutError" ||

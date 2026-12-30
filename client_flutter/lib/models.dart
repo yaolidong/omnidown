@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:math' as math;
+
+import 'package:crypto/crypto.dart';
 
 String _newQueueId() {
   final random = math.Random.secure();
@@ -9,6 +12,7 @@ String _newQueueId() {
 }
 
 class MediaVariant {
+  final String? memberId;
   final String id;
   final String label;
   final String format;
@@ -22,6 +26,7 @@ class MediaVariant {
   final String downloadUrl;
 
   const MediaVariant({
+    this.memberId,
     required this.id,
     required this.label,
     required this.format,
@@ -37,6 +42,7 @@ class MediaVariant {
 
   factory MediaVariant.fromJson(Map<String, dynamic> json) {
     return MediaVariant(
+      memberId: json['member_id'] as String?,
       id: (json['id'] ?? '').toString(),
       label: (json['label'] ?? 'MP4').toString(),
       format: (json['format'] ?? 'mp4').toString(),
@@ -52,6 +58,7 @@ class MediaVariant {
   }
 
   Map<String, dynamic> toJson() => {
+    'member_id': memberId,
     'id': id,
     'label': label,
     'format': format,
@@ -157,12 +164,35 @@ class SponsorSegment {
 }
 
 class GalleryItem {
+  final String? memberId;
+
+  // Direct extraction has stable CDN paths rather than server-side member IDs.
+  String? get identity {
+    if (memberId?.isNotEmpty == true) return memberId;
+    final photo = Uri.tryParse(downloadUrl);
+    final live = liveVideoUrl == null ? null : Uri.tryParse(liveVideoUrl!);
+    if (photo == null ||
+        !photo.hasAuthority ||
+        photo.path.isEmpty ||
+        (live != null && (!live.hasAuthority || live.path.isEmpty))) {
+      return null;
+    }
+    return sha256
+        .convert(
+          utf8.encode(
+            jsonEncode([photo.host, photo.path, live?.host, live?.path]),
+          ),
+        )
+        .toString();
+  }
+
   final int index;
   final String previewUrl;
   final String downloadUrl;
   final String? liveVideoUrl;
 
   const GalleryItem({
+    this.memberId,
     required this.index,
     required this.previewUrl,
     required this.downloadUrl,
@@ -171,6 +201,7 @@ class GalleryItem {
 
   factory GalleryItem.fromJson(Map<String, dynamic> json) {
     return GalleryItem(
+      memberId: json['member_id'] as String?,
       index: (json['index'] ?? 1) as int,
       previewUrl: (json['preview_url'] ?? '').toString(),
       downloadUrl: (json['download_url'] ?? '').toString(),
@@ -179,6 +210,7 @@ class GalleryItem {
   }
 
   Map<String, dynamic> toJson() => {
+    'member_id': memberId,
     'index': index,
     'preview_url': previewUrl,
     'download_url': downloadUrl,
@@ -233,6 +265,8 @@ class ExtractedMedia {
   bool activeIsVideo = true;
   bool activeForceH264 = false;
   bool isFailed = false;
+  bool cancelPending = false;
+  final Map<String, String> _delivered = {};
   String? jobId;
   String? requestId;
   String? activeRelativePath;
@@ -286,9 +320,30 @@ class ExtractedMedia {
         mediaKind != fresh.mediaKind) {
       return false;
     }
+    // Never mix a previously saved part of an album with a changed collection.
+    if (gallery.isNotEmpty || fresh.gallery.isNotEmpty) {
+      if (gallery.length != fresh.gallery.length) return false;
+      for (var i = 0; i < gallery.length; i++) {
+        final identity = gallery[i].identity;
+        if (identity == null ||
+            identity != fresh.gallery[i].identity ||
+            gallery[i].index != fresh.gallery[i].index ||
+            (gallery[i].liveVideoUrl == null) !=
+                (fresh.gallery[i].liveVideoUrl == null)) {
+          return false;
+        }
+      }
+    }
+    final members = _requiredMembers;
+    final nextMembers = fresh._requiredMembers;
+    if (members.length != nextMembers.length ||
+        !members.containsAll(nextMembers)) {
+      return false;
+    }
     MediaVariant? variant(MediaVariant v) {
       final matches = fresh.variants.where(
         (n) =>
+            n.memberId == v.memberId &&
             n.format == v.format &&
             n.quality == v.quality &&
             n.isAudioOnly == v.isAudioOnly &&
@@ -297,7 +352,9 @@ class ExtractedMedia {
             n.vcodec == v.vcodec,
       );
       final exact = matches.where((n) => n.id == v.id);
-      return exact.singleOrNull ?? matches.singleOrNull;
+      // Numeric clip positions are not an identity. Never substitute a matching quality.
+      return exact.singleOrNull ??
+          (v.memberId != null ? matches.singleOrNull : null);
     }
 
     SubtitleTrack? subtitle(SubtitleTrack v) => fresh.subtitles
@@ -371,12 +428,79 @@ class ExtractedMedia {
 
   bool get canClearHistory => isCompleted && !hasPendingWork;
 
+  String _member(MediaVariant v) {
+    if (v.memberId?.isNotEmpty == true) return 'media:${v.memberId}';
+    if (platform == 'twitter_x' &&
+        (v.id.startsWith('off_x_') || v.id.startsWith('x_vx_'))) {
+      return 'media:${v.id}';
+    }
+    return 'media:main';
+  }
+
+  Set<String> get _requiredMembers => {
+    if (gallery.isNotEmpty || mediaKind == 'gallery') 'gallery',
+    if (mediaKind != 'gallery')
+      for (final v in variants)
+        if (!v.isAudioOnly || mediaKind == 'audio') _member(v),
+  };
+
+  String? _outputMember(String url) {
+    if (url == zipDownloadUrl) return 'gallery';
+    if (mediaKind == 'gallery') return null;
+    final v = variants
+        .where(
+          (v) =>
+              v.downloadUrl == url && (!v.isAudioOnly || mediaKind == 'audio'),
+        )
+        .firstOrNull;
+    return v == null ? null : _member(v);
+  }
+
   bool isWholeOutput(String url, {bool customJob = false}) {
-    if (customJob) return false;
-    if (mediaKind == 'gallery') return url == zipDownloadUrl;
-    return variants.any(
-      (v) => v.downloadUrl == url && (!v.isAudioOnly || mediaKind == 'audio'),
+    final part = _outputMember(url);
+    return !customJob &&
+        part != null &&
+        _requiredMembers.length == 1 &&
+        _requiredMembers.contains(part);
+  }
+
+  // Called only after all bytes and any requested MediaStore export are confirmed.
+  String? confirmDelivery() {
+    if (activeJobPayload != null || activeDownloadUrl == null) return null;
+    final part = savingGallery ? 'gallery' : _outputMember(activeDownloadUrl!);
+    if (part == null || !_requiredMembers.contains(part)) return null;
+    final variant = variants
+        .where((v) => v.downloadUrl == activeDownloadUrl)
+        .firstOrNull;
+    final photos = [...gallery]
+      ..sort(
+        (a, b) => (a.identity ?? a.index.toString()).compareTo(
+          b.identity ?? b.index.toString(),
+        ),
+      );
+    _delivered[part] = jsonEncode(
+      part == 'gallery'
+          ? [
+              savingGallery ? 'album' : 'zip',
+              [
+                for (final photo in photos)
+                  [
+                    photo.identity ?? photo.index,
+                    photo.liveVideoUrl?.isNotEmpty == true,
+                  ],
+              ],
+            ]
+          : [
+              activeForceH264 ? 'mp4' : variant?.format,
+              variant?.quality,
+              activeForceH264 ? 'h264' : 'source',
+            ],
     );
+    if (!_requiredMembers.every(_delivered.containsKey)) return null;
+    final parts = _requiredMembers.toList()..sort();
+    return jsonEncode([
+      for (final id in parts) [id, jsonDecode(_delivered[id]!)],
+    ]);
   }
 
   List<DownloadChoice> get outputChoices => [
@@ -493,6 +617,19 @@ class ExtractedMedia {
       savedPath: json['saved_path']?.toString(),
       statusText: (json['status_text'] ?? '').toString(),
     );
+    final deliveries = json['delivered'];
+    if (deliveries is Map<String, dynamic>) {
+      for (final key in media._requiredMembers) {
+        final raw = deliveries[key];
+        if (raw is String) {
+          try {
+            if (jsonDecode(raw) is List) media._delivered[key] = raw;
+          } on FormatException {
+            continue;
+          }
+        }
+      }
+    }
     final queueId = json['queue_id'];
     if (queueId is String && RegExp(r'^[a-f0-9]{32}$').hasMatch(queueId)) {
       media.queueId = queueId;
@@ -514,7 +651,8 @@ class ExtractedMedia {
       media.savingGallery = work['gallery'] == true;
       media.pendingExport = work['pending_export'] as String?;
       media.progress = (work['progress'] as num?)?.toDouble() ?? 0;
-      media.isFailed = work['failed'] == true;
+      media.cancelPending = work['cancel_pending'] == true;
+      media.isFailed = work['failed'] == true || media.cancelPending;
       media.isPaused = !media.isFailed && !media.isCompleted;
       if (media.isPaused) media.statusText = '已暂停，继续时将核对进度与文件';
     }
@@ -524,6 +662,7 @@ class ExtractedMedia {
   Map<String, dynamic> toJson() => {
     'task_id': taskId,
     'queue_id': queueId,
+    'delivered': _delivered,
     'platform': platform,
     'platform_label': platformLabel,
     'source_url': sourceUrl,
@@ -571,13 +710,14 @@ class ExtractedMedia {
         'request_id': requestId,
         'progress': progress,
         'failed': isFailed,
+        'cancel_pending': cancelPending,
         'gallery_cursor': galleryCursor,
         'gallery': savingGallery,
         'pending_export': pendingExport,
       },
     'is_completed': isCompleted,
     'saved_path': savedPath,
-    'status_text': isCompleted || isFailed ? statusText : '',
+    'status_text': savedPath != null || isFailed ? statusText : '',
   };
 }
 

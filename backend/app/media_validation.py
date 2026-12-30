@@ -18,7 +18,8 @@ class MediaError(ValueError):
 
 def classify_processing_error(stderr: str) -> MediaError:
     # FFmpeg diagnostics often contain full URLs, cookies or local paths.
-    if re.search(r"\b(403|404|410)\b", stderr):
+    if re.search(r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?: error)?|server returned|status(?: code)?)[: ]+"
+                 r"(?:403|404|410)\b|\b(?:403 Forbidden|404 Not Found|410 Gone)\b", stderr, re.I):
         return MediaError("expired", "链接已失效或受限，请重新解析")
     if "No space left" in stderr:
         return MediaError("storage", "服务端空间不足，请清理磁盘后重试")

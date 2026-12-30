@@ -647,6 +647,213 @@ void main() {
     });
   }
 
+  for (final issue in [
+    'missing',
+    'weak',
+    'malformed',
+    'replaced',
+    'truncated',
+  ]) {
+    test('unsafe prefix restarts without Range: $issue', () async {
+      final token = DownloadCancelToken();
+      final ranges = <String?>[];
+      await http.runWithClient(
+        () async {
+          await expectLater(
+            transfer('unsafe', token: token, onBytes: token.pause),
+            throwsA(isA<DownloadPausedException>()),
+          );
+          final part = File(
+            dir.listSync().singleWhere((f) => f.path.endsWith('.part')).path,
+          );
+          if (issue == 'replaced') await part.writeAsString('xyz');
+          if (issue == 'truncated') await part.writeAsString('ab');
+          final saved = await transfer('unsafe');
+          expect(ranges, [null, null]);
+          expect(await File(saved).readAsString(), 'UVWXYZ');
+        },
+        () => MockClient.streaming((request, _) async {
+          ranges.add(request.headers['range']);
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(ranges.length == 1 ? 'abc' : 'UVWXYZ')),
+            200,
+            contentLength: 6,
+            headers: {
+              'last-modified': 'Wed, 21 Oct 2015 07:28:00 GMT',
+              if (issue != 'missing')
+                'etag': switch (issue) {
+                  'weak' => 'W/"v1"',
+                  'malformed' => '"a", "b"',
+                  _ => '"v1"',
+                },
+            },
+          );
+        }),
+      );
+    });
+  }
+
+  for (final active in [false, true]) {
+    test('DELETE failure preserves handles for retry active=$active', () async {
+      final item = ExtractedMedia.fromJson({})
+        ..jobId = 'running'
+        ..requestId = 'previous';
+      final started = Completer<void>();
+      var deletes = 0;
+      await http.runWithClient(
+        () async {
+          Future<void>? stopped;
+          if (active) {
+            stopped = expectLater(
+              api.downloadToDevice(
+                relativeOrFullUrl: path,
+                relativeTargetPath: 'job.mp4',
+                transferKey: 'retry',
+                item: item,
+                cancelToken: DownloadCancelToken(),
+                onProgress: (_, _) => started.complete(),
+              ),
+              throwsA(isA<DownloadCanceledException>()),
+            );
+            await started.future.timeout(const Duration(seconds: 2));
+          }
+          await expectLater(
+            api.cancelTransfer(item, 'retry'),
+            throwsA(isA<DownloadFailure>()),
+          );
+          await stopped;
+          expect(item.jobId, 'running');
+          expect(item.requestId, 'previous');
+          await api.cancelTransfer(item, 'retry');
+          expect(deletes, 2);
+          expect(item.jobId, isNull);
+          expect(item.requestId, isNull);
+        },
+        () => MockClient((request) async {
+          if (request.method == 'GET') {
+            return http.Response('{"status":"running"}', 200);
+          }
+          expect(request.method, 'DELETE');
+          expect(request.url.path, '/api/v1/jobs/running');
+          return http.Response('', ++deletes == 1 ? (active ? 503 : 404) : 204);
+        }),
+      );
+    });
+  }
+
+  test('archive includes selected output key only when provided', () async {
+    final bodies = <Map<String, dynamic>>[];
+    final item = ExtractedMedia.fromJson({});
+    await http.runWithClient(
+      () async {
+        await api.markArchived(item, outputKey: 'mp3');
+        await api.markArchived(item);
+        expect(bodies.first['output_key'], 'mp3');
+        expect(bodies.last.containsKey('output_key'), isFalse);
+      },
+      () => MockClient((request) async {
+        expect(request.method, 'POST');
+        expect(request.url.path, '/api/v1/archive/mark');
+        bodies.add(jsonDecode(utf8.decode(request.bodyBytes)));
+        return http.Response('{}', 200);
+      }),
+    );
+  });
+
+  test('disabled H264 only strips service stream flag', () async {
+    const external = 'https://cdn.example/api/v1/stream?h264=true&sig=a%2Bb';
+    final urls = <String>[];
+    await http.runWithClient(
+      () async {
+        for (final url in ['$path&h264=true&x=a%2Bb&x=c', external]) {
+          await api.downloadToDevice(
+            relativeOrFullUrl: url,
+            relativeTargetPath: 'stream.mp4',
+            cancelToken: DownloadCancelToken(),
+            onProgress: (_, _) {},
+          );
+        }
+        expect(urls, ['$server$path&x=a%2Bb&x=c', external]);
+      },
+      () => MockClient((request) async {
+        urls.add(request.url.toString());
+        return http.Response('abc', 200);
+      }),
+    );
+  });
+
+  test(
+    'token interruption keeps request for explicit remote cancellation',
+    () async {
+      final token = DownloadCancelToken();
+      final item = ExtractedMedia.fromJson({})..requestId = 'pending';
+      final methods = <String>[];
+      await http.runWithClient(
+        () async {
+          await expectLater(
+            api.downloadToDevice(
+              relativeOrFullUrl: path,
+              relativeTargetPath: 'pending.mp4',
+              transferKey: 'pending',
+              item: item,
+              customJobPayload: {'mode': 'mp3'},
+              cancelToken: token,
+              onProgress: (_, _) {},
+            ),
+            throwsA(isA<DownloadCanceledException>()),
+          );
+          expect(methods, ['POST']);
+          expect(item.requestId, 'pending');
+          await api.cancelTransfer(item, 'pending');
+          expect(methods, ['POST', 'DELETE']);
+          expect(item.requestId, isNull);
+        },
+        () => MockClient((request) async {
+          methods.add(request.method);
+          if (request.method == 'POST') {
+            token.cancel();
+          } else {
+            expect(request.url.path, '/api/v1/jobs/pending');
+          }
+          return http.Response('{}', 200);
+        }),
+      );
+    },
+  );
+
+  test('large prefix resumes across block and stream boundaries', () async {
+    const size = 1024 * 1024 + 17;
+    final token = DownloadCancelToken();
+    var calls = 0;
+    await http.runWithClient(
+      () async {
+        await expectLater(
+          transfer('large', token: token, onBytes: token.pause),
+          throwsA(isA<DownloadPausedException>()),
+        );
+        final saved = File(await transfer('large'));
+        expect(await saved.length(), size + 1);
+        expect(
+          await saved.openRead(size - 1).expand((bytes) => bytes).toList(),
+          [42, 43],
+        );
+      },
+      () => MockClient.streaming((request, _) async {
+        final resume = ++calls == 2;
+        expect(request.headers['range'], resume ? 'bytes=$size-' : isNull);
+        return http.StreamedResponse(
+          Stream.value(resume ? [43] : List<int>.filled(size, 42)),
+          resume ? 206 : 200,
+          contentLength: resume ? 1 : size + 1,
+          headers: {
+            'etag': '"big"',
+            if (resume) 'content-range': 'bytes $size-$size/${size + 1}',
+          },
+        );
+      }),
+    );
+  });
+
   for (final changed in [false, true]) {
     test(
       'resume validates local length and version, changed=$changed',

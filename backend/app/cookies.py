@@ -75,6 +75,8 @@ def get_cookie(platform: PlatformType, overrides: dict[str, str] | None = None) 
 
 def set_cookie(platform: PlatformType, cookie: str) -> None:
     cleaned = _clean_cookie_str(cookie)
+    if platform == "universal" and cleaned:
+        raise ValueError("通用站点仅支持按次授权，不保存跨站 Cookie")
     with _LOCK:
         data = _read_raw()
         if cleaned:
@@ -92,9 +94,7 @@ def delete_cookie(platform: PlatformType) -> None:
 
 
 def _mask_cookie(value: str) -> str:
-    if len(value) <= 10:
-        return "*" * len(value)
-    return f"{value[:4]}…{value[-4:]} ({len(value)} chars)"
+    return f"******** ({len(value)} chars)"
 
 
 def list_cookie_status() -> dict[str, dict[str, Any]]:
@@ -102,7 +102,7 @@ def list_cookie_status() -> dict[str, dict[str, Any]]:
         data = _read_raw()
     status: dict[str, dict[str, Any]] = {}
     for p in _PLATFORMS:
-        val = data.get(p, "")
+        val = data.get(p, "") if p != "universal" else ""
         status[p] = {
             "configured": bool(val),
             "preview": _mask_cookie(val) if val else None,

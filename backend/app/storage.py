@@ -84,7 +84,22 @@ def _get_conn() -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_archive_created ON download_archive(created_at DESC);
         """
     )
-    conn.commit()
+    # A legacy row could have come from a probe, even when its URL looks valid.
+    # Only an explicit delivery confirmation populates work_key.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(download_archive)")}
+        if "work_key" not in columns:
+            conn.execute("ALTER TABLE download_archive ADD COLUMN work_key TEXT")
+            conn.execute("ALTER TABLE download_archive ADD COLUMN output_key TEXT")
+            conn.execute("CREATE INDEX idx_archive_work ON download_archive(work_key)")
+            conn.execute("""
+                DELETE FROM proxy_tokens WHERE EXISTS (
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(payload_json) THEN payload_json END, '$.headers')
+                    WHERE lower(key) NOT IN ('user-agent', 'accept', 'accept-language',
+                                             'accept-encoding', 'referer', 'origin')
+                )
+            """)
     _CONN = conn
     return conn
 
@@ -237,7 +252,7 @@ def is_archived(platform: str, url: str, explicit_id: str | None = None) -> bool
     with _DB_LOCK:
         conn = _get_conn()
         row = conn.execute(
-            f"SELECT 1 FROM download_archive WHERE archive_key IN ({placeholders}) LIMIT 1",
+            f"SELECT 1 FROM download_archive WHERE work_key IN ({placeholders}) LIMIT 1",
             tuple(keys),
         ).fetchone()
         return row is not None
@@ -250,25 +265,31 @@ def mark_archived(
     title: str = "",
     author: str = "",
     media_id: str | None = None,
+    output_key: str | None = None,
 ) -> str:
-    key = build_archive_key(platform, source_url, media_id)
+    work_key = build_archive_key(platform, source_url, media_id)
+    output_key = output_key or None
+    identity = json.dumps([work_key, output_key]).encode()
+    key = "delivery:" + hashlib.sha256(identity).hexdigest()
     now = time.time()
     with _DB_LOCK:
         conn = _get_conn()
         conn.execute(
             """
             INSERT OR REPLACE INTO download_archive
-            (archive_key, platform, media_id, source_url, title, author, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (archive_key, platform, media_id, source_url, title, author, created_at, work_key, output_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 key,
                 platform,
-                media_id or key,
+                media_id or work_key,
                 source_url,
                 (title or "")[:200],
                 (author or "")[:80],
                 now,
+                work_key,
+                output_key,
             ),
         )
         conn.commit()
@@ -280,7 +301,7 @@ def list_archived(limit: int = 100) -> list[dict[str, Any]]:
         conn = _get_conn()
         rows = conn.execute(
             """
-            SELECT archive_key, platform, media_id, source_url, title, author, created_at
+            SELECT archive_key, work_key, output_key, platform, media_id, source_url, title, author, created_at
             FROM download_archive
             ORDER BY created_at DESC
             LIMIT ?

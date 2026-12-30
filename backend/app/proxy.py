@@ -14,17 +14,21 @@ import threading
 import time
 import uuid
 import zipfile
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image
 
 from app.accelerator import (
+    PUBLIC_HEADERS,
+    check_expired,
+    scoped_headers,
     aria2_prefetch_file,
     concurrent_hls_prefetch_ts,
     parse_time_to_seconds,
@@ -84,6 +88,16 @@ class ProxyEntry:
     subtitle_lang: str | None = None
     created_at: float = field(default_factory=time.time)
 
+    @property
+    def private(self) -> bool:
+        return any(k.lower() not in PUBLIC_HEADERS for k in self.headers)
+
+    def expired(self, now: float) -> bool:
+        return now - self.created_at > (900 if self.private else _TTL_SECONDS)
+
+    def client(self, timeout):
+        return build_safe_async_client(timeout=timeout, event_hooks=scoped_headers(self.target_url, self.headers))
+
 
 @dataclass
 class _TranscodeJob:
@@ -139,7 +153,7 @@ class _TokenStore:
 
     def _prune_locked(self) -> None:
         now = time.time()
-        expired = [k for k, v in self._entries.items() if now - v.created_at > _TTL_SECONDS]
+        expired = [k for k, v in self._entries.items() if v.expired(now)]
         for k in expired:
             self._entries.pop(k, None)
         if len(self._entries) > _MAX_ENTRIES:
@@ -170,7 +184,8 @@ class _TokenStore:
             do_maintenance = (self._put_counter % 50) == 0
 
         try:
-            persist_proxy_token(token, dataclasses.asdict(entry), entry.created_at)
+            if not entry.private:
+                persist_proxy_token(token, dataclasses.asdict(entry), entry.created_at)
             if do_maintenance:
                 prune_expired_sqlite_rows(_TTL_SECONDS)
                 enforce_temp_cache_quota()
@@ -182,7 +197,7 @@ class _TokenStore:
         with self._lock:
             entry = self._entries.get(token)
             if entry is not None:
-                if time.time() - entry.created_at > _TTL_SECONDS:
+                if entry.expired(time.time()):
                     self._entries.pop(token, None)
                     return None
                 return entry
@@ -194,6 +209,8 @@ class _TokenStore:
                 valid_fields = {f.name for f in dataclasses.fields(ProxyEntry)}
                 filtered = {k: v for k, v in row.items() if k in valid_fields}
                 restored = ProxyEntry(**filtered)
+                if restored.private:  # Never revive credentials persisted by older releases.
+                    return None
                 with self._lock:
                     self._entries[token] = restored
                 return restored
@@ -374,7 +391,7 @@ def _content_disposition(filename: str) -> str:
 def _ffmpeg_headers_arg(headers: dict[str, str]) -> str:
     lines: list[str] = []
     for k, v in headers.items():
-        if k.lower() == "host":
+        if k.lower() not in PUBLIC_HEADERS:
             continue
         clean_k = re.sub(r"[\r\n:]+", "", str(k)).strip()
         clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
@@ -464,11 +481,11 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    async with build_safe_async_client(timeout=15.0) as client:
+    async with entry.client(15.0) as client:
         try:
             resp = await client.get(entry.target_url, headers=entry.headers)
         except (httpx.HTTPError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"Thumbnail fetch failed: {exc}") from exc
+            raise HTTPException(status_code=502, detail="Thumbnail fetch failed") from exc
 
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail="Upstream rejected thumbnail")
@@ -478,7 +495,7 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
         content=resp.content,
         media_type=content_type,
         headers={
-            "Cache-Control": "public, max-age=3600",
+            "Cache-Control": "private, no-store" if entry.private else "public, max-age=3600",
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -486,8 +503,9 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
 
 async def _fetch_subtitle_srt_text(sub_entry: ProxyEntry) -> str:
     validate_public_url(sub_entry.target_url)
-    async with build_safe_async_client(timeout=20.0) as client:
+    async with sub_entry.client(20.0) as client:
         resp = await client.get(sub_entry.target_url, headers=sub_entry.headers)
+    check_expired(resp.status_code)
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail="Upstream rejected subtitle")
     return vtt_to_srt(resp.text)
@@ -507,11 +525,11 @@ async def download_subtitle(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    async with build_safe_async_client(timeout=20.0) as client:
+    async with entry.client(20.0) as client:
         try:
             resp = await client.get(entry.target_url, headers=entry.headers)
         except (httpx.HTTPError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail=f"Subtitle fetch failed: {exc}") from exc
+            raise HTTPException(status_code=502, detail="Subtitle fetch failed") from exc
 
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail="Upstream rejected subtitle")
@@ -582,11 +600,10 @@ async def _probe_streams_info(input_url_or_path: str, headers: dict[str, str]) -
     return None, True
 
 
-async def _mux_or_transcode_mp4(entry: ProxyEntry, *, force_h264: bool = False) -> tuple[str, str]:
+async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: bool = False) -> str:
     ffmpeg_bin = resolve_ffmpeg()
     if not ffmpeg_bin:
         raise HTTPException(status_code=503, detail="ffmpeg is not installed on the server")
-    tmp_dir = tempfile.mkdtemp(prefix="omnidown_mux_")
     out_path = os.path.join(tmp_dir, sanitize_filename(Path(entry.filename).stem) + ".mp4")
 
     input_target = entry.target_url
@@ -633,37 +650,42 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, *, force_h264: bool = False) 
     else:
         cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_path]
 
-    def _run(c: list[str]) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(c, capture_output=True, text=True, timeout=240)
+    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=240)
+    if proc.returncode and not need_reencode:
+        error = classify_processing_error(proc.stderr or "")
+        if error.code == "expired":
+            raise error
+        fallback = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
+        proc = await asyncio.to_thread(subprocess.run, fallback, capture_output=True, text=True, timeout=240)
+    if proc.returncode or not os.path.exists(out_path):
+        raise classify_processing_error(proc.stderr or "")
+    await verify_media_output(
+        out_path, "h264_mp4" if force_h264 else "mux_mp4",
+        expected_duration=entry.duration_seconds, require_audio=bool(entry.audio_url_for_mux),
+    )
+    return out_path
 
-    try:
-        proc = await asyncio.to_thread(_run, cmd)
-        if proc.returncode != 0 and not need_reencode:
-            cmd_fallback = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
-            proc2 = await asyncio.to_thread(_run, cmd_fallback)
-            if proc2.returncode != 0 or not os.path.exists(out_path):
-                _cleanup_dir(tmp_dir)
-                raise HTTPException(
-                    status_code=502,
-                    detail=str(classify_processing_error(proc2.stderr or proc.stderr or "")),
-                )
-        elif proc.returncode != 0 or not os.path.exists(out_path):
-            _cleanup_dir(tmp_dir)
-            raise HTTPException(
-                status_code=502,
-                detail=str(classify_processing_error(proc.stderr or "")),
-            )
-        await verify_media_output(
-            out_path, "h264_mp4" if force_h264 else "mux_mp4",
-            expected_duration=entry.duration_seconds, require_audio=bool(entry.audio_url_for_mux),
-        )
-        return tmp_dir, out_path
-    except (ValueError, asyncio.TimeoutError) as exc:
-        _cleanup_dir(tmp_dir)
-        raise HTTPException(502, "输出文件校验失败，请重新解析或更换画质") from exc
-    except subprocess.TimeoutExpired as exc:
-        _cleanup_dir(tmp_dir)
-        raise HTTPException(status_code=504, detail="FFmpeg processing timed out") from exc
+
+async def _response_workspace():
+    # Request-scoped teardown also runs when sending the file raises or is cancelled.
+    with ExitStack() as stack:
+        try:
+            yield stack
+        except MediaError as exc:
+            raise HTTPException(410 if exc.code == "expired" else 502, str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(504, "FFmpeg processing timed out") from exc
+        except (ValueError, asyncio.TimeoutError) as exc:
+            raise HTTPException(502, "输出文件校验失败，请重新解析或更换画质") from exc
+
+
+def _workspace(stack: ExitStack, prefix: str) -> str:
+    # Pin before creation so concurrent quota enforcement cannot race mkdir.
+    path = Path(tempfile.gettempdir()) / (prefix + uuid.uuid4().hex)
+    stack.enter_context(active_workspace(path))
+    path.mkdir(mode=0o700)
+    stack.callback(_cleanup_dir, str(path))
+    return str(path)
 
 
 def _matches_range(requested: str | None, validator: str | None, headers: httpx.Headers) -> bool:
@@ -676,12 +698,14 @@ def _matches_range(requested: str | None, validator: str | None, headers: httpx.
     expected = int(begin) if begin else max(0, size - int(end))
     if first != expected or not first <= last < size:
         return False
-    if begin and end and last > int(end):
+    if last != (min(int(end), size - 1) if begin and end else size - 1):
         return False
     if headers.get("content-length", str(last - first + 1)) != str(last - first + 1):
         return False
     if validator:
         actual = headers.get("etag" if validator.startswith('"') else "last-modified")
+        if validator.startswith('"') and not re.fullmatch(r'"[^"\x00-\x20\x7f]*"', validator):
+            return False
         if validator.startswith("W/") or validator != actual:
             return False
     return True
@@ -690,7 +714,7 @@ def _matches_range(requested: str | None, validator: str | None, headers: httpx.
 @router.get("/stream")
 async def proxy_stream(
     request: Request,
-    background_tasks: BackgroundTasks,
+    workspace: ExitStack = Depends(_response_workspace),
     token: str = Query(..., min_length=8),
     h264: bool = Query(default=False),
     filename: str | None = Query(default=None),
@@ -710,8 +734,8 @@ async def proxy_stream(
         or entry.target_url.split("?")[0].endswith(".m3u8")
         or (h264 and is_video)
     ):
-        tmp_dir, out_path = await _mux_or_transcode_mp4(entry, force_h264=h264)
-        background_tasks.add_task(_cleanup_dir, tmp_dir)
+        tmp_dir = _workspace(workspace, "omnidown_mux_")
+        out_path = await _mux_or_transcode_mp4(entry, tmp_dir, force_h264=h264)
         default_mp4 = entry.filename if entry.filename.lower().endswith(".mp4") else f"{Path(entry.filename).stem}.mp4"
         fname = _safe_override_filename(filename, default_mp4)
         return FileResponse(
@@ -733,7 +757,7 @@ async def proxy_stream(
         if request.headers.get("if-range"):
             req_headers["If-Range"] = request.headers["if-range"]
 
-    client = build_safe_async_client(
+    client = entry.client(
         timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
     )
     try:
@@ -797,7 +821,7 @@ async def _fetch_cover_jpeg(cover_url: str | None, headers: dict[str, str], tmp_
     try:
         validate_public_url(cover_url)
         async with build_safe_async_client(timeout=10.0) as client:
-            resp = await client.get(cover_url, headers=headers)
+            resp = await client.get(cover_url, headers={k: v for k, v in headers.items() if k.lower() in PUBLIC_HEADERS})
             if resp.status_code >= 400 or not resp.content:
                 return None
         im = Image.open(io.BytesIO(resp.content)).convert("RGB")
@@ -966,16 +990,13 @@ async def _build_audio_file(
         )
 
     if proc.returncode != 0 or not os.path.exists(out_path):
-        raise HTTPException(
-            status_code=502,
-            detail=str(classify_processing_error(proc.stderr or "")),
-        )
+        raise classify_processing_error(proc.stderr or "")
     return out_path
 
 
 @router.get("/audio")
 async def extract_audio_endpoint(
-    background_tasks: BackgroundTasks,
+    workspace: ExitStack = Depends(_response_workspace),
     token: str = Query(..., min_length=8),
     format: AudioFormatType = Query(default="mp3"),
     start_time: str | None = Query(default=None),
@@ -997,23 +1018,12 @@ async def extract_audio_endpoint(
     ext, media_type = _AUDIO_FORMAT_META[format]
     stem = sanitize_filename(Path(entry.filename).stem)
     out_name = _safe_override_filename(filename, f"{stem}{ext}")
-    tmp_dir = tempfile.mkdtemp(prefix="omnidown_mp3_")
-    try:
-        out_path = await _build_audio_file(
-            entry, tmp_dir, out_name, audio_fmt=format, start_sec=st_sec, end_sec=ed_sec
-        )
-        await verify_media_output(out_path, format)
-    except (ValueError, asyncio.TimeoutError) as exc:
-        _cleanup_dir(tmp_dir)
-        raise HTTPException(502, "音频校验失败") from exc
-    except subprocess.TimeoutExpired as exc:
-        _cleanup_dir(tmp_dir)
-        raise HTTPException(status_code=504, detail="Audio extraction timed out") from exc
-    except Exception:
-        _cleanup_dir(tmp_dir)
-        raise
+    tmp_dir = _workspace(workspace, "omnidown_mp3_")
+    out_path = await _build_audio_file(
+        entry, tmp_dir, out_name, audio_fmt=format, start_sec=st_sec, end_sec=ed_sec
+    )
+    await verify_media_output(out_path, format)
 
-    background_tasks.add_task(_cleanup_dir, tmp_dir)
     return FileResponse(
         path=out_path,
         media_type=media_type,
@@ -1060,7 +1070,7 @@ def _build_gif_ffmpeg_cmd(
 
 @router.get("/gif")
 async def convert_video_to_gif(
-    background_tasks: BackgroundTasks,
+    workspace: ExitStack = Depends(_response_workspace),
     token: str = Query(..., min_length=8),
     start_time: str | None = Query(default=None),
     end_time: str | None = Query(default=None),
@@ -1086,7 +1096,7 @@ async def convert_video_to_gif(
 
     stem = sanitize_filename(Path(entry.filename).stem)
     gif_name = _safe_override_filename(filename, f"{stem}.gif")
-    tmp_dir = tempfile.mkdtemp(prefix="omnidown_gif_")
+    tmp_dir = _workspace(workspace, "omnidown_gif_")
     out_path = os.path.join(tmp_dir, gif_name)
     hdr = _ffmpeg_headers_arg(entry.headers)
     cmd = _build_gif_ffmpeg_cmd(
@@ -1100,25 +1110,11 @@ async def convert_video_to_gif(
         fps=fps,
     )
 
-    try:
-        proc = await asyncio.to_thread(
-            lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        )
-        if proc.returncode != 0 or not os.path.exists(out_path):
-            _cleanup_dir(tmp_dir)
-            raise HTTPException(
-                status_code=502,
-                detail=str(classify_processing_error(proc.stderr or "")),
-            )
-        await verify_media_output(out_path, "gif")
-    except (ValueError, asyncio.TimeoutError) as exc:
-        _cleanup_dir(tmp_dir)
-        raise HTTPException(502, "GIF 校验失败") from exc
-    except subprocess.TimeoutExpired as exc:
-        _cleanup_dir(tmp_dir)
-        raise HTTPException(status_code=504, detail="GIF conversion timed out") from exc
+    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode or not os.path.exists(out_path):
+        raise classify_processing_error(proc.stderr or "")
+    await verify_media_output(out_path, "gif")
 
-    background_tasks.add_task(_cleanup_dir, tmp_dir)
     return FileResponse(
         path=out_path,
         media_type="image/gif",
@@ -1544,19 +1540,29 @@ def _extract_token_from_url(local_url: str | None) -> str | None:
     return vals[0] if vals else None
 
 
-def _guess_ext(content_type: str, fallback: str = ".jpg") -> str:
-    ct = (content_type or "").lower()
-    if "png" in ct:
-        return ".png"
-    if "webp" in ct:
-        return ".webp"
-    if "gif" in ct:
-        return ".gif"
-    if "mp4" in ct:
-        return ".mp4"
-    if "jpeg" in ct or "jpg" in ct:
+def _gallery_ext(content_type: str, data: bytes, live: bool) -> str | None:
+    mime = content_type.partition(";")[0].strip().lower()
+    if mime not in ("", "application/octet-stream", "binary/octet-stream") and not mime.startswith(
+        "video/" if live else "image/"
+    ):
+        return None
+    if len(data) >= 12 and data[4:8] == b"ftyp" and int.from_bytes(data[:4], "big") >= 12:
+        brand = data[8:12]
+        if brand in (b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"):
+            return None if live else (".avif" if brand.startswith(b"avi") else ".heic")
+        if live and brand.startswith((b"iso", b"mp4", b"avc", b"M4V", b"qt  ", b"dash", b"3gp")):
+            return ".mp4"
+    if live:
+        return None
+    if data.startswith(b"\xff\xd8\xff"):
         return ".jpg"
-    return fallback
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
 
 
 @router.get("/zip")
@@ -1572,20 +1578,35 @@ async def download_gallery_zip(
 
     sem = asyncio.Semaphore(5)
 
-    async def fetch_entry(token: str, default_ext: str) -> tuple[bytes, str] | None:
+    expired_status = 0
+    received = 0
+
+    async def fetch_entry(token: str, live: bool) -> tuple[bytes, str] | None:
+        nonlocal expired_status, received
         entry = store.get(token)
         if not entry:
+            expired_status = 410
             return None
         try:
             validate_public_url(entry.target_url)
         except ValueError:
             return None
         async with sem:
-            async with build_safe_async_client(timeout=30.0) as client:
+            async with entry.client(30.0) as client:
                 try:
                     r = await client.get(entry.target_url, headers=entry.headers)
-                    if r.status_code == 200 and r.content and not r.headers.get("content-type", "").startswith("text/"):
-                        return r.content, _guess_ext(r.headers.get("content-type", ""), default_ext)
+                    if r.status_code in (403, 404, 410):
+                        # Older, untyped proxy entries use 502 for incomplete ZIPs.
+                        # The explicit reason lets updated clients refresh either form.
+                        if entry.content_type == "application/octet-stream":
+                            expired_status = expired_status or 502
+                        else:
+                            expired_status = 410
+                    if r.status_code == 200 and r.content:
+                        received += 1
+                        ext = _gallery_ext(r.headers.get("content-type", ""), r.content, live)
+                        if ext:
+                            return r.content, ext
                 except (httpx.HTTPError, ValueError):
                     return None
         return None
@@ -1607,11 +1628,11 @@ async def download_gallery_zip(
         for img in media.gallery:
             tok = _extract_token_from_url(img.download_url)
             if tok:
-                tasks.append((f"{img.index:02d}_image", asyncio.create_task(fetch_entry(tok, ".jpg"))))
+                tasks.append((f"{img.index:02d}_image", asyncio.create_task(fetch_entry(tok, False))))
             if img.live_video_url:
                 ltok = _extract_token_from_url(img.live_video_url)
                 if ltok:
-                    tasks.append((f"{img.index:02d}_live", asyncio.create_task(fetch_entry(ltok, ".mp4"))))
+                    tasks.append((f"{img.index:02d}_live", asyncio.create_task(fetch_entry(ltok, True))))
 
         added = 0
         for label, t in tasks:
@@ -1623,7 +1644,11 @@ async def download_gallery_zip(
 
     expected = sum(1 + bool(image.live_video_url) for image in media.gallery)
     if added != expected:
-        raise HTTPException(status_code=502, detail=f"图集仅获取 {added}/{expected} 项，请重新解析后重试。")
+        raise HTTPException(
+            expired_status or 502,
+            f"图集收到 {received}/{expected} 项，验证通过 {added}/{expected} 项，请重新解析后重试。",
+            headers={"X-OmniDown-Error": "expired"} if expired_status else None,
+        )
 
     zip_name = _safe_override_filename(filename, f"{sanitize_filename(media.title)}_gallery.zip")
     return Response(

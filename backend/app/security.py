@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -12,6 +13,16 @@ import time
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+
+def _strip_access_query(record: logging.LogRecord) -> bool:
+    # Uvicorn supplies (client, method, raw request target, protocol, status).
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+    return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_strip_access_query)
 
 _RATE_LOCK = threading.Lock()
 _IP_BUCKETS: dict[str, collections.deque[float]] = {}
@@ -167,6 +178,8 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
             if request.method == "GET" and path.startswith("/api/v1/jobs/"):
                 ip = "job-read:" + ip
                 limit = max(limit, 600)
+            elif request.method == "DELETE" and path.startswith("/api/v1/jobs/"):
+                ip = "job-cancel:" + ip
             now = time.monotonic()
             window = 60.0
             with _RATE_LOCK:

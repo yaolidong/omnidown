@@ -67,7 +67,9 @@ def origin(monkeypatch):
             body = b"test media"
             self.send_response(200)
             self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Disposition", 'attachment; filename="Test_Test.mp4"')
+            filename = ('Test_Test.webm' if parse_qs(target.query).get('filename') == ['Test_Test.webm']
+                        else 'Test_Test.mp4')
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -189,14 +191,15 @@ def test_large_handoff_is_not_completion(web, origin):
     expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
 
 
-def test_refresh_expired_variant_preserves_quality(web):
+@pytest.mark.parametrize('status', [410, 502])
+def test_refresh_expired_variant_preserves_quality(web, status):
     page, config, calls = web
     extract(page)
     page.locator('[data-action="select-format"]').select_option("1")
     config["items"][0]["variants"][1]["download_url"] = "/api/v1/stream?token=fresh720"
     def serve(path, route):
         if path.endswith("/stream") and "token=720p" in route.request.url:
-            route.fulfill(status=410, body="expired")
+            route.fulfill(status=status, body="expired", headers={"X-OmniDown-Error": "expired"} if status == 502 else {})
             return True
     config["handler"] = serve
     with page.expect_download():
@@ -306,26 +309,195 @@ def test_cancel_pending_ticket_prevents_handoff(web, origin):
     assert not any(path.endswith(("/mark", "/stream")) for path, _ in calls)
 
 
-@pytest.mark.parametrize("changed", [False, True])
+def restore_task(page, item):
+    page.evaluate("x => localStorage.setItem('omnidown_queue_v3', JSON.stringify([x]))", item)
+    page.reload()
+
+
+@pytest.mark.parametrize('output', ['audio', 'subtitle', 'clip'])
+def test_partial_save_keeps_main_task_pending(web, output):
+    page, _, calls = web
+    item = sample()
+    item.update(_handedOff=True, _dlTargetUrl=item['audio_extract_url'], _dlFilename='sound.mp3',
+                _progress={'active': False})
+    if output == 'clip':
+        item.update(_dlTargetUrl=item['variants'][0]['download_url'], _dlFilename='clip.mp4',
+                    _dlOpts={'jobPayload': {'mode': 'h264_mp4', 'start_seconds': 1}})
+    if output == 'subtitle':
+        item.update(_dlTargetUrl='/api/v1/subtitle?token=sub', _dlFilename='subtitle.srt')
+    restore_task(page, item)
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_have_count(0)
+    expect(page.locator('#btn-download-all')).to_be_enabled()
+    assert not any(p.endswith('/mark') for p, _ in calls)
+
+
+def test_old_confirmation_and_changed_choice(web):
+    page, _, _ = web
+    restore_task(page, dict(sample(), _completed=True, already_downloaded=True))
+    expect(page.locator('#btn-download-all')).to_be_enabled(timeout=800)
+    with page.expect_download():
+        page.locator('#btn-download-all').click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_have_count(1)
+    page.reload()
+    expect(page.locator('#btn-download-all')).to_be_disabled()
+    page.locator('[data-action="select-format"]').select_option('1')
+    expect(page.locator('#btn-download-all')).to_be_enabled()
+
+
+def test_cancel_not_acknowledged(web):
+    page, config, _ = web
+    item = sample()
+    item.update(_jobId='existing', _dlTargetUrl=item['audio_extract_url'], _progress={'active': True})
+    statuses = [503, 200]
+
+    def serve(path, route):
+        if path.endswith('/existing'):
+            assert route.request.method == 'DELETE'
+            route.fulfill(status=statuses.pop(0), json={'status': 'cancelled'})
+            return True
+
+    config['handler'] = serve
+    restore_task(page, item)
+    page.locator('[data-action="cancel"]').click()
+    expect(page.locator('.progress-label-text')).to_contain_text('取消未确认', timeout=1000)
+    assert page.evaluate('JSON.parse(localStorage.omnidown_queue_v3)[0]._jobId') == 'existing'
+    page.reload()
+    page.locator('[data-action="cancel"]').click()
+    expect(page.locator('[data-action="cancel"]')).to_have_count(0)
+    assert not statuses
+
+
+@pytest.mark.parametrize('with_members', [False, True])
+def test_no_switch_to_other_member(web, with_members):
+    page, config, calls = web
+    variants = config['items'][0]['variants']
+    variants[1].update(quality='1080p')
+    if with_members:
+        variants[1].update(member_id='second')
+        variants[0].update(member_id='first')
+    extract(page)
+    page.locator('[data-action="select-format"]').select_option('1')
+    variants.pop(1)
+    config['stream'] = 410
+    page.locator('#btn-download-all').click()
+    expect(page.locator('.progress-label-text')).to_contain_text('重新选择', timeout=1200)
+    assert [q['token'] for p, q in calls if p.endswith('/stream')] == [['720p']]
+    expect(page.locator('#btn-download-all')).to_be_disabled()
+
+
+@pytest.mark.parametrize('prop', ['download_url', 'live_video_url'])
+def test_gallery_refresh_by_identity_and_partial_save(web, prop):
+    page, config, calls = web
+    gallery = [dict(index=i, member_id=f'image{i}', download_url=f'/api/v1/stream?token=image{i}',
+                    live_video_url=f'/api/v1/stream?token=live{i}') for i in (1, 2)]
+    config['items'][0].update(media_kind='gallery', variants=[], gallery=gallery,
+                              zip_download_url='/api/v1/zip?token=all')
+    extract(page)
+    old = gallery[1][prop]
+    gallery[0]['index'], gallery[1]['index'] = 2, 1
+    gallery[1][prop] = '/api/v1/stream?token=fresh'
+
+    def serve(path, route):
+        if old in route.request.url:
+            route.fulfill(status=410, body='expired')
+            return True
+
+    config['handler'] = serve
+    with page.expect_download() as download:
+        page.locator(f'[data-dl-url="{old}"]').click()
+    assert download.value.path().read_bytes() == b'test media'
+    assert [q['token'] for p, q in calls if p.endswith('/stream')][-1] == ['fresh']
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_have_count(0)
+    expect(page.locator('#btn-download-all')).to_be_enabled()
+    assert not any(p.endswith('/mark') for p, _ in calls)
+
+
+def test_no_universal_cookie_slot(web):
+    page, _, _ = web
+    page.locator('#btn-open-cookies').click()
+    expect(page.locator('[data-save-cookie="douyin"]')).to_be_visible()
+    expect(page.locator('[data-save-cookie="universal"]')).to_have_count(0)
+
+
+def test_refresh_native_and_clear_h264(web, origin):
+    page, config, _ = web
+    v = config['items'][0]['variants'][0]
+    v.update(filesize=1024 ** 3, format='webm', download_url=v['download_url'] + '&h264=true')
+    extract(page)
+    with page.expect_download() as first:
+        page.locator('.task-card .is-primary').first.click()
+    assert first.value.failure() is None
+    assert parse_qs(urlsplit(first.value.url).query) == {'token': ['1080p'], 'filename': ['Test_Test.webm']}
+    v.update(download_url='/api/v1/stream?token=renewed')
+    with page.expect_download() as second:
+        page.locator('[data-action="refresh-download"]').click()
+    assert second.value.failure() is None
+    assert first.value.suggested_filename == second.value.suggested_filename == 'Test_Test.webm'
+    assert second.value.path().read_bytes() == b'test media'
+    assert 'token=renewed' in second.value.url and len(origin[1]) == 2
+
+
+def test_mixed_members_require_zip_and_each_video(web):
+    page, config, _ = web
+    item = config['items'][0]
+    item['variants'][0]['member_id'] = 'one'
+    item['variants'][1]['member_id'] = 'two'
+    item.update(gallery=[{'index': 1, 'member_id': 'picture', 'download_url': '/api/v1/image'}],
+                zip_download_url='/api/v1/zip?token=images')
+    marks = []
+
+    def serve(path, route):
+        if path.endswith('/mark'):
+            marks.append(route.request.post_data_json)
+        if path.endswith('/zip'):
+            route.fulfill(body=b'zip', content_type='application/zip')
+            return True
+
+    config['handler'] = serve
+    extract(page)
+    for idx in ('0', '1'):
+        page.locator('[data-action="select-format"]').select_option(idx)
+        with page.expect_download():
+            page.locator('.task-card .is-primary').first.click()
+        page.locator('[data-action="confirm-save"]').click()
+        assert not marks
+        expect(page.locator('.task-card.is-done')).to_have_count(0)
+    page.locator('.card-more-menu summary').click()
+    with page.expect_download():
+        page.locator('[data-dl-q="ZIP"]').click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_have_count(1)
+    assert len(marks) == 1
+    assert all(s in marks[0]['output_key'] for s in ('one', 'two', 'picture', 'mp4', '720p', 'zip'))
+
+
+@pytest.mark.parametrize("changed", [False, True, 'bad_blob', 'date', 'no_crypto'])
 def test_persistent_bytes_are_checked_before_append(web, changed, tmp_path):
     page, config, _ = web
     item = sample()
     item.update({"_cacheKey": "original", "_dlTargetUrl": item["variants"][0]["download_url"],
                  "_dlFilename": "resume.mp4", "_dlOpts": {"isVideo": True, "forceH264": False},
                  "_progress": {"active": True, "pct": 50}})
-    page.evaluate("""x => new Promise((resolve,reject) => {
+    if changed == 'no_crypto':
+        page.add_init_script("Object.defineProperty(crypto, 'subtle', {value: undefined})")
+    page.evaluate("""([x, mode]) => new Promise((resolve,reject) => {
       localStorage.setItem("omnidown_queue_v3",JSON.stringify([x]));
       const open = indexedDB.open("omnidown-parts",1);
       open.onupgradeneeded = () => open.result.createObjectStore("parts");
       open.onsuccess = () => {
         const tx = open.result.transaction("parts","readwrite");
         tx.objectStore("parts").put({
-          data:new Blob(["abc"]), offset:0, total:6, validator:'"v1"'
+          data:new Blob([mode === 'bad_blob' ? 'xyz' : 'abc']), offset:0, total:6,
+          validator:mode === 'date' ? 'Sun, 06 Nov 1994 08:49:37 GMT' : '"v1"',
+          sha256:'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
         },["original",0]);
         tx.oncomplete = resolve;
         tx.onerror = reject;
       };
-    })""", item)
+    })""", [item, changed])
     ranges = []
     def serve(path, route):
         if not path.endswith("/stream"):
@@ -344,6 +516,10 @@ def test_persistent_bytes_are_checked_before_append(web, changed, tmp_path):
     with page.expect_download() as saved:
         page.locator('[data-action="resume"]').click()
     saved.value.save_as(tmp_path / "test.mp4")
+    if isinstance(changed, str):
+        assert ranges == [(None, None)]
+        assert (tmp_path / 'test.mp4').read_bytes() == b'UVWXYZ'
+        return
     assert ranges[0] == ("bytes=3-", '"v1"')
     assert (tmp_path / "test.mp4").read_bytes() == (b"UVWXYZ" if changed else b"abcdef")
     assert len(ranges) == (2 if changed else 1)

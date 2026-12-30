@@ -23,6 +23,9 @@ class DownloadFailure implements Exception {
       (status >= 500 && status < 600);
 
   factory DownloadFailure.response(int code, Map<String, String> headers) {
+    if (code == 502 && headers['x-omnidown-error'] == 'expired') {
+      code = 410;
+    }
     final raw = headers['retry-after']?.trim() ?? '';
     final seconds = int.tryParse(raw);
     Duration? delay;
@@ -97,6 +100,33 @@ String _requestId() {
 
 typedef _Progress = void Function(double progress, String label);
 
+// RFC 9110 entity-tag without the weak prefix. Dates are not unique versions.
+final _strongTag = RegExp(r'^"[\x21\x23-\x7e\x80-\xff]*"$');
+
+// Chain fixed-size blocks so a checkpoint hashes at most one unfinished block.
+// The first 32 bytes hold the preceding digest (initially zero).
+class _PrefixDigest {
+  final _buffer = Uint8List(32 + 1024 * 1024);
+  int _end = 32;
+
+  Digest get _digest => sha256.convert(Uint8List.sublistView(_buffer, 0, _end));
+  String get value => _digest.toString();
+
+  void add(List<int> bytes) {
+    var offset = 0;
+    while (offset < bytes.length) {
+      final count = math.min(bytes.length - offset, _buffer.length - _end);
+      _buffer.setRange(_end, _end + count, bytes, offset);
+      _end += count;
+      offset += count;
+      if (_end == _buffer.length) {
+        _buffer.setRange(0, 32, _digest.bytes);
+        _end = 32;
+      }
+    }
+  }
+}
+
 class _PartialFile {
   final File target;
   final File data;
@@ -125,8 +155,16 @@ class _PartialFile {
     }
   }
 
-  Future<({int size, int total, String? validator, String? destination})>
-  inspect(String source) async {
+  Future<
+    ({
+      int size,
+      int total,
+      String? validator,
+      String? destination,
+      _PrefixDigest? digest,
+    })
+  >
+  inspect(String source, DownloadCancelToken token) async {
     if (await data.exists() && await metadata.exists()) {
       try {
         final state =
@@ -136,22 +174,41 @@ class _PartialFile {
         final size = await data.length();
         final destination = state['destination'] as String;
         if (state['source'] == source &&
-            validator.isNotEmpty &&
+            _strongTag.hasMatch(validator) &&
+            size == state['size'] &&
             size > 0 &&
             size < total) {
-          return (
-            size: size,
-            total: total,
-            validator: validator,
-            destination: destination,
-          );
+          final digest = _PrefixDigest();
+          await for (final chunk in data.openRead()) {
+            token.check(size);
+            digest.add(chunk);
+          }
+          if (digest.value == state['digest'] && await data.length() == size) {
+            return (
+              size: size,
+              total: total,
+              validator: validator,
+              destination: destination,
+              digest: digest,
+            );
+          }
         }
+      } on DownloadPausedException {
+        rethrow;
+      } on DownloadCanceledException {
+        rethrow;
       } catch (_) {
         // A partial write to the sidecar cannot establish a safe offset.
       }
     }
     await reset();
-    return (size: 0, total: 0, validator: null, destination: null);
+    return (
+      size: 0,
+      total: 0,
+      validator: null,
+      destination: null,
+      digest: null,
+    );
   }
 
   Future<String> publish() async {
@@ -275,7 +332,7 @@ class _NativeTransfer {
     final source = sha256
         .convert(utf8.encode(service.resolveUrl(url)))
         .toString();
-    final old = await partial.inspect(source);
+    final old = await partial.inspect(source, token);
     var received = old.size;
     final client = http.Client();
 
@@ -296,9 +353,7 @@ class _NativeTransfer {
         throw const DownloadFailure('响应不是可下载的媒体，请检查登录状态');
       }
       final etag = response.headers['etag'];
-      final validator = etag != null && etag.startsWith('"')
-          ? etag
-          : response.headers['last-modified'];
+      final validator = etag != null && _strongTag.hasMatch(etag) ? etag : null;
       final contentLength = response.contentLength;
       var total = contentLength ?? 0;
       if (status == 206) {
@@ -324,9 +379,16 @@ class _NativeTransfer {
         await partial.reset();
         received = 0;
       }
-      if (total > 0 && validator != null) {
+      final digest = total > 0 && validator != null
+          ? (received == 0 ? _PrefixDigest() : old.digest)
+          : null;
+      var checkpointSize = received;
+      Future<void> checkpoint() async {
+        if (digest == null || received == checkpointSize) return;
         await partial.metadata.writeAsString(
           jsonEncode({
+            'size': received,
+            'digest': digest.value,
             'total': total,
             'validator': validator,
             'source': source,
@@ -334,7 +396,9 @@ class _NativeTransfer {
           }),
           flush: true,
         );
+        checkpointSize = received;
       }
+
       final chunks = StreamIterator(response.stream);
       final file = await partial.data.open(
         mode: received > 0 ? FileMode.append : FileMode.write,
@@ -352,7 +416,11 @@ class _NativeTransfer {
           }
           token.check(received);
           await file.writeFrom(chunk);
+          digest?.add(chunk);
           received += chunk.length;
+          if (digest != null && received - checkpointSize >= 8 * 1024 * 1024) {
+            await checkpoint();
+          }
           session += chunk.length;
           if (timer.elapsedMilliseconds - lastProgress >= 250 ||
               received == total) {
@@ -375,6 +443,9 @@ class _NativeTransfer {
       } finally {
         unawaited(chunks.cancel());
         await file.close();
+        if (!token.isCanceled && (received < total || token.isPaused)) {
+          await checkpoint();
+        }
       }
       token.check(received);
       if (received == 0 ||

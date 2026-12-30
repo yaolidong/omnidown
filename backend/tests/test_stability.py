@@ -72,6 +72,7 @@ def test_incomplete_gallery_never_claims_success(missing):
     with patch("app.proxy.build_safe_async_client", upstream(serve)):
         r = client.get("/api/v1/zip", params={"task_id": media.task_id})
     assert r.status_code == 502
+    assert r.headers.get("X-OmniDown-Error") == "expired"
     assert f"{2 - missing}/2" in r.json()["detail"]
     assert count_archived() == 0
 

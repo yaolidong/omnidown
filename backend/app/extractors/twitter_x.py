@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.extractors.member_identity import member_id
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
@@ -62,8 +63,9 @@ def build_media_from_vxtwitter(
         video_items = [
             it for it in media_extended if isinstance(it, dict) and str(it.get("type") or "").lower() in ("video", "gif")
         ]
-        if 1 <= clip_idx <= len(video_items):
-            media_extended = [video_items[clip_idx - 1]]
+        if clip_idx > len(video_items) or not video_items[clip_idx - 1].get("url"):
+            raise ValueError(f"X 视频 #{clip_idx} 不存在")
+        media_extended = [video_items[clip_idx - 1]]
 
     variants: list[MediaVariant] = []
     gallery: list[GalleryImage] = []
@@ -85,8 +87,10 @@ def build_media_from_vxtwitter(
         height = size.get("height")
         if mtype in ("video", "gif"):
             vid_idx += 1
-            if duration_seconds is None and item.get("duration_millis"):
-                duration_seconds = round(float(item["duration_millis"]) / 1000.0, 2)
+            millis = item.get("duration_millis")
+            clip_duration = round(float(millis) / 1000.0, 2) if millis else None
+            if vid_idx == 1:
+                duration_seconds = clip_duration
             label_prefix = "GIF 动图 (MP4)" if mtype == "gif" else (f"高清 MP4 #{vid_idx}" if vid_idx > 1 else "高清 MP4")
             q = f"{height}p" if height else "HD"
             vtok = register_proxy_token(
@@ -97,12 +101,13 @@ def build_media_from_vxtwitter(
                 meta_title=title,
                 meta_author=user_name,
                 cover_target_url=thumb if thumb.startswith("http") else None,
-                duration_seconds=duration_seconds,
+                duration_seconds=clip_duration,
                 platform="twitter_x",
                 source_page_url=source_url,
             )
             variants.append(
                 MediaVariant(
+                    member_id=member_id("video", murl, item.get("media_id") or item.get("id_str") or item.get("id")),
                     id=f"x_vx_{vid_idx}",
                     label=f"{q} {label_prefix}",
                     format="mp4",
@@ -141,6 +146,7 @@ def build_media_from_vxtwitter(
             )
             gallery.append(
                 GalleryImage(
+                    member_id=member_id("image", murl, item.get("id_str") or item.get("id")),
                     index=img_idx,
                     preview_url=f"/api/v1/thumb?token={ptok}",
                     download_url=f"/api/v1/stream?token={dtok}",
@@ -217,7 +223,8 @@ async def _fetch_vxtwitter(user: str | None, status_id: str, source_url: str, re
                         "replies": tweet.get("replies"),
                         "media_extended": [
                             {
-                                "type": m.get("type"),
+                                "type": "image" if m.get("type") == "photo" else m.get("type"),
+                                "id": m.get("id"),
                                 "url": m.get("url"),
                                 "thumbnail_url": m.get("thumbnail_url") or m.get("url"),
                                 "size": {"width": m.get("width"), "height": m.get("height")},
@@ -275,10 +282,16 @@ async def extract_twitter_x(url: str, cookies: dict[str, str] | None = None) -> 
     if clip_idx is not None and vx_media:
         return vx_media
 
+    if clip_idx and clip_idx > 1 and not (ytdlp_media and ytdlp_media.raw_metadata.get("selected_clip") == clip_idx):
+        raise ValueError(f"无法确认 X 视频 #{clip_idx}")
+
     # Prefer yt-dlp multi-bitrate if it yields richer video options, merged with vxtwitter metadata/gallery/extra clips!
     if ytdlp_media and vx_media:
         if len(ytdlp_media.variants) >= len(vx_media.variants) and ytdlp_media.variants:
-            if len(vx_media.variants) > 1:
+            # Only append VX siblings when yt-dlp supplied qualities of a single clip.
+            if vx_media.variants and ytdlp_media.raw_metadata.get("clip_count", 1) == 1:
+                for variant in ytdlp_media.variants:
+                    variant.member_id = vx_media.variants[0].member_id
                 ytdlp_media.variants.extend(vx_media.variants[1:])
             if not ytdlp_media.gallery and vx_media.gallery:
                 ytdlp_media.gallery = vx_media.gallery

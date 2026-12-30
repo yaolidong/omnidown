@@ -120,6 +120,7 @@ void main() {
             'gallery': [
               {
                 'index': 1,
+                'member_id': 'original-photo',
                 'download_url': 'img$suffix',
                 if (live) 'live_video_url': 'mov$suffix',
               },

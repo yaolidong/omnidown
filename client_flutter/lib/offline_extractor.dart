@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
@@ -284,9 +285,20 @@ class OfflineExtractor {
       throw Exception('X 接口连接失败，请检查手机网络能否访问 vxtwitter/fxtwitter');
     }
 
-    final mediaExt = (data['media_extended'] as List<dynamic>? ?? [])
+    var mediaExt = (data['media_extended'] as List<dynamic>? ?? [])
         .whereType<Map<String, dynamic>>()
         .toList();
+    final clip = RegExp(r'/status(?:es)?/\d+/video/(\d+)(?:/|$)')
+        .firstMatch(Uri.parse(resolved).path);
+    if (clip != null) {
+      final index = int.tryParse(clip[1]!) ?? 0;
+      final videos = mediaExt.where((m) =>
+          const {'video', 'gif'}.contains(m['type']?.toString().toLowerCase())).toList();
+      if (index < 1 || index > videos.length || videos[index - 1]['url'] == null) {
+        throw Exception('无法确认指定视频，请检查原链接或重新选择');
+      }
+      mediaExt = [videos[index - 1]];
+    }
     if (mediaExt.isEmpty) {
       throw Exception('该推文不包含视频或图片');
     }
@@ -312,6 +324,7 @@ class OfflineExtractor {
         final q = h != null ? '${h}p' : 'HD';
         variants.add(MediaVariant(
           id: 'off_x_$idx',
+          memberId: sha256.convert(utf8.encode(Uri.parse(murl).path)).toString(),
           label: '$q ${type == 'gif' ? 'GIF MP4' : '高清 MP4'}',
           format: 'mp4',
           quality: q,

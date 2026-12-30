@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from app.extractors.member_identity import member_id
 from app.cookies import get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
@@ -221,6 +222,7 @@ def parse_weibo_mobile_status(
 
             gallery.append(
                 GalleryImage(
+                    member_id=member_id("image", orig_u, pic.get("pid")),
                     index=idx,
                     preview_url=f"/api/v1/thumb?token={ptok}",
                     download_url=f"/api/v1/stream?token={dtok}",

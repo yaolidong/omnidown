@@ -105,7 +105,9 @@
       if (!res.ok) throw new Error("未能授权下载，请检查访问密钥");
       u.searchParams.set("ticket", (await res.json()).ticket);
     }
-    if (!signal?.aborted) directBrowserDownload(u.toString(), filename);
+    if (signal?.aborted) return false;
+    directBrowserDownload(u.toString(), filename);
+    return true;
   }
 
   function previewSource(raw) {
@@ -169,6 +171,12 @@
           .filter((it) => it && !it._skeleton)
           .map((it) => {
             delete it._chunks;
+            if (it._confirmationVersion !== 1) {
+              if (it._completed) it._progress = null;
+              it._completed = false;
+              it.already_downloaded = false;
+              delete it._savedOutputs;
+            }
             it._receivedBytes = 0;
             if (it._progress?.active) {
               it._progress = it._dlTargetUrl ? { ...it._progress, queued: false, paused: true,
@@ -289,6 +297,7 @@
   function decorateStreamUrl(rawUrl, filename, isVideo, forceH264) {
     const u = new URL(rawUrl, window.location.origin);
     if (filename) u.searchParams.set("filename", filename);
+    u.searchParams.delete("h264");
     if (isVideo && forceH264 && u.pathname.endsWith("/stream")) {
       u.searchParams.set("h264", "true");
     }
@@ -361,8 +370,8 @@
   }
 
   function pickDefaultDownload(item) {
-    if (item._skeleton || item._error || item._completed || item._handedOff ||
-        item._progress?.active || item.already_downloaded) return null;
+    if (item._skeleton || item._error || item._completed || item._handedOff || item._failed ||
+        item._progress?.active || (item.already_downloaded && item._selectedChoiceIdx == null)) return null;
     const { choices, activeIdx } = downloadChoices(item);
     const target = choices[activeIdx];
     if (!target) return null;
@@ -372,36 +381,65 @@
   function awaitSaveConfirmation(item, filename) {
     item._chunks = [];
     item._receivedBytes = 0;
+    item._jobId = item._requestId = null;
     item._handedOff = true;
     item._progress = { active: false, pct: 100, label: `已交给浏览器 · ${filename}` };
     saveQueue();
     renderQueue();
   }
 
+  function confirmedOutputs(item) {
+    const url = item._dlTargetUrl;
+    const gallery = item.gallery || [];
+    const videos = (item.variants || []).filter(v => item.media_kind === "audio" || !v.is_audio_only);
+    const saved = new Map(item._savedOutputs || []);
+    const required = new Set();
+    // Legacy single-video responses describe alternate qualities without member IDs.
+    const ambiguous = videos.length > 1 && videos.some(v => !v.member_id) &&
+      (videos.some(v => v.member_id) || item.platform === "twitter_x" ||
+       new Set(videos.map(v => v.quality)).size !== videos.length);
+    const key = v => `media:${v.member_id || (ambiguous ? v.id : "main")}`;
+    for (const v of videos) required.add(key(v));
+    if (gallery.length || item.media_kind === "gallery") required.add("gallery");
+    const variant = videos.find(v => v.download_url === url);
+    let primary = false;
+    if (!item._dlOpts?.jobPayload && variant && item.media_kind !== "gallery") {
+      const h264 = item._dlOpts?.forceH264 && item._dlOpts.isVideo;
+      saved.set(key(variant), [h264 ? "mp4" : variant.format, variant.quality, h264 ? "h264" : "source"]);
+      primary = true;
+    } else if (gallery.length && url && url === item.zip_download_url) {
+      saved.set("gallery", ["zip", gallery.map(g => [g.member_id || g.index, !!g.live_video_url]).sort()]);
+      primary = true;
+    }
+    const whole = primary && !ambiguous && (videos.length || item.media_kind === "gallery") &&
+      [...required].every(k => saved.has(k));
+    const outputs = [...saved].sort();
+    return {outputs, outputKey: whole ? JSON.stringify(outputs) : null};
+  }
+
   async function confirmSaved(item, button) {
     if (!item._handedOff || button.disabled) return;
     button.disabled = true;
     const url = item._dlTargetUrl;
-    const whole = !item._dlOpts?.jobPayload && (
-      (item.media_kind === "gallery" && url === item.zip_download_url) ||
-      (item.media_kind !== "gallery" && item.variants?.some((v) =>
-        v.download_url === url && (!v.is_audio_only || item.media_kind === "audio")))
-    );
+    const {outputs, outputKey} = confirmedOutputs(item);
     try {
-      if (whole) {
+      if (outputKey) {
         const { platform, source_url, title, author } = item;
         const response = await apiFetch("/api/v1/archive/mark", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ platform, source_url, title, author }),
+          body: JSON.stringify({ platform, source_url, title, author, output_key: outputKey }),
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         item.already_downloaded = true;
       }
       if (item._dlTargetUrl !== url || !item._handedOff) return;
-      item._completed = true;
+      item._confirmationVersion = 1;
+      item._savedOutputs = outputs;
+      item._completed = Boolean(outputKey);
       item._handedOff = false;
-      item._progress = { active: false, pct: 100, label: `已保存 · ${item._dlFilename}` };
+      const status = outputKey ? "已保存" : "此文件已保存，作品待完成";
+      item._progress = { active: false, pct: 100, label: `${status} · ${item._dlFilename}` };
       saveQueue();
       renderQueue();
     } catch (_) {
@@ -442,15 +480,13 @@
     toast("已导出元数据 JSON", "success");
   }
 
-  function enqueueDownload(item, rawUrl, filename, opts = {}) {
+  async function enqueueDownload(item, rawUrl, filename, opts = {}) {
+    if (cancelling.has(item)) return;
     if (item._progress && item._progress.active && !item._progress.paused) {
       toast("该任务正在处理中", "info");
       return;
     }
 
-    item._completed = false;
-    item._handedOff = false;
-    item._failed = false;
     opts.forceH264 ??= state.forceH264;
     if (opts.isVideo && opts.forceH264 && !opts.jobPayload && rawUrl.includes("/api/v1/stream")) {
       filename = filename.replace(/\.[^.]+$/, ".mp4");
@@ -458,7 +494,8 @@
     const jobSig = opts.jobPayload ? JSON.stringify(opts.jobPayload) : "";
     if (item._dlTargetUrl !== rawUrl || (item._dlJobSig || "") !== jobSig ||
         item._dlFilename !== filename || item._dlOpts?.forceH264 !== opts.forceH264) {
-      cancelServerJob(item);
+      if ((item._jobId || item._requestId) && !await cancelServerJob(item)) return;
+      item._refreshRequested = false;
       transfers.discard(item);
       item._dlTargetUrl = rawUrl;
       item._dlJobSig = jobSig;
@@ -466,6 +503,9 @@
       item._dlOpts = opts;
     }
 
+    item._completed = false;
+    item._handedOff = false;
+    item._failed = false;
     if (activeDownloadsCount >= state.maxConcurrency) {
       item._progress = {
         active: true,
@@ -500,11 +540,31 @@
     threshold: () => state.largeFileMb * 1024 * 1024,
   });
 
-  function cancelServerJob(item) {
+  const cancelling = new WeakSet();
+  async function cancelServerJob(item) {
+    if (cancelling.has(item)) return false;
     const id = item._jobId || item._requestId;
-    item._jobId = item._requestId = null;
-    if (id) apiFetch(`/api/v1/jobs/${encodeURIComponent(id)}`, {method: "DELETE"})
-      .catch(() => toast("任务已从本地移除，请检查服务端是否仍在处理", "info"));
+    if (!id) return true;
+    cancelling.add(item);
+    try {
+      const response = await apiFetch(`/api/v1/jobs/${encodeURIComponent(id)}`, {method: "DELETE"});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const result = await response.json();
+      if (!["cancelled", "completed", "failed", "interrupted"].includes(result.status)) {
+        throw new Error("服务端仍在处理");
+      }
+      item._jobId = item._requestId = null;
+      return true;
+    } catch (err) {
+      item._failed = false;
+      item._progress = {active: true, paused: true, pct: item._progress?.pct || 0,
+        label: `取消未确认（${err.message}），请重试取消或继续查询`};
+      saveQueue();
+      renderQueue();
+      return false;
+    } finally {
+      cancelling.delete(item);
+    }
   }
 
   async function startDownloadWorker(item) {
@@ -522,9 +582,8 @@
         item._progress = {active: true, paused: true, pct: item._progress?.pct || 0,
           label: item._jobId ? "已暂停接收，服务端继续处理" : "已暂停，继续时将核对进度"};
       } else if (controller.signal.reason === "CANCEL") {
-        transfers.discard(item);
-        item._progress = null;
-        item._failed = false;
+        // cancelDownload owns cleanup once the server acknowledges cancellation.
+        return;
       } else {
         item._failed = true;
         item._progress = {active: false, pct: 0, label: `下载失败 · ${err.message}`};
@@ -557,20 +616,18 @@
     enqueueDownload(item, item._dlTargetUrl, item._dlFilename || formatFilename(item), item._dlOpts || {});
   }
 
-  function cancelDownload(item) {
+  async function cancelDownload(item) {
     const qIdx = dlWaitQueue.findIndex((q) => q.item.task_id === item.task_id);
     if (qIdx >= 0) dlWaitQueue.splice(qIdx, 1);
     const ctrl = dlControllers.get(item.task_id);
-    cancelServerJob(item);
-    if (ctrl) {
-      ctrl.abort("CANCEL");
-    } else {
-      transfers.discard(item);
-      item._progress = null;
-      item._failed = false;
-      saveQueue();
-      renderQueue();
-    }
+    ctrl?.abort("CANCEL");
+    if (!await cancelServerJob(item)) return false;
+    transfers.discard(item);
+    item._progress = null;
+    item._failed = item._refreshRequested = false;
+    saveQueue();
+    renderQueue();
+    return true;
   }
 
   function directBrowserDownload(url, filename) {
@@ -623,7 +680,7 @@
         body: JSON.stringify({
           text,
           quality_preset: state.preset,
-          force_h264: state.forceH264,
+          force_h264: false,
         }),
       });
       const data = await readJsonSafe(resp);
@@ -1069,6 +1126,9 @@
 
       if (item._handedOff) {
         ctrlBtnsHtml = '<button type="button" class="mini-ctrl-btn" data-action="confirm-save">确认已保存</button>';
+        if (item._nativeHandoff && item.source_url) {
+          ctrlBtnsHtml += '<button type="button" class="mini-ctrl-btn" data-action="refresh-download">失败？刷新链接再下载</button>';
+        }
       } else if (item._failed) {
         ctrlBtnsHtml = '<button type="button" class="mini-ctrl-btn" data-action="retry">重试</button>';
       }
@@ -1111,8 +1171,8 @@
         ${galleryHtml}
       `;
 
-      card.querySelector('[data-action="remove"]').addEventListener("click", () => {
-        cancelDownload(item);
+      card.querySelector('[data-action="remove"]').addEventListener("click", async () => {
+        if (!await cancelDownload(item)) return;
         state.items = state.items.filter((x) => x.task_id !== item.task_id);
         saveQueue();
         renderQueue();
@@ -1122,6 +1182,10 @@
       if (formatSelect) {
         formatSelect.addEventListener("change", () => {
           item._selectedChoiceIdx = Number(formatSelect.value);
+          if (item._completed) {
+            item._completed = false;
+            item._progress = null;
+          }
           saveQueue();
           renderQueue();
         });
@@ -1134,6 +1198,10 @@
 
       const confirm = card.querySelector('[data-action="confirm-save"]');
       if (confirm) confirm.addEventListener("click", () => confirmSaved(item, confirm));
+      card.querySelector('[data-action="refresh-download"]')?.addEventListener("click", () => {
+        item._refreshRequested = true;
+        resumeDownload(item);
+      });
       const retry = card.querySelector('[data-action="retry"]');
       if (retry) retry.addEventListener("click", () => resumeDownload(item));
       const pauseBtn = card.querySelector('[data-action="pause"]');
@@ -1430,7 +1498,7 @@
         <div class="cookie-item">
           <div class="cookie-head">
             <strong>从本机桌面浏览器一键导入登录态</strong>
-            <span class="cookie-status">桌面端本地运行可免复制一键同步全部站点 Cookie</span>
+            <span class="cookie-status">仅同步下列站点，不支持保存通用 Cookie</span>
           </div>
           <div class="pref-actions-row cookie-browser-row">
             ${browserBtns}
@@ -1443,7 +1511,6 @@
         kuaishou: "快手 (kuaishou.com)",
         weibo: "微博 (weibo.com / m.weibo.cn)",
         twitter_x: "X / Twitter (x.com)",
-        universal: "通用站点 (YouTube / Bilibili / Vimeo 等)",
       };
 
       const slotsHtml = Object.entries(labels)

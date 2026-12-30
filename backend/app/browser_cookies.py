@@ -14,7 +14,6 @@ _PLATFORM_DOMAINS: dict[PlatformType, tuple[str, ...]] = {
     "kuaishou": ("kuaishou.com",),
     "weibo": ("weibo.com", "weibo.cn"),
     "twitter_x": ("x.com", "twitter.com"),
-    "universal": ("youtube.com", "bilibili.com"),
 }
 
 

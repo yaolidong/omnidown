@@ -149,7 +149,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       tok.pause();
     }
     if (_isAndroid) {
-      _mediaChannel.invokeMethod('cancelDownloadNotification').catchError((_) {});
+      for (final id in _activeTokens.keys) {
+        _mediaChannel.invokeMethod('cancelDownloadNotification', {'taskId': id}).catchError((_) {});
+      }
     }
     _sidecar.dispose();
     _inputFocus.dispose();
@@ -195,7 +197,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         for (final entry in rawList) {
           if (entry is Map<String, dynamic>) {
             try {
-              loadedItems.add(_QueueEntry.media(ExtractedMedia.fromJson(entry)));
+              final media = ExtractedMedia.fromJson(entry);
+              if (!entry.containsKey('delivered')) {
+                media.isCompleted = media.alreadyDownloaded = false;
+                if (media.savedPath != null) media.statusText = '旧版保存记录，完整性待核对';
+              }
+              loadedItems.add(_QueueEntry.media(media));
             } on TypeError {
               // A single incompatible record must not discard later tasks.
               continue;
@@ -635,10 +642,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         quality: choice.quality, isVideo: choice.isVideo);
   }
 
-  Future<void> _recordDelivery(ExtractedMedia item, OmniDownApiService api) async {
+  Future<void> _recordDelivery(ExtractedMedia item, OmniDownApiService api, String outputKey) async {
     item.alreadyDownloaded = true;
     try {
-      await api.markArchived(item);
+      await api.markArchived(item, outputKey:outputKey);
     } catch (_) {
       _showSnack('文件已保存，去重记录未同步', isError: true);
     }
@@ -877,27 +884,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         }
       }
       if (token.isCanceled) throw const DownloadCanceledException();
-      final whole =
-          item.savingGallery ||
-          item.isWholeOutput(
-            item.activeDownloadUrl!,
-            customJob: item.activeJobPayload != null,
-          );
+      final outputKey = item.confirmDelivery();
       item
-        ..isCompleted = true
+        ..isCompleted = outputKey != null
         ..progress = 1
         ..jobId = null
         ..requestId = null
-        ..statusText = item.savingGallery
-            ? '已保存全部 $count 项图片和实况'
-            : '已保存至 ${item.savedPath}';
-      if (whole) await _recordDelivery(item, api);
+        ..statusText = outputKey == null ? '已保存所选文件，作品其余内容仍可下载' :
+            item.savingGallery ? '已保存全部 $count 项图片和实况' : '已保存所选作品';
+      if (outputKey != null) await _recordDelivery(item, api, outputKey);
     } on DownloadPausedException {
       item.isPaused = true;
       item.statusText = '已暂停，继续时将核对文件';
     } on DownloadCanceledException {
       await _discard(item, api);
     } catch (e) {
+      if (token.isCanceled) {
+        await _discard(item,api);
+        return;
+      }
       item.isFailed = true;
       final detail = e is DownloadFailure
           ? e.message
@@ -943,13 +948,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _discard(ExtractedMedia item, OmniDownApiService api) async {
-    if (item.activeService == api.baseUrl && item.activeRelativePath != null) {
+    if (item.activeRelativePath != null || item.jobId != null || item.requestId != null) {
+      final sameServer = api.baseUrl == item.activeService;
       try {
+        if (!sameServer && (item.jobId != null || item.requestId != null)) {
+          throw const DownloadFailure('请切回原服务');
+        }
         await api.cancelTransfer(item, item.transferKey);
       } catch (_) {
-        _showSnack('本地已取消，请检查服务端任务状态', isError: true);
+        item
+          ..isFailed = true
+          ..isPaused = false
+          ..cancelPending = true
+          ..statusText = sameServer ? '取消尚未确认，请检查网络后重试' : '请切回原服务重试取消';
+        _showSnack(item.statusText, isError:true);
+        return;
       }
     }
+    item.cancelPending = false;
     item
       ..isQueued = false
       ..isFailed = false
@@ -2922,8 +2938,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         const Spacer(),
                         InkWell(
                           borderRadius: BorderRadius.circular(99),
-                          onTap: () {
-                            _cancelItem(item);
+                          onTap: () async {
+                            if (item.hasPendingWork) {
+                              await _cancelItem(item);
+                              if (!mounted || item.hasPendingWork) return;
+                            }
                             setState(() => _queue.remove(entry));
                             _persistHistory();
                           },
@@ -2997,10 +3016,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               isVideo: false,
                             ),
                   ),
+                if (choices.length > 1)
+                  OmniMicroPillButton(
+                    palette: p,
+                    icon: Icons.unfold_more_rounded,
+                    label: '选择媒体 (${choices.length})',
+                    onTap: item.hasPendingWork
+                        ? null
+                        : () => _openFormatPickerSheet(item, choices, activeChoice?.index ?? -2),
+                  ),
                 if (activeChoice != null)
                   OmniMicroPillButton(
                     palette: p,
-                    icon: Icons.music_note_rounded,
+                    icon: activeChoice.isVideo ? Icons.videocam_outlined : Icons.music_note_rounded,
                     label: activeChoice.label,
                     onTap: item.hasPendingWork
                         ? null
@@ -3200,6 +3228,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         label: '取消',
                         onTap: () => _cancelItem(item),
                       ),
+                    ] else if (item.cancelPending) ...[
+                      OmniMicroPillButton(palette:p,primary:true,label:'重试取消',onTap:()=>_cancelItem(item)),
                     ] else if (item.isPaused || item.isFailed) ...[
                       OmniMicroPillButton(
                         palette: p,
@@ -3213,8 +3243,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         label: '取消',
                         onTap: () => _cancelItem(item),
                       ),
-                    ] else if (item.isCompleted &&
-                        item.savedPath != null &&
+                    ] else if (item.savedPath != null &&
                         !kIsWeb) ...[
                       OmniMicroPillButton(
                         palette: p,

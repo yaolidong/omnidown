@@ -28,6 +28,7 @@ TranscodeModeType = Literal[
 
 
 class MediaVariant(BaseModel):
+    member_id: str | None = None
     id: str
     label: str
     format: str
@@ -65,6 +66,7 @@ class SponsorSegment(BaseModel):
 
 
 class GalleryImage(BaseModel):
+    member_id: str | None = None
     index: int
     preview_url: str
     download_url: str
@@ -198,6 +200,7 @@ class TranscodeJobStatus(BaseModel):
 
 
 class ArchiveMarkRequest(BaseModel):
+    output_key: str | None = None
     platform: PlatformType = "universal"
     source_url: str = Field(..., min_length=4, max_length=4096)
     title: str = ""

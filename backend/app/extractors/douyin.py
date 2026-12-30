@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from curl_cffi.requests import AsyncSession
 
+from app.extractors.member_identity import member_id
 from app.cookies import get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
@@ -167,6 +168,7 @@ def build_media_from_aweme(
                 live_url = f"/api/v1/stream?token={ltok}"
             gallery.append(
                 GalleryImage(
+                    member_id=member_id("image", hd_url, img.get("uri")),
                     index=idx,
                     preview_url=f"/api/v1/thumb?token={ptok}",
                     download_url=f"/api/v1/stream?token={dtok}",

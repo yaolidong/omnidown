@@ -189,6 +189,7 @@ async def mark_download_archive(req: ArchiveMarkRequest) -> dict[str, Any]:
         title=req.title,
         author=req.author,
         media_id=req.media_id,
+        output_key=req.output_key,
     )
     return {"ok": True, "archive_key": key, "count": count_archived()}
 
@@ -325,7 +326,10 @@ async def get_cookie_settings() -> dict[str, Any]:
 
 @app.post("/api/v1/settings/cookies")
 async def update_cookie_setting(req: CookieUpdateRequest) -> dict[str, Any]:
-    set_cookie(req.platform, req.cookie)
+    try:
+        set_cookie(req.platform, req.cookie)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "cookies": list_cookie_status()}
 
 

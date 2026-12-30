@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from app.cookies import get_cookie, write_netscape_cookie_tempfile
+from app.extractors.member_identity import member_id
 from app.models import ChapterItem, ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
 from app.proxy import _extract_token_from_url, register_proxy_token, register_task_media
 from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
@@ -344,6 +346,27 @@ def _extract_sync(url: str, cookie_file: str | None) -> dict[str, Any]:
         return info
 
 
+def _entry_member_ids(entries: list[dict[str, Any]]) -> list[str | None]:
+    ids = [member_id("video", "", e.get("id")) for e in entries]
+    # Some extractors repeat the parent id on every child.
+    sources = []
+    for entry in entries:
+        source = entry.get("url") or next(
+            (f["url"] for f in entry.get("formats") or [] if f.get("url") and f.get("vcodec") != "none"),
+            entry.get("webpage_url"),
+        )
+        sources.append(member_id("video", source or ""))
+    id_counts = Counter(ids)
+    source_counts = Counter(sources)
+    members = []
+    for key, source in zip(ids, sources):
+        if key and id_counts[key] == 1:
+            members.append(key)
+        else:
+            members.append(source if source_counts[source] == 1 else None)
+    return members
+
+
 async def extract_with_ytdlp(
     url: str,
     *,
@@ -367,10 +390,27 @@ async def extract_with_ytdlp(
                 pass
 
     entries: list[dict[str, Any]] = []
-    if raw_info.get("_type") == "playlist" and raw_info.get("entries"):
+    members = []
+    selected_clip = None
+    if platform == "twitter_x":
+        from app.extractors.twitter_x import parse_tweet_video_index
+
+        selected_clip = parse_tweet_video_index(url)
+    if raw_info.get("_type") in ("playlist", "multi_video") and raw_info.get("entries"):
         entries = [e for e in raw_info["entries"] if isinstance(e, dict)]
+        if len(entries) > 1 or selected_clip:
+            members = _entry_member_ids(entries)
+        if selected_clip:
+            raw_entries = raw_info["entries"]
+            if selected_clip > len(raw_entries) or not isinstance(raw_entries[selected_clip - 1], dict):
+                raise ValueError(f"X 视频 #{selected_clip} 不存在")
+            position = sum(isinstance(e, dict) for e in raw_entries[:selected_clip - 1])
+            members = [members[position]]
+            entries = [raw_entries[selected_clip - 1]]
         info = entries[0] if entries else raw_info
     else:
+        if selected_clip and selected_clip > 1:
+            raise ValueError(f"无法确认 X 视频 #{selected_clip}")
         info = raw_info
 
     task_id = uuid.uuid4().hex[:16]
@@ -409,7 +449,11 @@ async def extract_with_ytdlp(
     )
 
     # Preserve additional clips on multi-video tweets / posts (up to 4 clips)
-    if multi_clip:
+    if multi_clip or selected_clip:
+        if not members:
+            members = _entry_member_ids([info])
+        for variant in variants:
+            variant.member_id = members[0]
         for clip_idx, extra_entry in enumerate(entries[1:4], start=2):
             extra_vars, _ = _build_variants_from_info(
                 extra_entry,
@@ -422,6 +466,7 @@ async def extract_with_ytdlp(
                 clip_prefix=f"#{clip_idx} ",
             )
             if extra_vars:
+                extra_vars[0].member_id = members[clip_idx - 1]
                 variants.append(extra_vars[0])
 
     if not variants:
@@ -479,6 +524,7 @@ async def extract_with_ytdlp(
             "view_count": info.get("view_count"),
             "like_count": info.get("like_count"),
             "upload_date": info.get("upload_date"),
+            "selected_clip": selected_clip,
             "clip_count": len(entries) if entries else 1,
             "subtitle_count": len(subtitles),
             "chapter_count": len(chapters),

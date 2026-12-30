@@ -12,7 +12,30 @@ import httpx
 
 from app.binaries import resolve_aria2c
 from app.sanitizer import build_safe_async_client, validate_public_url
-from app.media_validation import terminate_process
+from app.media_validation import MediaError, terminate_process
+
+# Only these headers may survive a restart or be given to tools that follow
+# redirects without a per-hop credential policy.
+PUBLIC_HEADERS = frozenset({'user-agent', 'accept', 'accept-language', 'accept-encoding', 'referer', 'origin'})
+
+
+def scoped_headers(origin: str, headers: dict[str, str]):
+    async def restrict(request: httpx.Request) -> None:
+        same_origin = urlsplit(str(request.url))[:2] == urlsplit(origin)[:2]
+        for name in headers:
+            key = name.lower()
+            if key == 'proxy-authorization' or (not same_origin and key not in PUBLIC_HEADERS):
+                request.headers.pop(key, None)
+        if not same_origin:
+            request.headers.pop('cookie', None)
+            request.headers.pop('authorization', None)
+    return {'request': [restrict]}
+
+
+def check_expired(status: int) -> None:
+    if status in (403, 404, 410):
+        raise MediaError('expired', '链接已失效或受限，请重新解析')
+
 
 _TIME_TOKEN_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$")
 
@@ -51,6 +74,8 @@ async def aria2_prefetch_file(
     connections: int = 8,
 ) -> str | None:
     """Download an HTTP(S) media stream with aria2c multi-connection acceleration (-x 8 -s 8)."""
+    if any(k.lower() not in PUBLIC_HEADERS for k in headers):
+        return None
     if not target_url.startswith(("http://", "https://")):
         return None
     validate_public_url(target_url)
@@ -122,8 +147,9 @@ async def concurrent_hls_prefetch_ts(
     validate_public_url(m3u8_url)
 
     try:
-        async with build_safe_async_client(timeout=20.0) as client:
+        async with build_safe_async_client(timeout=20.0, event_hooks=scoped_headers(m3u8_url, headers)) as client:
             resp = await client.get(m3u8_url, headers=headers)
+            check_expired(resp.status_code)
             if resp.status_code >= 400:
                 return None
             base_url = str(resp.url)
@@ -165,11 +191,12 @@ async def concurrent_hls_prefetch_ts(
                 nonlocal completed
                 same_origin = urlsplit(u)[:2] == urlsplit(m3u8_url)[:2]
                 safe_headers = {k: v for k, v in headers.items()
-                                if same_origin or k.lower() not in ("cookie", "authorization")}
+                                if same_origin or k.lower() in PUBLIC_HEADERS}
                 for attempt in range(3):
                     delay = 0.2 * (2 ** attempt)
                     try:
                         async with client.stream("GET", u, headers=safe_headers) as r:
+                            check_expired(r.status_code)
                             if r.status_code in (408, 429) or r.status_code >= 500:
                                 retry = r.headers.get("retry-after", "")
                                 if retry.isdigit():
@@ -220,5 +247,7 @@ async def concurrent_hls_prefetch_ts(
                 out = Path(dest_dir) / "joined_segments.ts"
                 (tmp / "joined").replace(out)
                 return str(out)
+    except MediaError:
+        raise
     except (ValueError, OSError, httpx.HTTPError):
         return None

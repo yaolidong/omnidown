@@ -354,13 +354,14 @@ class OmniDownApiService {
     return parts.join(Platform.pathSeparator);
   }
 
-  Future<void> markArchived(ExtractedMedia item) async {
+  Future<void> markArchived(ExtractedMedia item, {String? outputKey}) async {
     if (isStandaloneMode) return;
     await _api(
       'archive/mark',
       method: 'POST',
       seconds: 6,
       body: {
+        'output_key': ?outputKey,
         'source_url': item.sourceUrl,
         'platform': item.platform,
         'title': item.title,
@@ -409,15 +410,15 @@ class OmniDownApiService {
     }
   }
 
-  final _active = <String, (DownloadCancelToken, Future<void>)>{};
+  final _active =
+      <String, (DownloadCancelToken, Future<void>, Future<void> Function()?)>{};
 
   Future<void> _deleteJob(String? id) async {
-    if (id == null || isStandaloneMode || !_validJob(id)) return;
-    try {
-      await _api('jobs/$id', method: 'DELETE', seconds: 6);
-    } on DownloadFailure catch (error) {
-      if (error.status != 404 && error.status != 410) rethrow;
+    if (id == null) return;
+    if (isStandaloneMode || !_validJob(id)) {
+      throw const DownloadFailure('无法取消远端任务，请检查服务地址和任务编号');
     }
+    await _api('jobs/$id', method: 'DELETE', seconds: 6);
   }
 
   bool _validJob(String id) => RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(id);
@@ -427,11 +428,9 @@ class OmniDownApiService {
     if (running != null) {
       running.$1.cancel();
       await running.$2;
-      return;
     }
     final relative = item.activeRelativePath;
     final id = item.jobId ?? item.requestId;
-    item.jobId = item.requestId = null;
     try {
       if (relative != null && relative.isNotEmpty) {
         await _PartialFile(
@@ -442,9 +441,10 @@ class OmniDownApiService {
       }
     } catch (error) {
       throw _safeFailure(error);
-    } finally {
-      await _deleteJob(id);
     }
+    await _deleteJob(id);
+    item.jobId = item.requestId = null;
+    await running?.$3?.call();
   }
 
   String? extractToken(String url) {
@@ -478,7 +478,7 @@ class OmniDownApiService {
         ]);
     if (_active.containsKey(key)) throw const DownloadFailure('任务正在下载');
     final finished = Completer<void>();
-    _active[key] = (cancelToken, finished.future);
+    _active[key] = (cancelToken, finished.future, onCheckpoint);
     _PartialFile? partial;
     String? job = item?.jobId;
     String? request = item?.requestId;
@@ -500,7 +500,19 @@ class OmniDownApiService {
         payload = Map.of(customJobPayload)..remove('cookies');
       } else if (isServiceUrl(url)) {
         final token = extractToken(url);
-        final path = Uri.parse(resolveUrl(url)).path;
+        final uri = Uri.parse(resolveUrl(url));
+        final path = uri.path;
+        if (!forceH264 &&
+            path == _endpoint('stream').path &&
+            uri.queryParameters.containsKey('h264')) {
+          final query = uri.query
+              .split('&')
+              .where(
+                (part) =>
+                    Uri.decodeQueryComponent(part.split('=').first) != 'h264',
+              );
+          url = uri.replace(query: query.join('&')).toString();
+        }
         final mode = path == _endpoint('audio').path
             ? 'mp3'
             : path == _endpoint('gif').path
@@ -600,17 +612,10 @@ class OmniDownApiService {
     } on DownloadPausedException {
       rethrow;
     } on DownloadCanceledException {
-      final id = job ?? request;
-      try {
-        await partial?.reset();
-        await clearJob();
-      } finally {
-        try {
-          await _deleteJob(id);
-        } on DownloadFailure {
-          // The server may be offline. Local cancellation still takes effect.
-        }
-      }
+      // The owner calls cancelTransfer after interruption. Keep both handles
+      // until that DELETE succeeds, even when cancellation races job creation.
+      await partial?.reset();
+      if (item == null) await _deleteJob(job ?? request);
       rethrow;
     } catch (error) {
       final failure = _safeFailure(error);
