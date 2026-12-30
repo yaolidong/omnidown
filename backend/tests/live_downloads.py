@@ -4,6 +4,7 @@ Run with `python -m pytest -q -s tests/live_downloads.py` in an isolated backend
 Public samples can expire or be region restricted. Never log media URLs or cookies.
 """
 import io
+import os
 import subprocess
 import zipfile
 
@@ -22,7 +23,21 @@ SAMPLES = {
     'weibo': 'https://m.weibo.cn/detail/4189191225395228',
     'bilibili': 'https://www.bilibili.com/video/BV12c2LzDEwF',
     'twitter_x': 'https://x.com/CTVJLaidlaw/status/1600649710662213632',
+    # Keep the initial failures visible. Exercise a second public sample on
+    # affected sites to distinguish an expired post from platform-wide errors.
+    'bilibili_alt': 'https://www.bilibili.com/video/BV1ovJa6TEF2',
+    'xiaohongshu_share': 'https://xhslink.com/o/1KKZx7hj7wC',
+    'douyin_alt': 'https://www.douyin.com/video/7712805665609092367',
+    'kuaishou_alt': 'https://www.kuaishou.com/short-video/3xwz4s2cwj8dyda',
 }
+
+
+def report(message):
+    # Only call with fixture identifiers, counters or a fixed error category.
+    print(message, flush=True)
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf8') as summary:
+            print('-', message, file=summary)
 
 
 @pytest.fixture
@@ -45,17 +60,22 @@ def test_download_and_decode(site, anonymous, tmp_path):
     if len(items) != 1:
         errors = res.json()['errors']
         reason = errors[0]['error'].lower() if errors else ''
-        category = next((s for s in ('private/reserved', '403', '404', '429', 'timeout', 'cookie', 'login', '登录', '验证码')
-                         if s in reason), 'unavailable')
+        categories = ('private/reserved', '403', '404', '412', '429', '352', 'timeout', 'timed out',
+                      'rate limit', 'initial state', 'restricted', 'not available', 'extractor',
+                      'no downloadable', 'no video formats', 'cookie', 'login', '登录', '验证码')
+        category = next((s for s in categories if s in reason), 'unavailable')
+        report(f'{site} extraction failed ({category})')
         pytest.fail(f'{site} extraction failed ({category})', pytrace=False)
     item = items[0]
     video = next((v for v in item['variants'] if not v['is_audio_only']), None)
     path = video['download_url'] if video else item.get('zip_download_url')
     if not path or not path.startswith(('/api/v1/stream?', '/api/v1/zip?')):
         pytest.fail(f'{site} no video or gallery output', pytrace=False)
-    print(f'{site} extracted', flush=True)
+    report(f'{site} extracted')
     response = anonymous.get(path)
-    assert response.status_code == 200
+    if response.status_code != 200:
+        report(f'{site} download failed (HTTP {response.status_code})')
+        pytest.fail(f'{site} download failed (HTTP {response.status_code})', pytrace=False)
     data = response.content
     size = len(data)
     assert size > 0
@@ -73,4 +93,4 @@ def test_download_and_decode(site, anonymous, tmp_path):
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             assert archive.testzip() is None
             assert len(archive.infolist()) == sum(1 + bool(g['live_video_url']) for g in item['gallery'])
-    print(f'{site} downloaded and validated {size} bytes', flush=True)
+    report(f'{site} downloaded and validated {size} bytes')

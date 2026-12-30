@@ -33,4 +33,16 @@ jobs:
           python -m playwright install chromium
       - name: Check all six public sources
         working-directory: backend
-        run: python -m pytest -v --tb=line --show-capture=no -rA tests/live_downloads.py
+        # A failing or timed-out sample must not hide results from other sites.
+        shell: bash
+        run: |
+          failed=0
+          pids=()
+          for site in douyin xiaohongshu kuaishou weibo bilibili twitter_x; do
+            OMNIDOWN_DATA_DIR="$RUNNER_TEMP/omnidown-$site" \
+              timeout --kill-after=15s 10m python -m pytest -q --tb=line --show-capture=no -rA \
+                tests/live_downloads.py -k "$site" &
+            pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit "$failed"
