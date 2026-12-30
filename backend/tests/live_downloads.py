@@ -3,11 +3,13 @@
 Run with `python -m pytest -q -s tests/live_downloads.py` in an isolated backend.
 Public samples can expire or be region restricted. Never log media URLs or cookies.
 """
+import asyncio
 import io
 import os
 import subprocess
 import zipfile
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -40,6 +42,31 @@ def report(message):
             print('-', message, file=summary)
 
 
+async def probe_failed_stream(site, path):
+    # Diagnose only after a failed full download, so probing cannot consume a
+    # single-use link or turn a failed download into a passing sample.
+    from app.proxy import _extract_token_from_url, store
+
+    entry = store.get(_extract_token_from_url(path) or '')
+    if not entry:
+        return
+    mode = 'HLS' if entry.is_hls or entry.target_url.partition('?')[0].endswith('.m3u8') else 'file'
+    targets = [(mode, entry.target_url), ('audio', entry.audio_url_for_mux)]
+    for label, url in targets:
+        if not url:
+            continue
+        headers = {**entry.headers, 'Range': 'bytes=0-1023', 'Accept-Encoding': 'identity'}
+        try:
+            async with entry.client(timeout=12) as client:
+                async with client.stream('GET', url, headers=headers) as response:
+                    chunk = await anext(response.aiter_raw(chunk_size=1024), b'')
+                    report(f'{site} post-failure {label} probe HTTP {response.status_code}, {len(chunk)} bytes')
+        except httpx.TimeoutException:
+            report(f'{site} post-failure {label} probe timed out')
+        except (httpx.HTTPError, ValueError):
+            report(f'{site} post-failure {label} probe unavailable')
+
+
 @pytest.fixture
 def anonymous(tmp_path, monkeypatch):
     monkeypatch.setenv('OMNIDOWN_DATA_DIR', str(tmp_path))
@@ -54,6 +81,7 @@ def anonymous(tmp_path, monkeypatch):
 @pytest.mark.live
 @pytest.mark.parametrize('site', SAMPLES)
 def test_download_and_decode(site, anonymous, tmp_path):
+    report(f'{site} extracting')
     res = anonymous.post('/api/v1/extract', json={'text': SAMPLES[site], 'check_sponsorblock': False})
     assert res.status_code == 200
     items = res.json()['items']
@@ -81,6 +109,8 @@ def test_download_and_decode(site, anonymous, tmp_path):
         if response.status_code == 504 and b'FFmpeg processing timed out' in response.content:
             category += ', FFmpeg timeout'
         report(f'{site} download failed ({category})')
+        if video and response.status_code == 504:
+            asyncio.run(probe_failed_stream(site, path))
         pytest.fail(f'{site} download failed ({category})', pytrace=False)
     data = response.content
     size = len(data)
