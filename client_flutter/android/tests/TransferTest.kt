@@ -57,8 +57,43 @@ private fun storage351() {
     } finally { dir.deleteRecursively() }
 }
 
+private fun preExport351() {
+    val root = Files.createTempDirectory("preexport351").toFile().canonicalFile
+    try {
+        val base = File(root, ".exports/platform").apply { mkdirs() }
+        for (suffix in listOf("", "/album/2")) {
+            val key = "c".repeat(32) + suffix
+            val owner = File(base, key.replace('/', '-'))
+            val attempt = File(owner, "d".repeat(32))
+            val file = File(attempt, "clip.mp4")
+            for (uri in listOf("", "content://media/external/video/media/7")) {
+                attempt.mkdirs()
+                file.writeText("data")
+                val roots = listOf(root)
+                val external = File(root, "ordinary.mp4").apply { writeText("keep") }
+                fails { stageReceipt(external.path, roots, key) }
+                fails { stageReceipt(file.path, roots, key + "1") }
+                val record = stageReceipt(file.path, roots, key) { "original" }.copy(uri = uri)
+                record.release(file.path, roots, key) { "replacement" }
+                check(file.exists() && external.readText() == "keep")
+                val sibling = File(attempt, "other.mp4").apply { writeText("keep") }
+                record.release(file.path, roots, key) { "original" }
+                check(!file.exists() && sibling.readText() == "keep")
+                sibling.delete()
+                file.writeText("data")
+                stageReceipt(file.path, roots, key) { "original" }.copy(uri = uri)
+                    .release(file.path, roots, key) { "original" }
+                check(!file.exists() && !attempt.exists() && !owner.exists() && base.exists()) {
+                    "staging directories survived release"
+                }
+            }
+        }
+    } finally { root.deleteRecursively() }
+}
+
 fun main() {
     storage351()
+    preExport351()
     val tasks = Transfers()
     val first = Any()
     val second = Any()

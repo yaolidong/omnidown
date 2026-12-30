@@ -438,6 +438,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _queue.insert(0, _QueueEntry.error(err));
         }
         for (final item in result.items) {
+          item.parsedService = result.usedOfflineEngine ? null : api.baseUrl;
           if (_api.isStandaloneMode && _queue.any((entry) =>
               entry.media?.sourceUrl == item.sourceUrl &&
               entry.media?.alreadyDownloaded == true)) {
@@ -490,8 +491,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     setState(() => _isExtracting = true);
     _showSnack('正在启动 UGE 无头浏览器嗅探页面媒体流…');
     try {
-      final media = await _api.ugeSniff(target);
+      final api = _api;
+      final media = await api.ugeSniff(target);
       if (!mounted) return;
+      if (api != _api) {
+        _showSnack('服务设置已更改，请重新解析');
+        return;
+      }
+      media.parsedService = api.baseUrl;
       setState(() {
         _queue.insert(0, _QueueEntry.media(media));
       });
@@ -693,6 +700,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     Map<String, dynamic>? jobPayload,
     bool album = false,
   }) {
+    if (!item.matchesService(_api.baseUrl)) {
+      _showSnack(_sourceWarning(item), isError: true);
+      return;
+    }
     if (kIsWeb) {
       _showSnack('Web 版请直接使用内置 Web/PWA 界面下载');
       return;
@@ -1101,11 +1112,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     OmniPalette p,
     IconData icon,
   ) {
-    final url = _api.resolveUrl(path);
     Widget fallback() => ColoredBox(
       color: p.inset,
       child: Icon(icon, color: p.textMuted, size: 22),
     );
+    if (path.isEmpty || !item.matchesService(_api.baseUrl)) return fallback();
+    final url = _api.resolveUrl(path);
     if (_api.isServiceUrl(url) && _api.headersFor(url).isNotEmpty) {
       if (_previews.length >= 80 && !_previews.containsKey(url)) {
         _previews.remove(_previews.keys.first);
@@ -1712,7 +1724,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     return '$m:${rem.toString().padLeft(2, '0')}';
   }
 
+  String _sourceWarning(ExtractedMedia item) => item.parsedService == null
+      ? '无法确认原解析服务，请重新解析'
+      : '服务地址已改变，请切回原服务或重新解析';
+
   bool _canProcessVideo(ExtractedMedia item, String url) =>
+      item.matchesService(_api.baseUrl) &&
       !item.extractorEngine.startsWith('offline_') && _api.isServiceUrl(url) &&
       ExtractedMedia.isConversionStream(url, _api.baseUrl);
 
@@ -1930,6 +1947,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                         ),
                         onPressed: () {
+                          if (!item.matchesService(_api.baseUrl)) {
+                            Navigator.pop(ctx);
+                            _showSnack(_sourceWarning(item), isError: true);
+                            return;
+                          }
                           final st = startCtrl.text.trim();
                           final ed = endCtrl.text.trim();
                           final suffix = modeExts[mode] ?? '.mp4';
@@ -2933,6 +2955,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     final item = entry.media!;
+    final sourceMatches = item.matchesService(_api.baseUrl);
     final pColor = _platformColor(item.platform);
     final String? coverBadge = item.gallery.isNotEmpty
         ? '${item.gallery.length} 张'
@@ -3099,8 +3122,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
           const SizedBox(height: 11),
-          // Focused Single-Row Action Bar: 1 Primary CTA + 1 Compact Format Picker + Discreet More Menu
-          Wrap(
+          if (!sourceMatches)
+            Text(_sourceWarning(item), style: TextStyle(color: p.textPrimary))
+          else Wrap(
             spacing: 7,
             runSpacing: 7,
             crossAxisAlignment: WrapCrossAlignment.center,
@@ -3207,7 +3231,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
 
           // 9-Grid Gallery & LivePhoto Preview
-          if (item.gallery.isNotEmpty) ...[
+          if (sourceMatches && item.gallery.isNotEmpty) ...[
             const SizedBox(height: 12),
             GridView.builder(
               shrinkWrap: true,
@@ -3351,7 +3375,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         palette: p,
                         primary: true,
                         label: item.isFailed ? '重试' : '继续',
-                        onTap: () => _resumeItem(item),
+                        // A legacy transfer can only continue on its recorded service.
+                        onTap: sourceMatches || (item.parsedService == null &&
+                                item.activeService == _api.baseUrl && !_api.isStandaloneMode)
+                            ? () => _resumeItem(item)
+                            : null,
                       ),
                       const SizedBox(width: 6),
                       OmniMicroPillButton(

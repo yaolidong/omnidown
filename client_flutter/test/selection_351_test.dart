@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -97,6 +98,8 @@ void main() {
     String page, {
     bool complete = true,
     Map<String, dynamic>? alternative,
+    int first = 30000,
+    bool noEvidence = false,
   }) {
     requests.clear();
     return http.runWithClient(
@@ -110,12 +113,12 @@ void main() {
                 'cid': 11,
                 'duration': 100,
                 'pages': [
-                  {'page': 2, 'cid': 22, 'duration': 60, 'part': 'second'},
+                  {'page': 2, 'cid': 22, if (!noEvidence) 'duration': 60, 'part': 'second'},
                   {'page': 1, 'cid': 11, 'duration': 40},
                 ],
               }
             : {
-                'timelength': 60000,
+                if (!noEvidence) 'timelength': 60000,
                 'format': 'mp4',
                 'quality': 64,
                 'durl': retry
@@ -125,9 +128,9 @@ void main() {
                     : [
                         {
                           'url': 'https://cdn.example/start.mp4',
-                          'length': 30000,
+                          if (!noEvidence) 'length': first,
                         },
-                        {'url': 'https://cdn.example/end.mp4', 'length': 30000},
+                        {'url': 'https://cdn.example/end.mp4', if (!noEvidence) 'length': 60000 - first},
                       ],
               };
         return http.Response(
@@ -182,6 +185,73 @@ void main() {
       expect((await extract('2', alternative: alternative)).items, isEmpty);
     }
   });
+  for (final length in [null, 59000, 60000]) {
+    test('07 reject alternate CDN without independent proof ($length)', () async {
+      final result = await extract('2', first: 59000, noEvidence: length == 60000,
+          alternative: {
+            'timelength': 60000,
+            'durl': [
+              {'url': 'https://other.example/start.mp4', 'length': ?length},
+            ],
+          });
+      expect(result.items, isEmpty);
+      expect(result.errors.single.error, contains('连接服务端'));
+    });
+  }
+  for (final origin in ['https://a.example', null]) {
+    testWidgets('block stale video, gallery and previews from $origin', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'omnidown_server_url': 'https://b.example',
+        'omnidown_history_v2': jsonEncode([{
+          ...media().toJson(),
+          'parsed_service': ?origin,
+          'cover_url': '/api/v1/thumb?token=secret',
+          'gallery': [
+            {'preview_url': '/api/v1/thumb?token=p', 'download_url': '${source}image'},
+          ],
+        }]),
+      });
+      await tester.pumpWidget(const OmniDownApp());
+      await tester.pumpAndSettle();
+      expect(find.text('更多'), findsNothing);
+      expect(find.textContaining('保存全部'), findsNothing);
+      expect(find.text('保存'), findsNothing);
+      expect(find.byType(Image), findsNothing);
+      expect(find.textContaining('重新解析'), findsOneWidget);
+    });
+  }
+  test('service binding survives history and direct cards stay independent', () {
+    final item = media()..parsedService = 'https://a.example/path/';
+    final restored = ExtractedMedia.fromJson(item.toJson());
+    expect(restored.matchesService('https://b.example/path'), isFalse);
+    expect(restored.matchesService('https://a.example/other'), isFalse);
+    expect(restored.matchesService(''), isFalse);
+    expect(restored.matchesService('https://a.example/path'), isTrue);
+    final direct = ExtractedMedia.fromJson({
+      'extractor_engine': 'offline_dart_bilibili',
+      'variants': [{'download_url': 'https://cdn.example/all.mp4'}],
+    });
+    expect(direct.matchesService('https://b.example'), isTrue);
+    expect(direct.matchesService(''), isTrue);
+    direct.coverUrl = '/api/v1/thumb?token=secret';
+    expect(direct.matchesService('https://b.example'), isFalse);
+  });
+  testWidgets('legacy unbound transfer cannot resume against B', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'omnidown_server_url': 'https://b.example',
+      'omnidown_history_v2': jsonEncode([{
+        ...media().toJson(),
+        'transfer': {'url': '${source}one', 'suffix': '.mp4', 'progress': 0.5},
+      }]),
+    });
+    await tester.pumpWidget(const OmniDownApp());
+    await tester.pumpAndSettle();
+    expect(tester.widget<OmniMicroPillButton>(find.ancestor(
+      of: find.text('继续'), matching: find.byType(OmniMicroPillButton),
+    )).onTap, isNull);
+    expect(find.text('取消'), findsOneWidget);
+    expect(find.textContaining('下载 MP4'), findsNothing);
+  });
   test('07 never deliver segment one', () async {
     final result = await extract('2', complete: false);
     expect(result.items, isEmpty);
@@ -205,7 +275,7 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({
         'omnidown_history_v2': jsonEncode([
-          (media()..selectedIndex = 1).toJson(),
+          {...(media()..selectedIndex = 1).toJson(), 'parsed_service': 'http://127.0.0.1:8080/'},
         ]),
       });
       await tester.pumpWidget(const OmniDownApp());

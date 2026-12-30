@@ -1171,12 +1171,31 @@ class OfflineExtractor {
         return null;
       }
       final original = initial?['durl'];
-      final length = file['length'] ?? data?['timelength'];
-      if (original is List && original.length > 1) {
-        if (length is! num || length <= 0) return null;
-        for (final segment in original.whereType<Map>()) {
+      final split = original is List && original.length > 1;
+      final length = file['length'] ?? (split ? null : data?['timelength']);
+      if (split) {
+        // A response-wide timelength also appears on truncated CDN mirrors.
+        if (length is! num || !length.isFinite || length <= 0) return null;
+        num sum = 0;
+        var allLengths = true;
+        for (final segment in original) {
+          if (segment is! Map) return null;
           final part = Uri.tryParse('${segment['url']}');
           if (part?.host == uri.host && part?.path == uri.path) return null;
+          final ms = segment['length'];
+          if (ms is num && ms.isFinite && ms > 0) {
+            if (length <= ms) return null;
+            sum += ms;
+          } else {
+            allLengths = false;
+          }
+        }
+        // Millisecond evidence must agree exactly. Page duration is in seconds.
+        if (allLengths && length != sum) return null;
+        if (originalLength is num && originalLength > 0) {
+          if (length != originalLength) return null;
+        } else if (!allLengths && (dur == null || dur <= 0 || length != dur * 1000)) {
+          return null;
         }
       }
       if (length is num) {

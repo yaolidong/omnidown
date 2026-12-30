@@ -53,7 +53,7 @@ class MainActivity : FlutterActivity() {
         mediaChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "scanMediaFile", "exportToPublicMediaStore", "openMedia",
-                "recoverExport", "discardExport", "forgetExport" -> {
+                "registerExport", "recoverExport", "discardExport", "forgetExport" -> {
                     val path = call.argument<String>("path")
                         ?: if (call.method == "openMedia") call.argument<String>("uri") else null
                     if (path.isNullOrBlank()) {
@@ -70,6 +70,7 @@ class MainActivity : FlutterActivity() {
                                 "scanMediaFile" -> { media.scan(path); true }
                                 else -> synchronized(MediaFiles::class.java) {
                                     when (call.method) {
+                                        "registerExport" -> { media.register(path, requireNotNull(key)); true }
                                         "recoverExport" -> media.recover(path, requireNotNull(key))
                                         "discardExport" -> { media.discard(path, requireNotNull(key)); true }
                                         "forgetExport" -> { media.forget(path, requireNotNull(key)); true }

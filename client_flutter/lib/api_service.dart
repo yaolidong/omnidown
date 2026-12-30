@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as paths;
 import 'package:path_provider/path_provider.dart';
@@ -611,7 +612,7 @@ class OmniDownApiService {
       }
       if (Platform.isAndroid && (customSaveDir?.trim().isEmpty ?? true) &&
           transferKey != null && item != null) {
-        return await stageExport(File(saved), transferKey);
+        return await stageExport(File(saved), transferKey, item: item);
       }
       return saved;
     } on DownloadPausedException {

@@ -32,11 +32,27 @@ internal fun allowedFile(path: String, roots: List<File>): File {
     return canonical
 }
 
-internal data class Publication(val path: String, val uri: String, val size: Long, val stamp: Long) {
-    fun release(source: String, roots: List<File>, key: String) {
+internal fun stageReceipt(path: String, roots: List<File>, key: String,
+                          identity: (File) -> String = { "" }): Publication {
+    val file = requireNotNull(ownedStage(path, roots, key))
+    return Publication(path, "", file.length(), file.lastModified(), identity(file))
+}
+
+internal data class Publication(val path: String, val uri: String, val size: Long, val stamp: Long,
+                                val identity: String = "") {
+    fun release(source: String, roots: List<File>, key: String, identify: (File) -> String = { "" }) {
         if (source != path) return
         val file = ownedStage(source, roots, key) ?: return
-        releaseStagedCopy(file, roots, size, stamp)
+        if (identity.isNotEmpty() && runCatching { identify(file) }.getOrNull() != identity) return
+        if (!releaseStagedCopy(file, roots, size, stamp)) return
+        // Only the nonce and transfer directories belong to this staging layout.
+        // A sibling download or any unrelated entry keeps its directory alive.
+        runCatching {
+            val attempt = file.parentFile ?: return
+            val owner = attempt.parentFile ?: return
+            if (attempt.isDirectory && attempt.canonicalFile == attempt && attempt.delete() &&
+                owner.isDirectory && owner.canonicalFile == owner) owner.delete()
+        }
     }
 
     fun recover(source: String, visible: (String, Long) -> Boolean): String? =
@@ -60,12 +76,11 @@ private fun strictStage(path: String, roots: List<File>): File {
 }
 
 // Public files and user-selected directories never enter the cleanup path.
-internal fun releaseStagedCopy(file: File, roots: List<File>, expected: Long, stamp: Long) {
+internal fun releaseStagedCopy(file: File, roots: List<File>, expected: Long, stamp: Long): Boolean =
     runCatching {
         val staged = strictStage(file.path, roots)
-        if (staged.length() == expected && staged.lastModified() == stamp) staged.delete()
-    }
-}
+        staged.length() == expected && staged.lastModified() == stamp && staged.delete()
+    }.getOrDefault(false)
 
 internal fun publish(
     expected: Long, copy: () -> Long, size: () -> Long, commit: () -> Int,

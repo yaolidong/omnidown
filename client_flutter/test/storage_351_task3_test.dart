@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -38,6 +39,11 @@ void main() {
       ..savingGallery = true
       ..galleryCursor = 2;
     final file = File('${tmp.path}/a.mp4')..writeAsStringSync('first');
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('com.omnidown.app/media');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => true);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     final first = await stageExport(file, item.transferKey);
     file.writeAsStringSync('second');
     final second = await stageExport(file, item.transferKey);

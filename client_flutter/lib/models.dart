@@ -251,7 +251,28 @@ class ExtractedMedia {
   String? zipDownloadUrl;
   bool alreadyDownloaded;
   final Set<String> archivedOutputs = {};
-  final String extractorEngine;
+  String extractorEngine;
+  // Parsing owns the URLs. A later download attempt cannot establish their origin.
+  String? parsedService;
+
+  bool get isDirectCard => parsedService == null && extractorEngine.startsWith('offline_');
+
+  bool matchesService(String base) {
+    if (isDirectCard) {
+      // Legacy direct cards must never resolve relative tokens against a new server.
+      return <String?>[
+        coverUrl, audioExtractUrl, gifConvertUrl, zipDownloadUrl,
+        ...variants.map((v) => v.downloadUrl),
+        ...subtitles.map((s) => s.downloadUrl),
+        for (final g in gallery) ...[g.previewUrl, g.downloadUrl, g.liveVideoUrl],
+      ].whereType<String>().where((url) => url.isNotEmpty).every((url) {
+        final uri = Uri.tryParse(url);
+        return uri != null && ['http', 'https'].contains(uri.scheme) && uri.host.isNotEmpty;
+      });
+    }
+    String clean(String value) => value.trim().replaceFirst(RegExp(r'/+$'), '');
+    return clean(base).isNotEmpty && clean(base) == clean(parsedService ?? '');
+  }
   Map<String, String>? directHeaders;
 
   // Client download lifecycle state
@@ -418,6 +439,8 @@ class ExtractedMedia {
           : null;
       selectedIndex = match == null ? null : fresh.variants.indexOf(match);
     }
+    extractorEngine = fresh.extractorEngine;
+    parsedService = fresh.extractorEngine.startsWith('offline_') ? null : activeService;
     variants = fresh.variants;
     subtitles = fresh.subtitles;
     gallery = fresh.gallery;
@@ -676,6 +699,7 @@ class ExtractedMedia {
       savedPath: json['saved_path']?.toString(),
       statusText: (json['status_text'] ?? '').toString(),
     );
+    media.parsedService = json['parsed_service'] as String?;
     final archived = json['archived_outputs'];
     if (archived is List) media.archivedOutputs.addAll(archived.whereType<String>());
     final deliveries = json['delivered'];
@@ -744,6 +768,7 @@ class ExtractedMedia {
     'zip_download_url': zipDownloadUrl,
     'already_downloaded': alreadyDownloaded,
     'extractor_engine': extractorEngine,
+    if (parsedService != null) 'parsed_service': parsedService,
     if (directHeaders != null)
       'direct_headers': {
         for (final h in directHeaders!.entries)

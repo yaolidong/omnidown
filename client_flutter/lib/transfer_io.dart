@@ -142,7 +142,7 @@ Future<bool> _safeDirectory(Directory root, Directory child) async {
 
 // Only called for a newly published private download. The random directory is
 // part of pending_export, so old history and new requests cannot share a receipt.
-Future<String> stageExport(File source, String key) async {
+Future<String> stageExport(File source, String key, {ExtractedMedia? item}) async {
   if (!RegExp(r'^[a-f0-9]{32}(/album/[0-9]+)?$').hasMatch(key)) {
     throw const DownloadFailure('无效的导出任务');
   }
@@ -158,7 +158,20 @@ Future<String> stageExport(File source, String key) async {
   if (!await _safeDirectory(owner, attempt)) throw const DownloadFailure('暂存目录无效');
   final dest = File(paths.join(attempt.path, paths.basename(source.path)));
   await dest.create(exclusive: true);
-  return (await source.rename(dest.path)).path;
+  await source.rename(dest.path);
+  // Cancellation can run as soon as pendingExport is checkpointed, before export.
+  const channel = MethodChannel('com.omnidown.app/media');
+  try {
+    final registered = await channel.invokeMethod<bool>('registerExport', {
+      'path': dest.path, 'transferKey': key,
+    });
+    if (registered != true) throw const DownloadFailure('无法登记暂存文件');
+  } on Exception {
+    // Keep the verified download reachable even if the journal cannot be written.
+    item?.pendingExport = dest.path;
+    rethrow;
+  }
+  return dest.path;
 }
 
 Future<String?> recoverExport(ExtractedMedia item,

@@ -39,38 +39,55 @@ internal class MediaFiles(private val context: Context) {
 
     private val journal = context.getSharedPreferences("media_exports", Context.MODE_PRIVATE)
 
-    private fun remember(key: String, receipt: Publication) {
-        val record = org.json.JSONArray().put(receipt.path).put(receipt.uri)
-            .put(receipt.size).put(receipt.stamp)
-        check(journal.edit().putString(key, record.toString()).commit())
+    private fun identity(file: File): String {
+        val stat = android.system.Os.lstat(file.path)
+        require(android.system.OsConstants.S_ISREG(stat.st_mode))
+        return "${stat.st_dev}:${stat.st_ino}"
     }
 
-    private fun receipt(key: String): Publication? {
-        val record = org.json.JSONArray(journal.getString(key, null) ?: return null)
-        return Publication(record.getString(0), record.getString(1), record.getLong(2), record.getLong(3))
+    fun register(path: String, key: String) {
+        val staged = stageReceipt(path, privateDirs(), key, ::identity)
+        val previous = receipt(key, path)
+        if (previous == null) remember(key, staged)
+        else check(previous.copy(uri = "") == staged)
+    }
+
+    private fun remember(key: String, receipt: Publication) {
+        val record = org.json.JSONArray().put(receipt.path).put(receipt.uri)
+            .put(receipt.size).put(receipt.stamp).put(receipt.identity)
+        check(journal.edit().putString("$key:${receipt.path}", record.toString()).commit())
+    }
+
+    private fun receipt(key: String, path: String): Publication? {
+        // Old installations stored one receipt per transfer, without the attempt path.
+        val record = org.json.JSONArray(journal.getString("$key:$path", null)
+            ?: journal.getString(key, null) ?: return null)
+        if (record.getString(0) != path) return null
+        return Publication(path, record.getString(1), record.getLong(2), record.getLong(3), record.optString(4, ""))
     }
 
     fun recover(path: String, key: String): String? {
-        val record = receipt(key) ?: return null
+        val record = receipt(key, path) ?: return null
         val saved = record.recover(path) { uri, size -> visible(Uri.parse(uri), size) } ?: return null
-        record.release(path, privateDirs(), key)
+        record.release(path, privateDirs(), key, ::identity)
         return saved
     }
 
     fun discard(path: String, key: String) {
-        receipt(key)?.release(path, privateDirs(), key)
+        receipt(key, path)?.release(path, privateDirs(), key, ::identity)
     }
 
     fun forget(path: String, key: String) {
-        if (receipt(key)?.path == path) check(journal.edit().remove(key).commit())
+        val edit = journal.edit().remove("$key:$path")
+        journal.getString(key, null)?.let {
+            if (org.json.JSONArray(it).getString(0) == path) edit.remove(key)
+        }
+        check(edit.commit())
     }
 
     fun export(path: String, key: String?): String {
         if (key != null) recover(path, key)?.let { return it }
-        val staged = key?.let { ownedStage(path, privateDirs(), it) }
-        if (key != null && staged != null && receipt(key)?.path != path) {
-            remember(key, Publication(path, "", staged.length(), staged.lastModified()))
-        }
+        val staged = key?.let { receipt(it, path) }
         check(Build.VERSION.SDK_INT >= 29) { "MediaStore export requires Android 10" }
         val srcFile = allowedFile(path, privateDirs() + publicDir)
         val expected = srcFile.length()
@@ -120,7 +137,12 @@ internal class MediaFiles(private val context: Context) {
             checkNotNull(resolver.openFileDescriptor(uri, "r")).use { it.statSize }
         }, beforeCommit = {
             // A crash inside update() must leave a durable URI to query.
-            if (key != null) remember(key, Publication(path, uri.toString(), expected, stamp))
+            if (key != null) {
+                // An unregistered source can be published, but its URI is not proof of ownership.
+                val record = staged ?: Publication(path, "", expected, stamp, "unowned")
+                check(record.size == expected && record.stamp == stamp)
+                remember(key, record.copy(uri = uri.toString()))
+            }
         }, commit = {
             val done = ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
@@ -128,7 +150,7 @@ internal class MediaFiles(private val context: Context) {
             // An ambiguous update or query failure must never unlink a published item.
             resolver.delete(uri, "${MediaColumns.IS_PENDING}=1", null)
         })
-        if (staged != null) releaseStagedCopy(staged, privateDirs(), expected, stamp)
+        if (key != null) staged?.release(path, privateDirs(), key, ::identity)
         return uri.toString()
     }
 
