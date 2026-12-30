@@ -44,6 +44,30 @@ def test_legacy_page_collision_and_sensitive_cache():
     assert storage.count_archived() == 2
 
 
+def test_upgrade_keeps_only_the_exact_confirmed_url_from_an_old_shared_key():
+    source = 'https://media.example/watch?id=101'
+    spec = '[["media:main",["mp4","720p","source"]]]'
+    old_key = 'universal:60d4e786652eb492'
+    db = sqlite3.connect(storage._db_path())
+    db.execute('''CREATE TABLE download_archive(archive_key TEXT PRIMARY KEY, platform TEXT,
+        media_id TEXT, source_url TEXT, title TEXT, author TEXT, created_at REAL,
+        work_key TEXT, output_key TEXT)''')
+    db.executemany('INSERT INTO download_archive VALUES (?,?,?,?,?,?,?,?,?)', [
+        ('delivery:old', 'universal', old_key, source, 'saved', 'test', 1, old_key, spec),
+        ('probe', 'universal', old_key, source + '0', 'legacy', '', 2, None, None),
+    ])
+    db.commit()
+    db.close()
+    assert storage.archived_outputs('universal', source) == [spec]
+    assert storage.is_archived('universal', source)
+    assert not storage.is_archived('universal', source + '0')
+    assert not storage.is_archived('universal', 'https://media.example/watch?id=102')
+    storage.mark_archived(platform='universal', source_url=source, output_key=spec)
+    storage.reset_db_connection_for_tests()
+    assert storage.count_archived() == 2
+    assert storage.archived_outputs('universal', source) == [spec]
+
+
 def test_output_records_are_idempotent_per_work():
     for spec in ('mp4', 'audio', 'audio'):
         req = ArchiveMarkRequest(source_url=PAGE, output_key=spec)

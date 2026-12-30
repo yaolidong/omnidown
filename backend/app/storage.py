@@ -101,6 +101,9 @@ def _get_conn() -> sqlite3.Connection:
                                              'accept-encoding', 'referer', 'origin')
                 )
             """)
+        if conn.execute('PRAGMA user_version').fetchone()[0] < 1:
+            _migrate_confirmed_urls(conn)
+            conn.execute('PRAGMA user_version = 1')
     _CONN = conn
     return conn
 
@@ -251,6 +254,34 @@ def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -
     return f"{platform}:url:{hashlib.sha256(identity.encode()).hexdigest()}"
 
 
+def _delivery_key(work_key: str, output_key: str | None) -> str:
+    identity = json.dumps([work_key, output_key]).encode()
+    return "delivery:" + hashlib.sha256(identity).hexdigest()
+
+
+def _migrate_confirmed_urls(conn: sqlite3.Connection) -> None:
+    # 3.5.0 dropped the query from generic URL keys. Recover only the URL
+    # actually stored on each delivery. Never promote pre-confirmation rows.
+    rows = conn.execute(
+        "SELECT archive_key, platform, source_url, work_key, output_key FROM download_archive "
+        "WHERE work_key IS NOT NULL AND archive_key LIKE 'delivery:%'"
+    ).fetchall()
+    for row in rows:
+        if not row['source_url'] or not row['platform']:
+            continue
+        try:
+            new_key = build_archive_key(row['platform'], row['source_url'])
+        except ValueError:
+            continue  # Leave malformed history readable, without using it to skip work.
+        if new_key == row['work_key'] or not new_key.startswith(f"{row['platform']}:url:"):
+            continue
+        conn.execute(
+            "UPDATE OR IGNORE download_archive SET archive_key = ?, work_key = ?, "
+            "media_id = CASE WHEN media_id = work_key THEN ? ELSE media_id END WHERE archive_key = ?",
+            (_delivery_key(new_key, row['output_key']), new_key, new_key, row['archive_key']),
+        )
+
+
 def is_archived(platform: str, url: str, explicit_id: str | None = None) -> bool:
     keys = {build_archive_key(platform, url, explicit_id), build_archive_key(platform, url, None)}
     placeholders = ",".join("?" for _ in keys)
@@ -286,8 +317,7 @@ def mark_archived(
 ) -> str:
     work_key = build_archive_key(platform, source_url, media_id)
     output_key = output_key or None
-    identity = json.dumps([work_key, output_key]).encode()
-    key = "delivery:" + hashlib.sha256(identity).hexdigest()
+    key = _delivery_key(work_key, output_key)
     now = time.time()
     with _DB_LOCK:
         conn = _get_conn()
