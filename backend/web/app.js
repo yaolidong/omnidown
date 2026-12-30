@@ -206,7 +206,11 @@
     } catch (_) {}
   }
 
-  async function saveQueue(changed) {
+  function isCompletedHistory(item) {
+    return item._completed && !item._progress?.active;
+  }
+
+  async function saveQueue(changed, { historyOnly = false } = {}) {
     try {
       const removed = new Set();
       const additions = [];
@@ -232,7 +236,8 @@
 
       const commit = () => {
         // Updates can only replace existing rows. A missing row was deleted elsewhere.
-        const latest = storedQueue().filter(it => !removed.has(it.task_id));
+        const latest = storedQueue().filter(it => !removed.has(it.task_id) ||
+          (historyOnly && !isCompletedHistory(it)));
         const rows = new Map(additions.map(it => [it.task_id, it]));
         for (const it of latest) rows.set(it.task_id, changes.get(it.task_id) || it);
         let history = 0;
@@ -478,9 +483,14 @@
           body: JSON.stringify({ platform, source_url, title, author, output_key: outputKey }),
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        item.already_downloaded = true;
       }
       if (item._dlTargetUrl !== url || !item._handedOff) return;
+      if (outputKey) {
+        item.already_downloaded = true;
+        if (Array.isArray(item.archived_outputs) && !item.archived_outputs.includes(outputKey)) {
+          item.archived_outputs.push(outputKey);
+        }
+      }
       item._confirmationVersion = 1;
       item._savedOutputs = outputs;
       item._completed = Boolean(outputKey);
@@ -1710,8 +1720,8 @@
       state.items.filter(it => it._progress?.paused).forEach(resumeDownload);
     });
     $("btn-clear-history").addEventListener("click", () => {
-      state.items = state.items.filter((it) => !it._completed || it._progress?.active);
-      saveQueue();
+      state.items = state.items.filter(it => !isCompletedHistory(it));
+      saveQueue(null, { historyOnly: true });
       renderQueue();
       toast("已清空已完成记录", "info");
     });

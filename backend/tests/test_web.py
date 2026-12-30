@@ -208,6 +208,72 @@ def test_completed_task_can_request_different_output(web, change):
     expect(page.locator('#btn-download-all')).to_be_enabled()
 
 
+def confirm_source_with_h264_available(web):
+    page, config, _ = web
+
+    def jobs(path, route):
+        if path.endswith('/jobs'):
+            route.fulfill(json={'job_id': 'second'})
+        elif path.endswith('/jobs/second'):
+            route.fulfill(json={'status': 'completed', 'download_url': '/api/v1/stream?token=encoded'})
+        else:
+            return False
+        return True
+
+    config['handler'] = jobs
+    config['items'][0].update(archived_outputs=[])
+    extract(page)
+    with page.expect_download():
+        page.locator('#btn-download-all').click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_be_visible()
+
+
+def test_confirmed_outputs_survive_h264_round_trip(web):
+    page, _, _ = web
+    confirm_source_with_h264_available(web)
+    toggle = page.locator('label[for="toggle-h264"]')
+    toggle.click()
+    with page.expect_download():
+        page.locator('#btn-download-all').click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_be_visible()
+    toggle.click()
+    batch = page.locator('#btn-download-all')
+    before_reload = batch.is_disabled()
+    page.reload()
+    assert (before_reload, batch.is_disabled()) == (True, True)
+
+
+@pytest.mark.parametrize('explicit_remove', [False, True], ids=['clear-history', 'remove-card'])
+def test_stale_tab_removal_during_active_download(web, explicit_remove):
+    page, _, _ = web
+    confirm_source_with_h264_available(web)
+    other = page.context.new_page()
+    other.goto(page.url)
+    expect(other.locator('.task-card.is-done')).to_be_visible()
+    pending = []
+    page.route('**/api/v1/jobs/second', pending.append)
+    page.locator('label[for="toggle-h264"]').click()
+    with page.expect_request('**/api/v1/jobs/second'):
+        page.locator('#btn-download-all').click()
+    page.wait_for_function("JSON.parse(localStorage.omnidown_queue_v3)[0]._jobId === 'second'")
+    other.locator('[data-action="remove"]' if explicit_remove else '#btn-clear-history').click()
+    rows = other.evaluate("navigator.locks.request('omnidown_queue_v3', "
+                          "() => JSON.parse(localStorage.omnidown_queue_v3))")
+    pending.pop().fallback()
+    if explicit_remove:
+        assert rows == []
+    else:
+        assert len(rows) == 1 and rows[0]['_progress']['active']
+    expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
+    other.reload()
+    if explicit_remove:
+        expect(other.locator('.task-card')).to_have_count(0)
+    else:
+        expect(other.locator('[data-action="confirm-save"]')).to_be_visible()
+
+
 def test_browser_archive_key_round_trip(web, tmp_path, monkeypatch):
     from app import storage
 
