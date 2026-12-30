@@ -94,6 +94,7 @@ class ExtractedMedia(BaseModel):
     gif_convert_url: str | None = None
     zip_download_url: str | None = None
     already_downloaded: bool = False
+    archived_outputs: list[str] = Field(default_factory=list)
     extractor_engine: str
     created_at: str
     raw_metadata: dict[str, Any] = Field(default_factory=dict)

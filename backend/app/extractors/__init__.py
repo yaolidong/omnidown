@@ -8,7 +8,7 @@ from app.extractors.weibo import extract_weibo
 from app.extractors.xiaohongshu import extract_xiaohongshu
 from app.models import ExtractedMedia, PlatformType
 from app.proxy import _extract_token_from_url
-from app.storage import is_archived
+from app.storage import archived_outputs, is_archived
 
 
 async def dispatch_extract(
@@ -30,8 +30,9 @@ async def dispatch_extract(
     else:
         media = await extract_with_ytdlp(url, platform="universal", cookies=cookies)
 
-    # Ensure already_downloaded flag and gif_convert_url are populated consistently across all extractors
-    media.already_downloaded = media.already_downloaded or is_archived(platform, url)
+    # Use the same source that /archive/mark receives, including resolved fallback links.
+    media.archived_outputs = archived_outputs(media.platform, media.source_url)
+    media.already_downloaded = media.already_downloaded or bool(media.archived_outputs) or is_archived(platform, url)
     if media.gif_convert_url is None and media.media_kind == "video" and media.variants:
         first_vtok = next(
             (_extract_token_from_url(v.download_url) for v in media.variants if not v.is_audio_only),

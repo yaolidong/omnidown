@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from app.binaries import get_data_dir
+from app.sanitizer import detect_platform
 
 _DB_LOCK = threading.Lock()
 _CONN: sqlite3.Connection | None = None
@@ -210,7 +211,6 @@ _ID_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("xiaohongshu", re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{16,32})")),
     ("kuaishou", re.compile(r"/(?:short-video|photo)/([A-Za-z0-9_-]{8,32})")),
     ("weibo", re.compile(r"(?:1034:[0-9a-fA-F]{16,40}|/(?:detail|status)/(\d{12,22}))")),
-    ("bilibili", re.compile(r"/(BV[0-9A-Za-z]{10})")),
 ]
 
 
@@ -225,25 +225,28 @@ def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -
             part = int(raw) if re.fullmatch(r"[0-9]{1,8}", raw) else 1
             # Keep old, unsuffixed first-page records readable.
             return f"bilibili:{bv[1]}" + (f":p{part}" if part > 1 else "")
-    if explicit_id and explicit_id.strip():
-        return f"{platform}:{explicit_id.strip()}"
+    site = detect_platform(url)
+    media_id = (explicit_id or "").strip()
+    if media_id and site == platform and site != "universal":
+        return f"{platform}:{media_id}"
 
+    # A path such as /status/42 is meaningful only on its own platform.
     for tag, pat in _ID_PATTERNS:
-        m = pat.search(url)
-        if m:
-            matched = m.group(1) if m.lastindex else m.group(0)
-            return f"{tag}:{matched}"
+        if tag == site and (match := pat.search(parsed.path)):
+            return f"{tag}:{match[1] if match.lastindex else match[0]}"
 
-    if "youtube.com" in host and qs.get("v"):
+    if (host == "youtube.com" or host.endswith(".youtube.com")) and qs.get("v"):
         return f"youtube:{qs['v'][0]}"
     if host == "youtu.be" and parsed.path.strip("/"):
         return f"youtube:{parsed.path.strip('/')}"
-    if "weibo.com" in host and qs.get("fid"):
+    if site == "weibo" and qs.get("fid"):
         return f"weibo:{qs['fid'][0]}"
 
-    canonical = f"{host}{parsed.path}".rstrip("/").lower()
-    digest = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
-    return f"{platform}:{digest}"
+    # Unknown sites can route by case, port, repeated query fields or fragment.
+    # A false miss costs a repeat download. A false hit silently skips a work.
+    identity = json.dumps([parsed.scheme, parsed.netloc.lower(), parsed.path,
+                           parsed.params, parsed.query, parsed.fragment, media_id])
+    return f"{platform}:url:{hashlib.sha256(identity.encode()).hexdigest()}"
 
 
 def is_archived(platform: str, url: str, explicit_id: str | None = None) -> bool:
@@ -256,6 +259,18 @@ def is_archived(platform: str, url: str, explicit_id: str | None = None) -> bool
             tuple(keys),
         ).fetchone()
         return row is not None
+
+
+def archived_outputs(platform: str, url: str) -> list[str]:
+    """Return confirmed delivery specs only. A legacy work flag cannot prove the format."""
+    key = build_archive_key(platform, url)
+    with _DB_LOCK:
+        rows = _get_conn().execute(
+            "SELECT output_key FROM download_archive "
+            "WHERE work_key = ? AND output_key IS NOT NULL ORDER BY created_at DESC LIMIT 100",
+            (key,),
+        ).fetchall()
+    return [row[0] for row in rows]
 
 
 def mark_archived(

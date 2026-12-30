@@ -3,7 +3,7 @@ import sqlite3
 
 import pytest
 
-from app import storage
+from app import extractors, storage
 from app.extractors import twitter_x as vx, universal_ytdlp as yt
 from app.models import ArchiveMarkRequest
 
@@ -53,6 +53,54 @@ def test_output_records_are_idempotent_per_work():
     assert {r['output_key'] for r in storage.list_archived()} == {'mp4', 'audio'}
     assert storage.count_archived() == storage.clear_archive() == 2
     assert not storage.is_archived('universal', PAGE)
+
+
+@pytest.mark.parametrize('first, second', [
+    ('/watch?id=101', '/watch?id=102'),
+    ('/Show/A', '/Show/a'),
+    ('/watch#/clip/1', '/watch#/clip/2'),
+    ('/status/123?episode=1', '/status/123?episode=2'),
+    ('/watch?url=/video/123456789012345&n=1', '/watch?url=/video/123456789012345&n=2'),
+])
+def test_distinct_generic_sources_do_not_share_a_delivery(first, second):
+    origin = 'https://media.example'
+    storage.mark_archived(platform='universal', source_url=origin + first, output_key='mp4')
+    storage.reset_db_connection_for_tests()
+    assert storage.is_archived('universal', origin + first)
+    assert not storage.is_archived('universal', origin + second)
+    assert not storage.is_archived('universal', 'https://media.example:8443' + first)
+
+
+def test_universal_ids_are_local_to_a_site_and_do_not_expose_queries():
+    first = 'https://one.example/watch?user_data=private'
+    second = 'https://two.example/watch?user_data=private'
+    storage.mark_archived(platform='universal', media_id='123', source_url=first)
+    assert storage.is_archived('universal', first, '123')
+    assert not storage.is_archived('universal', second, '123')
+    assert 'private' not in storage.build_archive_key('universal', first)
+
+
+def test_output_evidence_returned_on_extract_is_scoped_to_source(monkeypatch):
+    url = 'https://media.example/watch?id=101'
+    spec = '[["media:main",["mp4","720p","source"]]]'
+    storage.mark_archived(platform='universal', source_url=url, output_key=spec)
+    storage.mark_archived(platform='universal', source_url=url)
+    storage.mark_archived(platform='universal', source_url=url + '0', output_key='unrelated')
+    monkeypatch.setattr(yt, 'validate_public_url', lambda url: None)
+    monkeypatch.setattr(yt, 'register_proxy_token', lambda *a, **kw: 'test_token')
+    monkeypatch.setattr(yt, '_extract_sync', lambda *args: {
+        'id': '101', 'title': 'sample', 'url': 'https://cdn.example/video.mp4', 'height': 720,
+    })
+
+    def extract(source):
+        return asyncio.run(extractors.dispatch_extract(source, 'universal')).model_dump()
+
+    item = extract(url)
+    assert item['already_downloaded']
+    assert item.get('archived_outputs') == [spec]
+    assert extract(url + '1').get('archived_outputs') == []
+    storage.clear_archive()
+    assert extract(url).get('archived_outputs') == []
 
 
 def tweet(items, url=POST):
