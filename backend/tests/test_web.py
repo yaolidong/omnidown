@@ -350,14 +350,53 @@ def test_browser_archive_key_round_trip(web, tmp_path, monkeypatch):
         storage.reset_db_connection_for_tests()
 
 
+@pytest.mark.parametrize('action', ['remove', 'clear-history'])
+def test_queue_deletion_is_visible_only_after_commit(web, action):
+    page, _, _ = web
+    if action == 'remove':
+        extract(page)
+    else:
+        confirm_source_with_h264_available(web)
+    other = page.context.new_page()
+    other.goto(page.url)
+    # Another writer owns the real Web Lock. A disappearing card must be safe
+    # to refresh immediately, including when a different control repaints it.
+    other.evaluate('''() => new Promise(ready => {
+        navigator.locks.request('omnidown_queue_v3', () => new Promise(release => {
+            window.releaseQueue = release;
+            ready();
+        }));
+    })''')
+    try:
+        page.bring_to_front()
+        page.locator('[data-action="remove"]' if action == 'remove' else '#btn-clear-history').click()
+        page.wait_for_function('''async () => (await navigator.locks.query()).pending
+            .some(lock => lock.name === 'omnidown_queue_v3')''')
+        assert page.evaluate('JSON.parse(localStorage.omnidown_queue_v3).length') == 1
+        assert page.locator('.task-card').count() == 1
+    finally:
+        other.evaluate('window.releaseQueue()')
+    expect(page.locator('.task-card')).to_have_count(0)
+    assert page.evaluate('JSON.parse(localStorage.omnidown_queue_v3)') == []
+    page.reload()
+    expect(page.locator('.task-card')).to_have_count(0)
+
+
 def test_stale_tab_cannot_restore_deleted_task(web):
     page, _, _ = web
     extract(page)
     other = page.context.new_page()
     other.goto(page.url)
+    expect(other.locator('.task-card')).to_have_count(1)
+    page.bring_to_front()
     page.locator('[data-action="remove"]').click()
     expect(page.locator('.task-card')).to_have_count(0)
+    assert page.evaluate('JSON.parse(localStorage.omnidown_queue_v3)') == []
+    other.bring_to_front()
     other.locator('[data-action="select-format"]').select_option('1')
+    assert other.evaluate("navigator.locks.request('omnidown_queue_v3', "
+                          "() => JSON.parse(localStorage.omnidown_queue_v3))") == []
+    page.bring_to_front()
     page.reload()
     expect(page.locator('.task-card')).to_have_count(0, timeout=700)
 

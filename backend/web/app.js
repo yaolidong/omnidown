@@ -210,31 +210,29 @@
     return item._completed && !item._progress?.active;
   }
 
-  async function saveQueue(changed, { historyOnly = false } = {}) {
+  async function saveQueue(changed, { remove = [], historyOnly = false } = {}) {
     try {
-      const removed = new Set();
+      const removed = new Set(remove.map(it => it.task_id));
       const additions = [];
       const changes = new Map();
       if (changed) {
         changes.set(changed.task_id, structuredClone(queueRecord(changed)));
-      } else {
-        const current = state.items.filter(it => !it._skeleton);
-        const ids = new Set(current.map(it => it.task_id));
-        for (const id of knownTasks) {
-          if (!ids.has(id)) {
-            removed.add(id);
-            knownTasks.delete(id);
-          }
-        }
-        for (const it of current) {
-          if (knownTasks.has(it.task_id)) continue;
+      } else if (!removed.size) {
+        for (const it of state.items) {
+          if (it._skeleton || knownTasks.has(it.task_id)) continue;
           additions.push(structuredClone(queueRecord(it)));
           knownTasks.add(it.task_id);
         }
       }
-      if (!removed.size && !additions.length && !changes.size) return;
+      if (!removed.size && !additions.length && !changes.size) return true;
 
       const commit = () => {
+        // Do not clear a task resumed while this tab waited for the lock.
+        if (historyOnly) {
+          for (const it of state.items) {
+            if (!isCompletedHistory(it)) removed.delete(it.task_id);
+          }
+        }
         // Updates can only replace existing rows. A missing row was deleted elsewhere.
         const latest = storedQueue().filter(it => !removed.has(it.task_id) ||
           (historyOnly && !isCompletedHistory(it)));
@@ -243,12 +241,19 @@
         let history = 0;
         const persist = [...rows.values()].filter(it => !it._completed || ++history <= 80);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(persist.map(queueRecord)));
+        // A disappearing card must already be absent on immediate reload.
+        if (removed.size) {
+          state.items = state.items.filter(it => !removed.has(it.task_id));
+          for (const id of removed) knownTasks.delete(id);
+        }
       };
       if (navigator.locks) await navigator.locks.request(STORAGE_KEY, commit);
       else commit();
+      return true;
     } catch (_) {
-      if (!state.storageWarning) toast("本地存储空间不足，部分进度可能无法恢复", "error");
+      if (!state.storageWarning) toast("本地队列写入失败，部分进度可能无法恢复", "error");
       state.storageWarning = true;
+      return false;
     }
   }
 
@@ -494,7 +499,7 @@
       item._handedOff = false;
       const status = outputKey ? "已保存" : "此文件已保存，作品待完成";
       item._progress = { active: false, pct: 100, label: `${status} · ${item._dlFilename}` };
-      saveQueue(item);
+      await saveQueue(item);
       renderQueue();
     } catch (_) {
       button.disabled = false;
@@ -670,7 +675,7 @@
     enqueueDownload(item, item._dlTargetUrl, item._dlFilename || formatFilename(item), item._dlOpts || {});
   }
 
-  async function cancelDownload(item) {
+  async function cancelDownload(item, { remove = false } = {}) {
     const qIdx = dlWaitQueue.findIndex((q) => q.item.task_id === item.task_id);
     if (qIdx >= 0) dlWaitQueue.splice(qIdx, 1);
     const ctrl = dlControllers.get(item.task_id);
@@ -679,9 +684,10 @@
     transfers.discard(item);
     item._progress = null;
     item._failed = item._refreshRequested = false;
-    saveQueue(item);
+    // Removing a card is a single write, without an intermediate cancelled row.
+    const saved = remove ? await saveQueue(null, { remove: [item] }) : await saveQueue(item);
     renderQueue();
-    return true;
+    return saved;
   }
 
   function directBrowserDownload(url, filename) {
@@ -764,7 +770,7 @@
         state.items.unshift(media);
       }
 
-      saveQueue();
+      await saveQueue();
       renderQueue();
 
       if (addedItems.length > 0) {
@@ -831,7 +837,7 @@
       }
       media._serverArchive = true;
       state.items.unshift(media);
-      saveQueue();
+      await saveQueue();
       renderQueue();
       toast(`UGE 嗅探成功，捕获到 ${(media.variants || []).length} 条媒体流`, "success");
     } catch (err) {
@@ -997,9 +1003,8 @@
             <button type="button" class="variant-btn" data-action="uge-retry">尝试 UGE 深度嗅探提取</button>
           </div>
         `;
-        card.querySelector('[data-action="remove"]').addEventListener("click", () => {
-          state.items = state.items.filter((x) => x.task_id !== item.task_id);
-          saveQueue();
+        card.querySelector('[data-action="remove"]').addEventListener("click", async () => {
+          await saveQueue(null, { remove: [item] });
           renderQueue();
         });
         card.querySelector('[data-action="uge-retry"]').addEventListener("click", () => {
@@ -1229,12 +1234,8 @@
         ${galleryHtml}
       `;
 
-      card.querySelector('[data-action="remove"]').addEventListener("click", async () => {
-        if (!await cancelDownload(item)) return;
-        state.items = state.items.filter((x) => x.task_id !== item.task_id);
-        saveQueue();
-        renderQueue();
-      });
+      card.querySelector('[data-action="remove"]').addEventListener("click", () =>
+        cancelDownload(item, { remove: true }));
 
       const formatSelect = card.querySelector('[data-action="select-format"]');
       if (formatSelect) {
@@ -1716,9 +1717,9 @@
     $("btn-resume-all").addEventListener("click", () => {
       state.items.filter(it => it._progress?.paused).forEach(resumeDownload);
     });
-    $("btn-clear-history").addEventListener("click", () => {
-      state.items = state.items.filter(it => !isCompletedHistory(it));
-      saveQueue(null, { historyOnly: true });
+    $("btn-clear-history").addEventListener("click", async () => {
+      const remove = state.items.filter(isCompletedHistory);
+      if (!remove.length || !await saveQueue(null, { remove, historyOnly: true })) return;
       renderQueue();
       toast("已清空已完成记录", "info");
     });
