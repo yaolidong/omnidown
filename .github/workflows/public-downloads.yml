@@ -1,0 +1,36 @@
+name: Public download checks
+
+# External sample availability varies by region. These checks report their own
+# result independently from packaging, never upload media, and use no secrets.
+on:
+  workflow_dispatch:
+  push:
+    branches: [benchmark-video-downloader-improvements]
+    paths:
+      - backend/tests/live_downloads.py
+      - .github/workflows/public-downloads.yml
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.playwright-browsers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Prepare media tools and browser
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          python -m pip install -r backend/requirements.txt
+          python -m playwright install chromium
+      - name: Check all six public sources
+        working-directory: backend
+        run: python -m pytest -v --tb=line --show-capture=no -rA tests/live_downloads.py

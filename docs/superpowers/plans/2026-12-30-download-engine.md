@@ -11,6 +11,8 @@
 
 兼容旧记录，保持地址防护，凭据与签名材料不进版本库。检查点为 3.4.1 与 3.5.0，独立开发分支验证。
 
+勾选项记录 3.4.1 与 3.5.0 的原始实施结果，分别对应开发构建 52711929296 与 52724905768。后续审查发现的边界问题在 [3.5.1 修复清单](2026-12-30-stability-351.md) 跟踪。
+
 ## Review Focus
 
 - 403、Range 探测与不完整图集必须留在未完成列表。
@@ -22,13 +24,13 @@
 ### Task 1: 3.4.1 稳定性修复
 
 - [x] 在 backend/tests/test_stability.py 覆盖归档、HLS、分 P、DASH、轮询，运行 python -m pytest tests/test_stability.py，确认旧逻辑失败。
-- [ ] 修改 backend/app/{proxy,storage,security,accelerator}.py、extractors/universal_ytdlp.py，使用 POST /api/v1/archive/mark 确认交付。验证错误或部分传输不改变账本。
-- [ ] 为 backend/web 和 client_flutter/lib 添加手动、批量及清理测试，修复选择与归档，运行浏览器和 Flutter 测试。
-- [ ] 接入 Compose 变量、正式签名、独立发布，更新文档与版本。执行 pytest、Web 测试并提交 3.4.1，验证云端测试和产物。
+- [x] 修改 backend/app/{proxy,storage,security,accelerator}.py、extractors/universal_ytdlp.py，使用 POST /api/v1/archive/mark 确认交付。验证错误或部分传输不改变账本。
+- [x] 为 backend/web 和 client_flutter/lib 添加手动、批量及清理测试，修复选择与归档，运行浏览器和 Flutter 测试。
+- [x] 接入 Compose 变量、正式签名、独立发布，更新文档与版本。执行 pytest、Web 测试并提交 3.4.1，验证云端测试和产物。
 
 ### Task 2: 3.5 下载引擎升级
 
-- [ ] 在 backend/tests/test_engine.py 与各客户端测试中复现中断、错误响应、认证、临时文件变化及丢失场景。确认失败。
-- [ ] 实现 SQLite 任务恢复、取消和完整性检查，完善分片处理与错误分类。验证 python -m pytest。
-- [ ] 实现 Web 与 Flutter 恢复、校验和重试，Android 后台生命周期与导出结果，补齐组件诊断和按站授权。验证浏览器与 Flutter 测试。
-- [ ] 提交 3.5.0，运行云端构建，复核固定签名、回归和发布边界。
+- [x] 在 backend/tests/test_engine.py 与各客户端测试中复现中断、错误响应、认证、临时文件变化及丢失场景。确认失败。
+- [x] 实现 SQLite 任务恢复、取消和完整性检查，完善分片处理与错误分类。验证 python -m pytest。
+- [x] 实现 Web 与 Flutter 恢复、校验和重试，Android 后台生命周期与导出结果，补齐组件诊断和按站授权。验证浏览器与 Flutter 测试。
+- [x] 提交 3.5.0，运行云端构建，复核固定签名、回归和发布边界。
