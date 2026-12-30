@@ -186,14 +186,14 @@
       let delay = 0;
       if (!item._jobId) {
         item._requestId ||= id();
-        save();
+        save(item);
         const response = await request("/api/v1/jobs", {
           method: "POST", signal, headers: {"Content-Type": "application/json"},
           body: JSON.stringify({...payload, request_id: item._requestId}),
         });
         item._jobId = (await response.json()).job_id;
         if (!item._jobId) throw error("服务未返回任务编号");
-        save();
+        save(item);
       }
       let attempts = 0;
       for (;;) {
@@ -271,7 +271,7 @@
       item._validator = validator;
       item._chunks ||= [];
       item._cacheKey ||= id();
-      save();
+      save(item);
       const reader = response.body.getReader();
       const since = performance.now();
       let received = 0;
@@ -286,7 +286,7 @@
           const sha256 = await digest(data);
           await cache(item._cacheKey, "write", {data, offset, validator, total, sha256});
           offset += data.size;
-          save();
+          save(item);
         } catch (_) {
           // The current download remains usable without persistent storage.
           item._cacheUnavailable = true;
@@ -343,7 +343,7 @@
       if (items.length !== 1) throw error("重新解析失败，请检查原链接与登录状态");
       remap(item, items[0]);
       item._refreshRequested = false;
-      save();
+      save(item);
       render();
     }
 

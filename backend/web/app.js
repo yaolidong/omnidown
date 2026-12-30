@@ -1,4 +1,4 @@
-/* OmniDown v3.5.0 Web / PWA Client */
+/* OmniDown v3.5.1 Web / PWA Client */
 (() => {
   "use strict";
 
@@ -158,51 +158,89 @@
     }
   }
 
+  // Track membership separately so a late progress callback can never insert a row.
+  const knownTasks = new Set();
+  function storedQueue() {
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("omnidown_queue_v2") ||
+      localStorage.getItem("omnidown_queue_v1");
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list.filter(it => it?.task_id && !it._skeleton) : [];
+  }
+
+  function queueRecord(item) {
+    const copy = { ...item };
+    delete copy._chunks;
+    delete copy.raw_metadata;
+    delete copy.direct_headers;
+    delete copy._receivedBytes;
+    delete copy._totalBytes;
+    return copy;
+  }
+
   function loadQueue() {
     try {
-      const raw =
-        localStorage.getItem(STORAGE_KEY) ||
-        localStorage.getItem("omnidown_queue_v2") ||
-        localStorage.getItem("omnidown_queue_v1");
-      if (!raw) return;
-      const list = JSON.parse(raw);
-      if (Array.isArray(list)) {
-        state.items = list
-          .filter((it) => it && !it._skeleton)
-          .map((it) => {
-            delete it._chunks;
-            if (it._confirmationVersion !== 1) {
-              if (it._completed) it._progress = null;
-              it._completed = false;
-              it.already_downloaded = false;
-              delete it._savedOutputs;
-            }
-            it._receivedBytes = 0;
-            if (it._progress?.active) {
-              it._progress = it._dlTargetUrl ? { ...it._progress, queued: false, paused: true,
-                label: it._jobId ? "可继续查询原转码任务" : "下载中断，继续时将核对缓存" } : null;
-            }
-            return it;
-          });
+      state.items = storedQueue();
+      for (const it of state.items) {
+        knownTasks.add(it.task_id);
+        delete it._chunks;
+        if (it._confirmationVersion !== 1) {
+          if (it._completed) it._progress = null;
+          it._completed = false;
+          if (!it._serverArchive) {
+            it.already_downloaded = false;
+            delete it.archived_outputs;
+          }
+          delete it._savedOutputs;
+        }
+        const job = it._dlOpts?.jobPayload;
+        if (job?.subtitle_token && !MODE_EXT_MAP[job.mode]?.endsWith(".mp4")) {
+          job.subtitle_token = null;
+          it._dlJobSig = JSON.stringify(job);
+        }
+        it._receivedBytes = 0;
+        if (it._progress?.active) {
+          it._progress = it._dlTargetUrl ? { ...it._progress, queued: false, paused: true,
+            label: it._jobId ? "可继续查询原转码任务" : "下载中断，继续时将核对缓存" } : null;
+        }
       }
     } catch (_) {}
   }
 
-  function saveQueue() {
+  async function saveQueue(changed) {
     try {
-      let history = 0;
-      const persist = state.items
-        .filter((it) => !it._skeleton && (!it._completed || ++history <= 80))
-        .map((it) => {
-          const copy = { ...it };
-          delete copy._chunks;
-          delete copy.raw_metadata;
-          delete copy.direct_headers;
-          delete copy._receivedBytes;
-          delete copy._totalBytes;
-          return copy;
-        });
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
+      const removed = new Set();
+      const additions = [];
+      const changes = new Map();
+      if (changed) {
+        changes.set(changed.task_id, structuredClone(queueRecord(changed)));
+      } else {
+        const current = state.items.filter(it => !it._skeleton);
+        const ids = new Set(current.map(it => it.task_id));
+        for (const id of knownTasks) {
+          if (!ids.has(id)) {
+            removed.add(id);
+            knownTasks.delete(id);
+          }
+        }
+        for (const it of current) {
+          if (knownTasks.has(it.task_id)) continue;
+          additions.push(structuredClone(queueRecord(it)));
+          knownTasks.add(it.task_id);
+        }
+      }
+      if (!removed.size && !additions.length && !changes.size) return;
+
+      const commit = () => {
+        // Updates can only replace existing rows. A missing row was deleted elsewhere.
+        const latest = storedQueue().filter(it => !removed.has(it.task_id));
+        const rows = new Map(additions.map(it => [it.task_id, it]));
+        for (const it of latest) rows.set(it.task_id, changes.get(it.task_id) || it);
+        let history = 0;
+        const persist = [...rows.values()].filter(it => !it._completed || ++history <= 80);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(persist.map(queueRecord)));
+      };
+      if (navigator.locks) await navigator.locks.request(STORAGE_KEY, commit);
+      else commit();
     } catch (_) {
       if (!state.storageWarning) toast("本地存储空间不足，部分进度可能无法恢复", "error");
       state.storageWarning = true;
@@ -370,11 +408,20 @@
   }
 
   function pickDefaultDownload(item) {
-    if (item._skeleton || item._error || item._completed || item._handedOff || item._failed ||
-        item._progress?.active || (item.already_downloaded && item._selectedChoiceIdx == null)) return null;
+    if (item._skeleton || item._error || item._handedOff || item._failed || item._progress?.active) return null;
     const { choices, activeIdx } = downloadChoices(item);
     const target = choices[activeIdx];
     if (!target) return null;
+    if (item._completed || (item._selectedChoiceIdx == null && !item._playlistSelected)) {
+      const { outputKey } = confirmedOutputs({ ...item, _dlTargetUrl: target.url,
+        _dlOpts: { isVideo: target.isVideo, forceH264: state.forceH264 } });
+      if (item._completed && outputKey && outputKey === JSON.stringify(item._savedOutputs)) return null;
+      if (Array.isArray(item.archived_outputs)) {
+        if (outputKey && item.archived_outputs.includes(outputKey)) return null;
+      } else if (!item._completed && item.already_downloaded && item.archived_outputs === undefined) {
+        return null;
+      }
+    }
     return { ...target, name: formatFilename(item, target.ext, target.q), filesize: target.size };
   }
 
@@ -384,7 +431,7 @@
     item._jobId = item._requestId = null;
     item._handedOff = true;
     item._progress = { active: false, pct: 100, label: `已交给浏览器 · ${filename}` };
-    saveQueue();
+    saveQueue(item);
     renderQueue();
   }
 
@@ -440,7 +487,7 @@
       item._handedOff = false;
       const status = outputKey ? "已保存" : "此文件已保存，作品待完成";
       item._progress = { active: false, pct: 100, label: `${status} · ${item._dlFilename}` };
-      saveQueue();
+      saveQueue(item);
       renderQueue();
     } catch (_) {
       button.disabled = false;
@@ -517,7 +564,7 @@
       if (!dlWaitQueue.some((q) => q.item.task_id === item.task_id)) {
         dlWaitQueue.push({ item, rawUrl, filename, opts });
       }
-      saveQueue();
+      saveQueue(item);
       renderQueue();
       return;
     }
@@ -559,7 +606,7 @@
       item._failed = false;
       item._progress = {active: true, paused: true, pct: item._progress?.pct || 0,
         label: `取消未确认（${err.message}），请重试取消或继续查询`};
-      saveQueue();
+      saveQueue(item);
       renderQueue();
       return false;
     } finally {
@@ -572,7 +619,7 @@
     const controller = new AbortController();
     dlControllers.set(item.task_id, controller);
     item._progress = {active: true, pct: item._progress?.pct || 0, label: "正在核对文件与进度…"};
-    saveQueue();
+    saveQueue(item);
     renderQueue();
     try {
       await transfers.run(item, controller.signal);
@@ -589,7 +636,7 @@
         item._progress = {active: false, pct: 0, label: `下载失败 · ${err.message}`};
         toast(item._progress.label, "error");
       }
-      saveQueue();
+      saveQueue(item);
       renderQueue();
     } finally {
       dlControllers.delete(item.task_id);
@@ -603,7 +650,7 @@
     if (qIdx >= 0) {
       dlWaitQueue.splice(qIdx, 1);
       item._progress = { active: true, paused: true, pct: 0, label: "已暂停排队" };
-      saveQueue();
+      saveQueue(item);
       renderQueue();
       return;
     }
@@ -625,7 +672,7 @@
     transfers.discard(item);
     item._progress = null;
     item._failed = item._refreshRequested = false;
-    saveQueue();
+    saveQueue(item);
     renderQueue();
     return true;
   }
@@ -658,7 +705,7 @@
     if (label) label.textContent = item._progress.label;
   }
 
-  async function runExtract(rawText) {
+  async function runExtract(rawText, reselected = new Set()) {
     const text = (rawText || "").trim();
     if (!text) {
       toast("请先粘贴视频链接或分享口令", "error");
@@ -705,6 +752,8 @@
       }
 
       for (const media of addedItems) {
+        media._serverArchive = true;
+        media._playlistSelected = reselected.has(media.source_url);
         state.items.unshift(media);
       }
 
@@ -773,6 +822,7 @@
       if (!resp.ok) {
         throw new Error(media.detail || `HTTP ${resp.status}`);
       }
+      media._serverArchive = true;
       state.items.unshift(media);
       saveQueue();
       renderQueue();
@@ -847,6 +897,7 @@
         const idx = Number(chk.getAttribute("data-pl-idx"));
         if (state.playlistEntries[idx]) {
           state.playlistEntries[idx].selected = chk.checked;
+          state.playlistEntries[idx].explicit = chk.checked;
           renderPlaylistModalEntries();
         }
       });
@@ -987,8 +1038,8 @@
         );
       }
 
-      const primaryVideoVar = (item.variants || []).find((v) => !v.is_audio_only);
-      const primaryToken = primaryVideoVar ? extractTokenFromUrl(primaryVideoVar.download_url) : null;
+      const primaryVideoVar = choices[activeIdx]?.isVideo ? choices[activeIdx] : null;
+      const primaryToken = primaryVideoVar ? extractTokenFromUrl(primaryVideoVar.url) : null;
 
       const moreMenuItems = [];
       if (primaryToken) {
@@ -1186,7 +1237,7 @@
             item._completed = false;
             item._progress = null;
           }
-          saveQueue();
+          saveQueue(item);
           renderQueue();
         });
       }
@@ -1238,13 +1289,20 @@
         });
       });
 
+      const studioMode = card.querySelector(".studio-mode");
+      const studioSub = card.querySelector(".studio-sub");
+      studioMode?.addEventListener("change", () => {
+        if (!studioSub) return;
+        studioSub.disabled = !MODE_EXT_MAP[studioMode.value]?.endsWith(".mp4");
+        if (studioSub.disabled) studioSub.value = "";
+      });
       const runStudioBtn = card.querySelector('[data-action="run-studio"]');
       if (runStudioBtn && primaryToken) {
         runStudioBtn.addEventListener("click", () => {
           const stVal = (card.querySelector(".studio-start")?.value || "").trim();
           const edVal = (card.querySelector(".studio-end")?.value || "").trim();
           const modeVal = card.querySelector(".studio-mode")?.value || "h264_mp4";
-          const subTok = card.querySelector(".studio-sub")?.value || "";
+          const subTok = MODE_EXT_MAP[modeVal]?.endsWith(".mp4") ? studioSub?.value : null;
           const rmSb = Boolean(card.querySelector(".studio-sb")?.checked);
 
           const parseTimeSec = (t) => {
@@ -1280,7 +1338,7 @@
             sponsor_segments: rmSb ? item.sponsor_segments || [] : [],
             use_aria2: true,
           };
-          enqueueDownload(item, primaryVideoVar.download_url, fname, {
+          enqueueDownload(item, primaryVideoVar.url, fname, {
             isVideo: !["mp3", "m4a", "flac", "wav", "opus", "gif"].includes(modeVal),
             jobPayload,
           });
@@ -1333,7 +1391,7 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.5.0)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.5.1)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>
@@ -1701,6 +1759,7 @@
     $("toggle-h264").addEventListener("change", (e) => {
       state.forceH264 = Boolean(e.target.checked);
       savePrefs();
+      renderQueue();
       toast(
         state.forceH264
           ? "已开启强制 H.264 兼容编码（下载非 H.264 视频时自动转换）"
@@ -1801,19 +1860,20 @@
     // Playlist / Profile modal interactions
     $("btn-pl-all").addEventListener("click", () => {
       state.playlistEntries.forEach((e) => {
-        e.selected = true;
+        e.selected = e.explicit = true;
       });
       renderPlaylistModalEntries();
     });
     $("btn-pl-invert").addEventListener("click", () => {
       state.playlistEntries.forEach((e) => {
-        e.selected = !e.selected;
+        e.selected = e.explicit = !e.selected;
       });
       renderPlaylistModalEntries();
     });
     $("btn-pl-skip-done").addEventListener("click", () => {
       state.playlistEntries.forEach((e) => {
         e.selected = !e.already_downloaded;
+        e.explicit = false;
       });
       renderPlaylistModalEntries();
       toast("已自动跳过历史已下载作品", "info");
@@ -1822,7 +1882,8 @@
       const urls = state.playlistEntries.filter((e) => e.selected).map((e) => e.url);
       $("modal-playlist").hidden = true;
       if (urls.length > 0) {
-        runExtract(urls.join("\n"));
+        const reselected = new Set(state.playlistEntries.filter(e => e.selected && e.explicit).map(e => e.url));
+        runExtract(urls.join("\n"), reselected);
       }
     });
 

@@ -86,7 +86,8 @@ def origin(monkeypatch):
 
 @pytest.fixture
 def web(browser, origin):
-    page = browser.new_page(service_workers="block", viewport={"width": 390, "height": 844})
+    context = browser.new_context(service_workers="block", viewport={"width": 390, "height": 844})
+    page = context.new_page()
     page.set_default_timeout(3000)
     calls, errors = [], []
     config = {"items": [sample()], "stream": 200}
@@ -111,12 +112,12 @@ def web(browser, origin):
             return route.fulfill(path=file)
         return route.fulfill(status=404)
 
-    page.route("**/*", serve)
+    page.context.route("**/*", serve)
     try:
         page.goto(origin[0] + "/")
         yield page, config, calls
     finally:
-        page.close()
+        page.context.close()
     assert not errors
 
 
@@ -124,6 +125,193 @@ def extract(page):
     page.locator("#url-input").fill("https://example.org/watch")
     page.locator("#btn-extract").click()
     expect(page.locator(".task-card .is-primary").first).to_be_visible(timeout=2500)
+
+
+SOURCE_KEY = '[["media:main",["mp4","1080p","source"]]]'
+
+
+def test_two_tabs_keep_additions_progress_and_deletion(web):
+    page, config, _ = web
+    other = page.context.new_page()
+    other.goto(page.url)
+    extract(page)
+    config['items'] = [dict(sample(), task_id='t2', title='Second')]
+    extract(other)
+    page.reload()
+    expect(page.locator('.task-card')).to_have_count(2, timeout=900)
+    other.reload()
+    other.locator('[data-task-id="t1"] .card-more-menu summary').click()
+    other.locator('[data-task-id="t1"] [data-action="toggle-studio"]').click()
+    with page.expect_download():
+        page.locator('[data-task-id="t1"] .is-primary').click()
+    expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
+    other.locator('[data-task-id="t2"] [data-action="select-format"]').select_option('1')
+    other.reload()
+    expect(other.locator('[data-task-id="t1"] [data-action="confirm-save"]')).to_be_visible(timeout=900)
+    other.locator('[data-task-id="t1"] [data-action="remove"]').click()
+    expect(other.locator('.task-card')).to_have_count(1)
+    page.locator('[data-task-id="t2"] .is-primary').click()
+    expect(page.locator('[data-task-id="t2"] [data-action="confirm-save"]')).to_be_visible()
+    page.reload()
+    expect(page.locator('[data-task-id="t1"]')).to_have_count(0)
+    expect(page.locator('[data-task-id="t2"] [data-action="confirm-save"]')).to_be_visible()
+
+
+@pytest.mark.parametrize('outputs', [None, [SOURCE_KEY]])
+def test_archive_survives_reload_and_manual_choice(web, outputs):
+    page, config, _ = web
+    item = config['items'][0]
+    item.update(already_downloaded=True)
+    if outputs is not None:
+        item.update(archived_outputs=outputs)
+    extract(page)
+    for _ in range(2):
+        expect(page.locator('#btn-download-all')).to_be_disabled(timeout=700)
+        expect(page.locator('.archive-pill')).to_be_visible()
+        page.reload()
+    page.locator('[data-action="select-format"]').select_option('1')
+    page.locator('[data-action="select-format"]').select_option('0')
+    expect(page.locator('#btn-download-all')).to_be_enabled()
+
+
+@pytest.mark.parametrize('change', ['audio', 'quality', 'force', 'empty'])
+def test_archive_requires_exact_current_output(web, change):
+    page, config, _ = web
+    item = config['items'][0]
+    item.update(already_downloaded=True, archived_outputs=[] if change == 'empty' else [SOURCE_KEY])
+    if change == 'quality':
+        item['variants'].pop(0)
+    extract(page)
+    if change == 'audio':
+        page.locator('[data-preset="audio"]').click()
+    if change == 'force':
+        page.locator('label[for="toggle-h264"]').click()
+    expect(page.locator('#btn-download-all')).to_be_enabled(timeout=700)
+    page.reload()
+    expect(page.locator('#btn-download-all')).to_be_enabled()
+
+
+@pytest.mark.parametrize('change', ['audio', 'force'])
+def test_completed_task_can_request_different_output(web, change):
+    page, _, _ = web
+    extract(page)
+    with page.expect_download():
+        page.locator('#btn-download-all').click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('.task-card.is-done')).to_have_count(1)
+    if change == 'audio':
+        page.locator('[data-preset="audio"]').click()
+    else:
+        page.locator('label[for="toggle-h264"]').click()
+    expect(page.locator('#btn-download-all')).to_be_enabled(timeout=700)
+    page.reload()
+    expect(page.locator('#btn-download-all')).to_be_enabled()
+
+
+def test_browser_archive_key_round_trip(web, tmp_path, monkeypatch):
+    from app import storage
+
+    monkeypatch.setenv('OMNIDOWN_DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(storage, '_CONN', None)
+    page, config, _ = web
+    item = config['items'][0]
+
+    def serve(path, route):
+        if path.endswith('/mark'):
+            storage.mark_archived(**route.request.post_data_json)
+            route.fulfill(json={'ok': True})
+            return True
+
+    config['handler'] = serve
+    try:
+        extract(page)
+        with page.expect_download():
+            page.locator('#btn-download-all').click()
+        page.locator('[data-action="confirm-save"]').click()
+        expect(page.locator('.task-card.is-done')).to_have_count(1)
+        keys = storage.archived_outputs(item['platform'], item['source_url'])
+        assert keys == [SOURCE_KEY]
+        item.update(archived_outputs=keys, already_downloaded=True, task_id='fresh')
+        page.locator('#btn-clear-history').click()
+        extract(page)
+        expect(page.locator('#btn-download-all')).to_be_disabled()
+        page.reload()
+        expect(page.locator('#btn-download-all')).to_be_disabled(timeout=800)
+    finally:
+        storage.reset_db_connection_for_tests()
+
+
+def test_stale_tab_cannot_restore_deleted_task(web):
+    page, _, _ = web
+    extract(page)
+    other = page.context.new_page()
+    other.goto(page.url)
+    page.locator('[data-action="remove"]').click()
+    expect(page.locator('.task-card')).to_have_count(0)
+    other.locator('[data-action="select-format"]').select_option('1')
+    page.reload()
+    expect(page.locator('.task-card')).to_have_count(0, timeout=700)
+
+
+def test_playlist_reselect_overrides_exact_archive(web):
+    page, config, _ = web
+    item = config['items'][0]
+    item.update(already_downloaded=True, archived_outputs=[SOURCE_KEY])
+
+    def serve(path, route):
+        if path.endswith('/inspect'):
+            route.fulfill(json={'is_playlist': True, 'entries': [dict(
+                index=1, title='Test', url=item['source_url'], already_downloaded=True)]})
+            return True
+
+    config['handler'] = serve
+    page.locator('#url-input').fill(item['source_url'])
+    page.locator('#btn-playlist').click()
+    page.locator('#btn-pl-skip-done').click()
+    page.locator('[data-pl-idx="0"]').check()
+    page.locator('#btn-pl-confirm').click()
+    expect(page.locator('.task-card')).to_have_count(1)
+    expect(page.locator('#btn-download-all')).to_be_enabled(timeout=800)
+    with page.expect_download():
+        page.locator('#btn-download-all').click()
+
+
+@pytest.mark.parametrize('mode', ['mux_mp4', 'gif', 'mp3'])
+def test_studio_selected_clip_and_subtitles(web, mode):
+    page, config, _ = web
+    config['items'][0]['subtitles'] = [dict(token='sub', label='English', lang='en', download_url='/api/v1/subtitle?token=sub')]
+    extract(page)
+    page.locator('[data-action="select-format"]').select_option('1')
+    page.locator('.card-more-menu summary').click()
+    page.locator('[data-action="toggle-studio"]').click()
+    page.locator('.studio-start').fill('00:02')
+    page.locator('.studio-end').fill('00:07')
+    sub = page.locator('.studio-sub')
+    sub.select_option('sub')
+    page.locator('.studio-mode').select_option(mode)
+    if mode != 'mux_mp4':
+        expect(sub).to_be_disabled(timeout=700)
+        expect(sub).to_have_value('')
+        sub.evaluate("s => s.value = 'sub'")
+    with page.expect_request('**/api/v1/jobs') as request:
+        page.locator('[data-action="run-studio"]').click()
+    job = request.value.post_data_json
+    assert (job['token'], job['start_time'], job['end_time']) == ('720p', '00:02', '00:07')
+    assert job['subtitle_token'] == ('sub' if mode == 'mux_mp4' else None)
+
+
+def test_resume_legacy_audio_job_drops_subtitle(web):
+    page, _, _ = web
+    item = sample()
+    payload = dict(mode='mp3', token='720p', subtitle_token='obsolete', start_time='00:02')
+    item.update(_dlTargetUrl=item['variants'][1]['download_url'], _dlFilename='song.mp3',
+                _dlOpts={'jobPayload': payload}, _progress={'active': True})
+    restore_task(page, item)
+    with page.expect_request('**/api/v1/jobs') as request:
+        page.locator('[data-action="resume"]').click()
+    body = request.value.post_data_json
+    assert body['token'] == '720p' and body['start_time'] == '00:02'
+    assert body.get('subtitle_token') is None
 
 
 def test_manual_and_batch_use_the_same_choice(web):
