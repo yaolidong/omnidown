@@ -134,24 +134,37 @@ def test_two_tabs_keep_additions_progress_and_deletion(web):
     page, config, _ = web
     other = page.context.new_page()
     other.goto(page.url)
+    # Both tabs stay open. Only the foreground tab receives animation frames
+    # reliably on headless Linux, and the queue lock can outlive a DOM update.
+    page.bring_to_front()
     extract(page)
     config['items'] = [dict(sample(), task_id='t2', title='Second')]
+    other.bring_to_front()
     extract(other)
+    other.wait_for_function('JSON.parse(localStorage.omnidown_queue_v3 || "[]").length === 2')
+    page.bring_to_front()
     page.reload()
     expect(page.locator('.task-card')).to_have_count(2, timeout=900)
+    other.bring_to_front()
     other.reload()
     other.locator('[data-task-id="t1"] .card-more-menu summary').click()
     other.locator('[data-task-id="t1"] [data-action="toggle-studio"]').click()
+    page.bring_to_front()
     with page.expect_download():
         page.locator('[data-task-id="t1"] .is-primary').click()
     expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
+    other.bring_to_front()
     other.locator('[data-task-id="t2"] [data-action="select-format"]').select_option('1')
+    other.evaluate("navigator.locks.request('omnidown_queue_v3', () => true)")
     other.reload()
     expect(other.locator('[data-task-id="t1"] [data-action="confirm-save"]')).to_be_visible(timeout=900)
     other.locator('[data-task-id="t1"] [data-action="remove"]').click()
     expect(other.locator('.task-card')).to_have_count(1)
-    page.locator('[data-task-id="t2"] .is-primary').click()
+    page.bring_to_front()
+    with page.expect_download():
+        page.locator('[data-task-id="t2"] .is-primary').click()
     expect(page.locator('[data-task-id="t2"] [data-action="confirm-save"]')).to_be_visible()
+    page.evaluate("navigator.locks.request('omnidown_queue_v3', () => true)")
     page.reload()
     expect(page.locator('[data-task-id="t1"]')).to_have_count(0)
     expect(page.locator('[data-task-id="t2"] [data-action="confirm-save"]')).to_be_visible()
