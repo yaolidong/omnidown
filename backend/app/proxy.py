@@ -37,6 +37,7 @@ from app.binaries import resolve_ffmpeg, resolve_ffprobe
 from app.media_validation import (
     MediaError,
     classify_processing_error,
+    gallery_decodes,
     run_with_progress,
     verify_media_output,
 )
@@ -50,6 +51,7 @@ from app.models import (
 )
 from app.sanitizer import build_safe_async_client, sanitize_filename, validate_public_url
 from app.sponsorblock import compute_keep_intervals
+from app.subtitles import retime_srt
 from app.storage import (
     active_workspace,
     load_job,
@@ -1251,19 +1253,15 @@ async def _process_job(
         else:
             # Video MP4 modes: h264_mp4 | mux_mp4 | mute_mp4
             job.media_type = "video/mp4"
-            sub_srt_path: str | None = None
+            srt_content = ""
             sub_lang = "und"
             if req.subtitle_token:
                 sub_entry = store.get(req.subtitle_token)
                 if not sub_entry:
                     raise MediaError("expired", "字幕链接已失效，请重新解析")
-                if sub_entry:
-                    job.stage = "下载并转换内封软字幕…"
-                    srt_content = await _fetch_subtitle_srt_text(sub_entry)
-                    if srt_content.strip():
-                        sub_srt_path = os.path.join(tmp_dir, "embed_sub.srt")
-                        Path(sub_srt_path).write_text(srt_content, encoding="utf-8")
-                        sub_lang = (sub_entry.subtitle_lang or "chi")[:3]
+                job.stage = "下载并转换内封软字幕…"
+                srt_content = await _fetch_subtitle_srt_text(sub_entry)
+                sub_lang = (sub_entry.subtitle_lang or "chi")[:3]
 
             vcodec, has_audio = await _probe_streams_info(input_target, entry.headers)
             mute_video = mode == "mute_mp4"
@@ -1319,9 +1317,15 @@ async def _process_job(
                 has_audio = True
 
             sub_input_idx: int | None = None
-            if sub_srt_path:
-                cmd += seek_flags
-                cmd += ["-i", sub_srt_path]
+            if req.subtitle_token:
+                if keep_intervals or start_sec is not None or end_sec is not None:
+                    intervals = keep_intervals or [(start_sec or 0.0, end_sec)]
+                    srt_content = retime_srt(srt_content, intervals)
+                if not srt_content.strip():
+                    raise MediaError("invalid_media", "所选片段没有可内封的字幕")
+                sub_srt_path = Path(tmp_dir) / "embed_sub.srt"
+                sub_srt_path.write_text(srt_content, encoding="utf-8")
+                cmd += ["-f", "srt", "-i", str(sub_srt_path)]
                 sub_input_idx = next_input_idx
                 next_input_idx += 1
 
@@ -1428,6 +1432,8 @@ def _job_ext_for_mode(mode: str) -> str:
 
 @router.post("/jobs", response_model=TranscodeJobStatus)
 async def create_transcode_job(req: TranscodeJobCreateRequest) -> TranscodeJobStatus:
+    if req.subtitle_token and not req.mode.endswith("_mp4"):
+        raise HTTPException(400, "仅 MP4 输出支持内封字幕")
     request_id = req.request_id or uuid.uuid4().hex
     fingerprint = hashlib.sha256(req.model_dump_json().encode()).hexdigest()
     if req.request_id:
@@ -1577,6 +1583,7 @@ async def download_gallery_zip(
         raise HTTPException(status_code=400, detail="This task has no gallery images to archive")
 
     sem = asyncio.Semaphore(5)
+    decoders = asyncio.Semaphore(2)
 
     expired_status = 0
     received = 0
@@ -1606,7 +1613,9 @@ async def download_gallery_zip(
                         received += 1
                         ext = _gallery_ext(r.headers.get("content-type", ""), r.content, live)
                         if ext:
-                            return r.content, ext
+                            async with decoders:
+                                if await asyncio.to_thread(gallery_decodes, r.content, ext):
+                                    return r.content, ext
                 except (httpx.HTTPError, ValueError):
                     return None
         return None

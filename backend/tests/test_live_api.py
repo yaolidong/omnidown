@@ -118,9 +118,12 @@ def test_zip_packager_builds_valid_archive():
     )
     register_task_media(media)
 
+    from PIL import Image
+    image = io.BytesIO()
+    Image.new('RGB', (16, 16)).save(image, 'JPEG')
     fake_resp = httpx.Response(
         200,
-        content=b"\xff\xd8\xff\xe0FAKEJPEG",
+        content=image.getvalue(),
         headers={"content-type": "image/jpeg"},
     )
 

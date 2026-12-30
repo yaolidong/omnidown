@@ -10,15 +10,38 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app import accelerator, proxy, storage
 from app.models import ExtractedMedia, GalleryImage, TranscodeJobCreateRequest
 from app.sanitizer import build_safe_async_client
+from app.binaries import resolve_ffmpeg
+from app.subtitles import retime_srt
+
+
+def test_retime_srt_boundaries():
+    text = ('1\r\n00:00:00,100 --> 00:00:01,000\r\nleft\r\n\r\n'
+            '2\n00:00:01,500 --> 00:00:04,500\nline\ntwo\n\n'
+            '3\n00:00:02,000 --> 00:00:03,000\nad\n\n'
+            '4\n00:00:04,000 --> 00:00:04,000\nzero\n')
+    assert retime_srt(text, [(1, 2), (3, 4)]) == (
+        '1\n00:00:00,500 --> 00:00:01,000\nline\ntwo\n\n'
+        '2\n00:00:01,000 --> 00:00:02,000\nline\ntwo\n')
+    assert retime_srt(text, [(5, 6)]) == ''
 
 BASE = 'https://93.184.216.34'
 OTHER = 'https://93.184.216.35'
-JPEG = b'\xff\xd8\xff\xe0JFIF'
-MP4 = b'\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42'
+
+
+def image_bytes(fmt):
+    buf = io.BytesIO()
+    Image.new('RGB', (32, 32), 'red').save(buf, fmt)
+    return buf.getvalue()
+
+
+JPEG = image_bytes('JPEG')
+BAD_JPEG = b'\xff\xd8\xff\xe0JFIF'
+BAD_MP4 = b'\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42'
 app = FastAPI()
 app.include_router(proxy.router)
 client = TestClient(app)
@@ -56,13 +79,51 @@ def gallery(monkeypatch, image, live=None):
 
 
 @pytest.mark.parametrize('mime,body', [('application/json', b'{}'), ('image/jpeg', b'<html>'),
-    ('application/octet-stream', b'denied'), ('Application/Problem+JSON', JPEG), ('image/png', MP4)])
+    ('application/octet-stream', b'denied'), ('Application/Problem+JSON', JPEG), ('image/png', BAD_MP4),
+    ('image/jpeg', BAD_JPEG), ('image/jpeg', b'\xff\xd8\xff\xe0FAKEJPEG'),
+    ('image/png', image_bytes('PNG')[:-20]),
+    ('image/jpeg', JPEG[:-10]), ('image/webp', image_bytes('WEBP')[:-6])])
 def test_zip_rejects_invalid_media(monkeypatch, mime, body):
     r = gallery(monkeypatch, httpx.Response(200, content=body, headers={'content-type': mime}))
     assert r.status_code == 502 and '0/1' in r.json()['detail']
 
 
-def test_zip_live_signature(monkeypatch):
+@pytest.mark.parametrize('fmt', ['PNG', 'GIF', 'WEBP'])
+def test_zip_images(monkeypatch, fmt):
+    data = image_bytes(fmt)
+    r = gallery(monkeypatch, httpx.Response(200, content=data))
+    assert r.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        assert z.read('01_image.' + fmt.lower()) == data
+
+
+@pytest.mark.parametrize('mode', ['gif', 'mp3', 'wav', 'flac', 'opus', 'm4a'])
+def test_reject_non_mp4_subtitle(monkeypatch, mode):
+    worker = AsyncMock()
+    monkeypatch.setattr(proxy, '_run_async_ffmpeg_job', worker)
+    request_id = 'a' * 32
+    r = client.post('/api/v1/jobs', json=dict(request_id=request_id, mode=mode,
+        token=proxy.register_proxy_token(BASE), subtitle_token=proxy.register_proxy_token(OTHER)))
+    assert r.status_code == 400 and '字幕' in r.json()['detail']
+    assert proxy.store.get_job(request_id) is None
+    worker.assert_not_called()
+
+
+def test_zip_webp_without_pillow_plugin(monkeypatch):
+    data = image_bytes('WEBP')
+    monkeypatch.setattr(Image, 'registered_extensions', lambda: {})
+    r = gallery(monkeypatch, httpx.Response(200, content=data))
+    assert r.status_code == 200
+
+
+def test_zip_live_signature(monkeypatch, tmp_path):
+    path = tmp_path / 'live.mp4'
+    subprocess.run([resolve_ffmpeg(), '-v', 'error', '-f', 'lavfi', '-i', 'color=size=32x32:duration=1',
+                    '-movflags', '+faststart', str(path)], check=True)
+    MP4 = path.read_bytes()
+    for bad in (BAD_MP4, MP4[:-100]):
+        r = gallery(monkeypatch, httpx.Response(200, content=JPEG), httpx.Response(200, content=bad))
+        assert r.status_code == 502 and '验证通过 1/2' in r.json()['detail']
     r = gallery(monkeypatch, httpx.Response(200, content=JPEG), httpx.Response(200, content=MP4))
     assert r.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r.content)) as z:

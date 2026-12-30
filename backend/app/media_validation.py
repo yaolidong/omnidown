@@ -2,12 +2,61 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
+from PIL import Image
+
 from app.binaries import resolve_ffmpeg, resolve_ffprobe
+
+
+_IMAGE_FORMATS = {'.jpg': 'JPEG', '.png': 'PNG', '.gif': 'GIF', '.webp': 'WEBP', '.avif': 'AVIF'}
+_MAX_PIXELS = 40_000_000
+
+
+def gallery_decodes(data: bytes, ext: str) -> bool:
+    """Decode before archiving. Run off the event loop, with bounded parallelism."""
+    if len(data) > 128 * 1024 * 1024:
+        return False
+    fmt = _IMAGE_FORMATS.get(ext)
+    if fmt and ext in Image.registered_extensions():
+        try:
+            if fmt == 'PNG':
+                # load() can recover pixels even when the final chunks are missing.
+                with Image.open(io.BytesIO(data), formats=[fmt]) as png:
+                    png.verify()
+            with Image.open(io.BytesIO(data), formats=[fmt]) as image:
+                if image.width * image.height > _MAX_PIXELS:
+                    return False
+                image.load()
+                return True
+        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+            return False
+
+    # Seekable input also handles MP4s with moov at EOF. Require a decoded
+    # frame, exclude cover art, and keep the demuxer off the network.
+    ffmpeg = resolve_ffmpeg()
+    if not ffmpeg:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ('media' + ext)
+            path.write_bytes(data)
+            cmd = [ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-abort_on', 'empty_output',
+                   '-protocol_whitelist', 'file', '-threads', '1', '-max_pixels', str(_MAX_PIXELS)]
+            if ext in ('.mp4', '.heic', '.avif'):
+                cmd += ['-f', 'mov']
+            cmd += ['-i', str(path), '-map', '0:V:0' if ext == '.mp4' else '0:v:0',
+                    '-an', '-sn', '-dn', '-threads', '1', '-f', 'null', '-']
+            return subprocess.run(cmd, timeout=10, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 class MediaError(ValueError):

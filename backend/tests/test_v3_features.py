@@ -288,7 +288,9 @@ def test_clipping_soft_subtitle_mux_mute_and_sponsorblock_cut_jobs(tmp_path: Pat
         subtitle_lang="zho",
     )
     async def _mock_fetch_srt(_entry):
-        return "1\n00:00:00,100 --> 00:00:01,200\n内封软字幕验证\n"
+        return ("1\n00:00:00,100 --> 00:00:01,200\n内封软字幕验证\n\n"
+                "2\n00:00:01,300 --> 00:00:01,700\nad only\n\n"
+                "3\n00:00:02,400 --> 00:00:02,900\nafter\n")
 
     async def _run_jobs() -> tuple[bytes, bytes]:
         transport = httpx.ASGITransport(app=app)
@@ -323,6 +325,7 @@ def test_clipping_soft_subtitle_mux_mute_and_sponsorblock_cut_jobs(tmp_path: Pat
                 json={
                     "token": vtok,
                     "mode": "mute_mp4",
+                    "subtitle_token": stok,
                     "remove_sponsor": True,
                     "sponsor_segments": [{"category": "sponsor", "start_seconds": 1.0, "end_seconds": 2.2}],
                     "use_aria2": False,
@@ -344,7 +347,10 @@ def test_clipping_soft_subtitle_mux_mute_and_sponsorblock_cut_jobs(tmp_path: Pat
     with patch("app.proxy.validate_public_url", side_effect=lambda u, **kw: u), patch(
         "app.proxy._fetch_subtitle_srt_text", new=_mock_fetch_srt
     ):
-        clip_bytes, sb_mute_bytes = asyncio.run(_run_jobs())
+        with patch("app.proxy.resolve_ffprobe", return_value=None), patch(
+            "app.media_validation.resolve_ffprobe", return_value=None
+        ):
+            clip_bytes, sb_mute_bytes = asyncio.run(_run_jobs())
 
     clip_out = tmp_path / "clip_sub.mp4"
     clip_out.write_bytes(clip_bytes)
@@ -377,6 +383,16 @@ def test_clipping_soft_subtitle_mux_mute_and_sponsorblock_cut_jobs(tmp_path: Pat
     assert "audio" not in stream_types2
     dur2 = float(p2["format"]["duration"])
     assert 1.6 <= dur2 <= 2.4
+    assert "subtitle" in stream_types2
+    def subtitles(path):
+        return subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:s:0", "-f", "srt", "-"
+        ], text=True)
+    result = subtitles(sb_out)
+    assert "00:00:01,200 --> 00:00:01,700\nafter" in result
+    assert "ad only" not in result
+    assert "00:00:00,100 --> 00:00:01,000\n内封软字幕验证" in result
+    assert "00:00:00,000 --> 00:00:00,700\n内封软字幕验证" in subtitles(clip_out)
 
 
 def test_concurrent_hls_prefetch_joins_segments_and_blocks_ssrf(tmp_path: Path):
