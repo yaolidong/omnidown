@@ -40,6 +40,27 @@ jobs:
           cd android
           ./gradlew -Ptarget-platform=android-x64 :app:assembleDebugAndroidTest
           ./gradlew --stop
+      - name: Sign both debug packages with one disposable instrumentation certificate
+        working-directory: client_flutter/build/app/outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sdk="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          temp="$(mktemp -d "$RUNNER_TEMP/storage-test.XXXXXXXX")"
+          trap 'rm -f "$temp/debug.p12"; rmdir "$temp"' EXIT
+          export STORAGE_PASS="$(openssl rand -hex 24)"
+          keytool -genkeypair -alias storage-test -keyalg RSA -keysize 2048 -validity 2 \
+            -dname 'CN=OmniDown Instrumentation' -keystore "$temp/debug.p12" -storetype PKCS12 \
+            -storepass:env STORAGE_PASS -keypass:env STORAGE_PASS -noprompt
+          previous=''
+          for apk in flutter-apk/app-debug.apk apk/androidTest/debug/app-debug-androidTest.apk; do
+            "$sdk/apksigner" sign --ks "$temp/debug.p12" --ks-pass env:STORAGE_PASS \
+              --v4-signing-enabled false "$apk"
+            signer="$("$sdk/apksigner" verify --print-certs "$apk" | awk '/certificate SHA-256 digest:/{print $NF}')"
+            [[ -n "$signer" && ( -z "$previous" || "$previous" == "$signer" ) ]]
+            previous="$signer"
+          done
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

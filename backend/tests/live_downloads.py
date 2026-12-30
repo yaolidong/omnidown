@@ -60,9 +60,11 @@ def test_download_and_decode(site, anonymous, tmp_path):
     if len(items) != 1:
         errors = res.json()['errors']
         reason = errors[0]['error'].lower() if errors else ''
+        # Extractors prepend help text mentioning login even for unrelated failures.
+        reason = reason.partition('）：')[-1] if '）：' in reason else reason
         categories = ('private/reserved', '403', '404', '412', '429', '352', 'timeout', 'timed out',
-                      'rate limit', 'initial state', 'restricted', 'not available', 'extractor',
-                      'no downloadable', 'no video formats', 'cookie', 'login', '登录', '验证码')
+                      'rate limit', 'initial state', 'restricted', 'not available', 'unsupported url',
+                      'no downloadable', 'no video formats', 'cookie', 'login', '登录', '验证码', 'extractor')
         category = next((s for s in categories if s in reason), 'unavailable')
         report(f'{site} extraction failed ({category})')
         pytest.fail(f'{site} extraction failed ({category})', pytrace=False)
@@ -71,13 +73,18 @@ def test_download_and_decode(site, anonymous, tmp_path):
     path = video['download_url'] if video else item.get('zip_download_url')
     if not path or not path.startswith(('/api/v1/stream?', '/api/v1/zip?')):
         pytest.fail(f'{site} no video or gallery output', pytrace=False)
-    report(f'{site} extracted')
+    kind = 'video' if video else 'gallery'
+    report(f'{site} extracted {kind}')
     response = anonymous.get(path)
     if response.status_code != 200:
-        report(f'{site} download failed (HTTP {response.status_code})')
-        pytest.fail(f'{site} download failed (HTTP {response.status_code})', pytrace=False)
+        category = f'HTTP {response.status_code}'
+        if response.status_code == 504 and b'FFmpeg processing timed out' in response.content:
+            category += ', FFmpeg timeout'
+        report(f'{site} download failed ({category})')
+        pytest.fail(f'{site} download failed ({category})', pytrace=False)
     data = response.content
     size = len(data)
+    report(f'{site} received {size} bytes, validating {kind}')
     assert size > 0
     if 'content-length' in response.headers:
         assert size == int(response.headers['content-length'])

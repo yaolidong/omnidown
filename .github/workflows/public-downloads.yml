@@ -36,13 +36,34 @@ jobs:
         # A failing or timed-out sample must not hide results from other sites.
         shell: bash
         run: |
+          set -euo pipefail
+          # Keep requests to each site sequential. Give each sample a separate
+          # process so a stalled download cannot swallow its sibling's result.
+          nodes=$(python -m pytest -q --collect-only tests/live_downloads.py | grep '^tests/live_downloads.py::')
+          check_site() {
+            local site=$1 sample node rc found=0 failed=0
+            while read -r node; do
+              sample=${node##*\[}
+              sample=${sample%\]}
+              [[ "$sample" == "$site" || "$sample" == "${site}_"* ]] || continue
+              found=1
+              printf 'Checking %s\n' "$sample"
+              rc=0
+              OMNIDOWN_DATA_DIR="$RUNNER_TEMP/omnidown-$sample" \
+                timeout --kill-after=15s 8m python -m pytest -q --tb=line --show-capture=no -rA "$node" || rc=$?
+              if (( rc != 0 )); then
+                printf '%s exited with status %d\n' "$sample" "$rc" | tee -a "$GITHUB_STEP_SUMMARY"
+                failed=1
+              fi
+            done <<< "$nodes"
+            (( found && !failed ))
+          }
           failed=0
           pids=()
           for site in douyin xiaohongshu kuaishou weibo bilibili twitter_x; do
-            OMNIDOWN_DATA_DIR="$RUNNER_TEMP/omnidown-$site" \
-              timeout --kill-after=15s 10m python -m pytest -q --tb=line --show-capture=no -rA \
-                tests/live_downloads.py -k "$site" &
+            check_site "$site" &
             pids+=("$!")
           done
           for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          cat "$GITHUB_STEP_SUMMARY"
           exit "$failed"
