@@ -179,12 +179,40 @@ def test_archive_survives_reload_and_manual_choice(web, outputs):
         item.update(archived_outputs=outputs)
     extract(page)
     for _ in range(2):
-        expect(page.locator('#btn-download-all')).to_be_disabled(timeout=700)
+        batch = expect(page.locator('#btn-download-all'))
+        if outputs is None:
+            batch.to_be_enabled(timeout=700)
+        else:
+            batch.to_be_disabled(timeout=700)
         expect(page.locator('.archive-pill')).to_be_visible()
         page.reload()
     page.locator('[data-action="select-format"]').select_option('1')
     page.locator('[data-action="select-format"]').select_option('0')
     expect(page.locator('#btn-download-all')).to_be_enabled()
+
+
+@pytest.mark.parametrize('mode', ['mp3', 'h264_mp4'])
+@pytest.mark.parametrize('automatic', [True, False], ids=['auto', 'batch-after-reload'])
+def test_legacy_archive_hint_allows_download(web, mode, automatic):
+    page, config, _ = web
+    config['items'][0].update(already_downloaded=True)
+    if mode == 'mp3':
+        page.locator('[data-preset="audio"]').click()
+    else:
+        page.locator('label[for="toggle-h264"]').click()
+    if automatic:
+        page.locator('label[for="toggle-auto-download"]').click()
+    else:
+        extract(page)
+        page.reload()
+        expect(page.locator('.archive-pill')).to_be_visible()
+        expect(page.locator('#btn-download-all')).to_be_enabled(timeout=700)
+    with page.expect_request('**/api/v1/jobs') as request:
+        if automatic:
+            extract(page)
+        else:
+            page.locator('#btn-download-all').click()
+    assert request.value.post_data_json['mode'] == mode
 
 
 @pytest.mark.parametrize('change', ['audio', 'quality', 'force', 'empty'])
@@ -267,10 +295,12 @@ def test_stale_tab_removal_during_active_download(web, explicit_remove):
     expect(other.locator('.task-card.is-done')).to_be_visible()
     pending = []
     page.route('**/api/v1/jobs/second', pending.append)
+    page.bring_to_front()
     page.locator('label[for="toggle-h264"]').click()
     with page.expect_request('**/api/v1/jobs/second'):
         page.locator('#btn-download-all').click()
     page.wait_for_function("JSON.parse(localStorage.omnidown_queue_v3)[0]._jobId === 'second'")
+    other.bring_to_front()
     other.locator('[data-action="remove"]' if explicit_remove else '#btn-clear-history').click()
     rows = other.evaluate("navigator.locks.request('omnidown_queue_v3', "
                           "() => JSON.parse(localStorage.omnidown_queue_v3))")

@@ -421,11 +421,8 @@
       const { outputKey } = confirmedOutputs({ ...item, _dlTargetUrl: target.url,
         _dlOpts: { isVideo: target.isVideo, forceH264: state.forceH264 } });
       if (item._completed && outputKey && outputKey === JSON.stringify(item._savedOutputs)) return null;
-      if (Array.isArray(item.archived_outputs)) {
-        if (outputKey && item.archived_outputs.includes(outputKey)) return null;
-      } else if (!item._completed && item.already_downloaded && item.archived_outputs === undefined) {
-        return null;
-      }
+      // Legacy already_downloaded is a display hint without an output specification.
+      if (outputKey && Array.isArray(item.archived_outputs) && item.archived_outputs.includes(outputKey)) return null;
     }
     return { ...target, name: formatFilename(item, target.ext, target.q), filesize: target.size };
   }
