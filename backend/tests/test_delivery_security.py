@@ -1,0 +1,60 @@
+import secrets
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import proxy, security
+from app.extractors.uge_sniffer import build_uge_extracted_media
+from app.main import app
+
+client = TestClient(app)
+
+
+@pytest.fixture
+def auth(monkeypatch):
+    key = secrets.token_hex(24)
+    monkeypatch.setenv("OMNIDOWN_API_KEY", key)
+    security.reset_rate_limiter_for_tests()
+    return {"X-OmniDown-Key": key}
+
+
+def test_only_auth_headers_and_single_resource_single_use_tickets(auth):
+    path = "/api/v1/clients/browser-extension.zip"
+    assert client.get(path, params={"api_key": next(iter(auth.values()))}).status_code == 401
+    assert client.post("/api/v1/download-ticket", json={"path": path}).status_code == 401
+    result = client.post("/api/v1/download-ticket", json={"path": path}, headers=auth)
+    assert result.status_code == 200
+    ticket = result.json()["ticket"]
+    params = {"ticket": ticket}
+    assert client.get("/api/v1/archive", params=params).status_code == 401
+    assert client.get(path, params={**params, "filename": "different"}).status_code == 401
+    assert client.get(path, params=params).status_code == 200
+    assert client.get(path, params=params).status_code == 401
+
+
+@pytest.mark.parametrize("path", ["https://example.org/a", "//other/api/v1/stream",
+                        "/api/v1/archive", "/api/v1/stream?api_key=old", "/api/v1/jobs/123"])
+def test_ticket_has_no_general_api_access(auth, path):
+    result = client.post("/api/v1/download-ticket", json={"path": path}, headers=auth)
+    assert result.status_code == 400
+
+
+def test_no_page_credentials_on_cross_origin_uge_download():
+    media = build_uge_extracted_media(
+        page_url="https://93.184.216.34/page", title="Example",
+        streams=[{"url": "https://93.184.216.35/clip.mp4"}],
+        base_headers={"Cookie": "fixture=value", "User-Agent": "browser"},
+    )
+    token = proxy._extract_token_from_url(media.variants[0].download_url)
+    assert "Cookie" not in proxy.store.get(token).headers
+
+
+def test_diagnostics_identify_fake_ip_without_leaking_details():
+    info = client.get("/api/v1/health").json()
+    assert "ffprobe_available" in info and "playwright_browsers_path" not in info
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("198.18.5.7", 443))]):
+        result = client.get("/api/v1/system/diagnostics")
+    assert result.status_code == 200
+    assert result.json()["dns"] == "reserved"
+    assert "198.18." not in result.text and "chromium_available" in result.json()

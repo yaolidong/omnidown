@@ -59,30 +59,12 @@ class _QueueEntry {
   _QueueEntry.media(ExtractedMedia m)
       : media = m,
         error = null,
-        id = m.taskId;
+        id = m.queueId;
 
   _QueueEntry.error(ExtractErrorItem e)
       : media = null,
         error = e,
         id = 'err_${DateTime.now().microsecondsSinceEpoch}';
-}
-
-class _QueuedDownloadTask {
-  final ExtractedMedia item;
-  final String url;
-  final String suffix;
-  final String quality;
-  final bool isVideo;
-  final Map<String, dynamic>? jobPayload;
-
-  const _QueuedDownloadTask({
-    required this.item,
-    required this.url,
-    required this.suffix,
-    required this.quality,
-    required this.isVideo,
-    this.jobPayload,
-  });
 }
 
 class HomePage extends StatefulWidget {
@@ -123,8 +105,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   final List<_QueueEntry> _queue = [];
   final Map<String, DownloadCancelToken> _activeTokens = {};
-  final Map<String, int> _selectedVariantIdx = {};
-  final List<_QueuedDownloadTask> _waitQueue = [];
+  final List<ExtractedMedia> _waitQueue = [];
+  final Map<String, Future<Uint8List>> _previews = {};
+  Future<void> _historyWrites = Future.value();
+  bool _historyWarning = false;
   int _runningDownloads = 0;
 
   String _preset = 'best';
@@ -162,7 +146,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     for (final tok in _activeTokens.values) {
-      tok.cancel();
+      tok.pause();
+    }
+    if (_isAndroid) {
+      _mediaChannel.invokeMethod('cancelDownloadNotification').catchError((_) {});
     }
     _sidecar.dispose();
     _inputFocus.dispose();
@@ -174,6 +161,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkClipboardForLinks();
+    } else {
+      unawaited(_persistHistory());
     }
   }
 
@@ -183,8 +172,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (_isAndroid && savedUrl != null && savedUrl.trim() == 'http://10.0.2.2:8080') {
       savedUrl = '';
     }
-    final savedKey = prefs.getString(_prefApiKey);
-    final savedDir = prefs.getString(_prefSaveDirKey);
+    // A previous release kept secrets in plaintext. Never replay them on upgrade.
+    if (prefs.containsKey(_prefApiKey)) await prefs.remove(_prefApiKey);
+    if (prefs.containsKey(_prefLocalCookiesKey)) await prefs.remove(_prefLocalCookiesKey);
+    if (savedUrl != null && !_validServer(savedUrl)) {
+      savedUrl = '';
+      await prefs.remove(_prefServerKey);
+    }
+    final dir = prefs.getString(_prefSaveDirKey);
+    final savedDir = dir == '' ? null : dir;
     final savedTpl = prefs.getString(_prefTemplateKey);
     final savedOrg = prefs.getBool(_prefOrganizeKey);
     final savedPreset = prefs.getString(_prefPresetKey);
@@ -192,26 +188,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final savedH264 = prefs.getBool(_prefH264Key);
     final savedConc = prefs.getInt(_prefConcurrencyKey);
     final savedHistory = prefs.getString(_prefHistoryKey);
-    final savedCookiesRaw = prefs.getString(_prefLocalCookiesKey);
-
-    final loadedCookies = <String, String>{};
-    if (savedCookiesRaw != null && savedCookiesRaw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(savedCookiesRaw) as Map<String, dynamic>;
-        decoded.forEach((k, v) {
-          final sv = v?.toString().trim() ?? '';
-          if (sv.isNotEmpty) loadedCookies[k] = sv;
-        });
-      } catch (_) {}
-    }
-
     final loadedItems = <_QueueEntry>[];
     if (savedHistory != null && savedHistory.isNotEmpty) {
       try {
         final rawList = jsonDecode(savedHistory) as List<dynamic>;
         for (final entry in rawList) {
           if (entry is Map<String, dynamic>) {
-            loadedItems.add(_QueueEntry.media(ExtractedMedia.fromJson(entry)));
+            try {
+              loadedItems.add(_QueueEntry.media(ExtractedMedia.fromJson(entry)));
+            } on TypeError {
+              // A single incompatible record must not discard later tasks.
+              continue;
+            }
           }
         }
       } catch (_) {}
@@ -225,8 +213,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _api = OmniDownApiService(
           effectiveUrl,
           customSaveDir: savedDir,
-          apiKey: savedKey,
-          localCookies: loadedCookies,
         );
         if (savedTpl != null && savedTpl.trim().isNotEmpty) {
           _namingTemplate = savedTpl.trim();
@@ -245,6 +231,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       });
     }
 
+    if (!mounted) return;
+    if (loadedItems.isNotEmpty) await _persistHistory();
+    if (!mounted) return;
     _setupAndroidShareChannel();
     if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
       _mediaChannel.invokeMethod('requestNotificationPermission').catchError((_) {});
@@ -256,16 +245,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await _checkClipboardForLinks();
   }
 
-  Future<void> _persistHistory() async {
-    try {
+  // Serialize writes so an older progress update cannot overwrite a completion.
+  Future<void> _persistHistory() {
+    return _historyWrites = _historyWrites.then((_) async {
       final prefs = await SharedPreferences.getInstance();
-      final mediaJson = _queue
-          .where((e) => e.media != null)
-          .take(60)
-          .map((e) => e.media!.toJson())
-          .toList();
-      await prefs.setString(_prefHistoryKey, jsonEncode(mediaJson));
-    } catch (_) {}
+      var completed = 0;
+      final rows = <Map<String,dynamic>>[];
+      for (final entry in _queue) {
+        final item = entry.media;
+        if (item == null || (item.canClearHistory && ++completed > 60)) continue;
+        rows.add(item.toJson());
+      }
+      if (!await prefs.setString(_prefHistoryKey, jsonEncode(rows))) {
+        throw const FileSystemException('Cannot persist queue');
+      }
+    }).catchError((Object _) {
+      if (!_historyWarning) _showSnack('无法保存任务记录，退出后可能需要重新解析', isError:true);
+      _historyWarning = true;
+    });
+  }
+
+  bool _validServer(String input) {
+    if (input.trim().isEmpty) return true;
+    final uri = Uri.tryParse(input.trim());
+    return uri != null && ['https','http'].contains(uri.scheme) && uri.host.isNotEmpty &&
+        uri.userInfo.isEmpty && !uri.hasQuery && !uri.hasFragment;
   }
 
   void _setupAndroidShareChannel() {
@@ -360,7 +364,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '服务端 v${info['version'] ?? '3.4.1'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            '服务端 v${info['version'] ?? '3.5.0'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
@@ -374,7 +378,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _savePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefServerKey, _api.baseUrl);
-    await prefs.setString(_prefApiKey, _api.apiKey ?? '');
     await prefs.setString(_prefSaveDirKey, _api.customSaveDir ?? '');
     await prefs.setString(_prefTemplateKey, _namingTemplate);
     await prefs.setBool(_prefOrganizeKey, _organizeByPlatform);
@@ -382,7 +385,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await prefs.setBool(_prefAutoDlKey, _autoDownload);
     await prefs.setBool(_prefH264Key, _forceH264);
     await prefs.setInt(_prefConcurrencyKey, _maxConcurrency);
-    await prefs.setString(_prefLocalCookiesKey, jsonEncode(_api.localCookies));
   }
 
   void _showSnack(String message, {bool isError = false}) {
@@ -606,7 +608,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _downloadDefault(ExtractedMedia item) {
-    final selected = _selectedVariantIdx[item.taskId];
+    final selected = item.selectedIndex;
     final choice = item.selectedOutput(_preset, selected);
     if (selected == null && _preset != 'audio' &&
         item.mediaKind == 'gallery' && item.gallery.isNotEmpty) {
@@ -633,120 +635,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         quality: choice.quality, isVideo: choice.isVideo);
   }
 
-  Future<void> _recordDelivery(ExtractedMedia item) async {
+  Future<void> _recordDelivery(ExtractedMedia item, OmniDownApiService api) async {
     item.alreadyDownloaded = true;
     try {
-      await _api.markArchived(item);
+      await api.markArchived(item);
     } catch (_) {
       _showSnack('文件已保存，去重记录未同步', isError: true);
     }
   }
 
-  Future<void> _saveAllGalleryToAlbum(ExtractedMedia item) async {
-    if (item.gallery.isEmpty || item.isDownloading) return;
-    _runningDownloads += 1;
-    final token = DownloadCancelToken();
-    _activeTokens[item.taskId] = token;
-
-    final targets = <(String url, String suffix, String quality, bool isVid)>[];
-    for (final g in item.gallery) {
-      final idxPad = g.index.toString().padLeft(2, '0');
-      targets.add((g.downloadUrl, '_$idxPad.jpg', 'IMG${g.index}', false));
-      if (g.liveVideoUrl != null && g.liveVideoUrl!.isNotEmpty) {
-        targets.add((g.liveVideoUrl!, '_live_$idxPad.mp4', 'LIVE${g.index}', true));
-      }
-    }
-
-    setState(() {
-      item.isQueued = false;
-      item.isPaused = false;
-      item.isDownloading = true;
-      item.progress = 0.02;
-      item.statusText = '正在批量保存 ${targets.length} 项原图/实况至相册…';
-    });
-    _notifyAndroidProgress(item.title, item.statusText, 2, true);
-
-    var savedCount = 0;
-    String lastSavedPath = '';
-    try {
-      for (var i = 0; i < targets.length; i++) {
-        if (token.isCanceled) throw const DownloadCanceledException();
-        final (u, suf, q, isVid) = targets[i];
-        final relPath = OmniDownApiService.formatRelativePathFromTemplate(
-          template: _namingTemplate,
-          item: item,
-          suffix: suf,
-          quality: q,
-          organizeByPlatform: _organizeByPlatform,
-        );
-        final rawSaved = await _api.downloadToDevice(
-          relativeOrFullUrl: u,
-          relativeTargetPath: relPath,
-          cancelToken: token,
-          forceH264: false,
-          isVideo: isVid,
-          extraHeaders: item.directHeaders,
-          onProgress: (subPct, _) {
-            if (!mounted) return;
-            final overall = ((i + subPct) / targets.length).clamp(0.02, 0.99);
-            setState(() {
-              item.progress = overall;
-              item.statusText =
-                  '正在保存第 ${i + 1} / ${targets.length} 项至系统相册 (${(overall * 100).round()}%)…';
-            });
-          },
-        );
-        lastSavedPath = await _exportAndScanAndroidMedia(rawSaved);
-        savedCount++;
-        final pctInt = ((savedCount / targets.length) * 100).round().clamp(1, 99);
-        _notifyAndroidProgress(
-          item.title,
-          '已入库 $savedCount / ${targets.length} 张至相册',
-          pctInt,
-          true,
-        );
-      }
-
-      await _recordDelivery(item);
-      _notifyAndroidProgress(
-        '图集已存入相册：${item.title}',
-        '共 $savedCount 项原图/实况已写入系统相册',
-        100,
-        false,
-      );
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.isCompleted = true;
-        item.progress = 1.0;
-        item.savedPath = lastSavedPath;
-        item.statusText = '已将 $savedCount 项原图/实况全部存入系统相册';
-      });
-      await _persistHistory();
-      _showSnack('已将 $savedCount 项原图/实况保存至系统相册！');
-    } on DownloadCanceledException {
-      if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
-        _mediaChannel.invokeMethod('cancelDownloadNotification').catchError((_) {});
-      }
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.progress = 0;
-        item.statusText = '已取消批量保存';
-      });
-    } catch (e) {
-      _notifyAndroidProgress('图集保存失败：${item.title}', '$e', 0, false);
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.statusText = '图集保存失败（已存 $savedCount 项）：$e';
-      });
-      _showSnack('图集保存异常: $e', isError: true);
-    } finally {
-      _activeTokens.remove(item.taskId);
-      _runningDownloads = (_runningDownloads - 1).clamp(0, 99);
-      _pumpWaitQueue();
-    }
+  void _saveAllGalleryToAlbum(ExtractedMedia item) {
+    if (item.gallery.isEmpty) return;
+    final first = item.albumOutputs.first;
+    _enqueueDownload(
+      item,
+      first.url,
+      first.suffix,
+      quality: first.quality,
+      isVideo: first.isVideo,
+      album: true,
+    );
   }
 
   void _enqueueDownload(
@@ -756,241 +664,410 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     String quality = 'HD',
     bool isVideo = true,
     Map<String, dynamic>? jobPayload,
+    bool album = false,
   }) {
     if (kIsWeb) {
       _showSnack('Web 版请直接使用内置 Web/PWA 界面下载');
       return;
     }
-    if (item.isDownloading || item.isQueued) return;
-    if (isVideo && _forceH264 && jobPayload == null &&
-        relativeUrl.contains('/api/v1/stream')) {
-      suffix = '.mp4';
-    }
-    item.isCompleted = false;
-    item.activeIsVideo = isVideo;
-    item.activeDownloadUrl = relativeUrl;
-    item.activeSuffix = suffix;
-    item.activeQuality = quality;
-    item.activeJobPayload = jobPayload;
-
-    if (_runningDownloads >= _maxConcurrency) {
-      setState(() {
-        item.isQueued = true;
-        item.isPaused = false;
-        item.statusText = '排队等待中（并发上限 $_maxConcurrency）…';
-      });
-      _waitQueue.removeWhere((q) => q.item.taskId == item.taskId);
-      _waitQueue.add(_QueuedDownloadTask(
-        item: item,
-        url: relativeUrl,
-        suffix: suffix,
-        quality: quality,
-        isVideo: isVideo,
-        jobPayload: jobPayload,
-      ));
+    if (item.hasPendingWork) {
+      _showSnack('请先继续或取消当前任务，再下载其他规格');
       return;
     }
+    final convert =
+        !album &&
+        isVideo &&
+        _forceH264 &&
+        jobPayload == null &&
+        relativeUrl.contains('/api/v1/stream');
+    item
+      ..activeIsVideo = isVideo
+      ..activeDownloadUrl = relativeUrl
+      ..activeSuffix = convert ? '.mp4' : suffix
+      ..activeQuality = quality
+      ..activeJobPayload = jobPayload
+      ..activeService = _api.baseUrl
+      ..activeForceH264 = convert
+      ..activeRelativePath = null
+      ..jobId = null
+      ..requestId = null
+      ..progress = 0
+      ..savingGallery = album
+      ..galleryCursor = 0;
+    _schedule(item);
+  }
 
-    _executeDownload(
-      item,
-      relativeUrl,
-      suffix,
-      quality: quality,
-      isVideo: isVideo,
-      jobPayload: jobPayload,
-    );
+  void _schedule(ExtractedMedia item) {
+    if (item.isQueued || item.isDownloading) return;
+    setState(() {
+      item.isCompleted = item.isPaused = item.isFailed = false;
+      item.isQueued = true;
+      item.statusText = '排队等待中（并发上限 $_maxConcurrency）';
+      _waitQueue.add(item);
+    });
+    unawaited(_persistHistory());
+    _pumpWaitQueue();
   }
 
   void _pumpWaitQueue() {
-    while (_runningDownloads < _maxConcurrency && _waitQueue.isNotEmpty) {
+    while (mounted &&
+        _runningDownloads < _maxConcurrency &&
+        _waitQueue.isNotEmpty) {
       final next = _waitQueue.removeAt(0);
-      if (next.item.isQueued) {
-        _executeDownload(
-          next.item,
-          next.url,
-          next.suffix,
-          quality: next.quality,
-          isVideo: next.isVideo,
-          jobPayload: next.jobPayload,
-        );
-      }
+      if (next.isQueued) unawaited(_executeDownload(next));
     }
   }
 
-  void _notifyAndroidProgress(String title, String status, int pct, bool ongoing) {
+  void _notifyAndroidProgress(ExtractedMedia item, bool ongoing) {
     if (!_isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) return;
-    _mediaChannel.invokeMethod('updateDownloadNotification', {
-      'title': title,
-      'status': status,
-      'progress': pct,
-      'ongoing': ongoing,
-    }).catchError((_) {});
+    _mediaChannel
+        .invokeMethod('updateDownloadNotification', {
+          'taskId': item.queueId,
+          'title': item.title,
+          'status': item.statusText,
+          'progress': (item.progress * 100).round().clamp(0, 100),
+          'ongoing': ongoing,
+        })
+        .catchError((_) {
+          if (ongoing && !_backgroundWarning) {
+            _backgroundWarning = true;
+            _showSnack('系统未允许后台服务，请保持应用在前台', isError: true);
+          }
+        });
   }
 
-  Future<String> _exportAndScanAndroidMedia(String savedPath) async {
-    if (!_isAndroid || Platform.environment.containsKey('FLUTTER_TEST')) {
-      return savedPath;
-    }
+  bool _backgroundWarning = false;
+
+  Future<String> _exportMedia(String path) async {
+    if (!_isAndroid) return path;
     try {
-      final exported = await _mediaChannel.invokeMethod<String>(
+      final saved = await _mediaChannel.invokeMethod<String>(
         'exportToPublicMediaStore',
-        {'path': savedPath},
+        {'path': path},
       );
-      if (exported != null && exported.trim().isNotEmpty) {
-        return exported;
-      }
-    } catch (_) {
-      _mediaChannel
-          .invokeMethod('scanMediaFile', {'path': savedPath})
-          .catchError((_) {});
+      if (saved != null && saved.trim().isNotEmpty) return saved;
+    } on PlatformException {
+      // Keep the private file. Retrying the export does not re-download it.
     }
-    return savedPath;
+    throw const DownloadFailure('导出失败，文件仍在应用内，请检查空间后重试');
   }
 
-  Future<void> _executeDownload(
+  Future<void> _refreshOutput(
+    OmniDownApiService api,
     ExtractedMedia item,
-    String relativeUrl,
-    String suffix, {
-    required String quality,
-    required bool isVideo,
-    Map<String, dynamic>? jobPayload,
-  }) async {
-    _runningDownloads += 1;
-    final token = DownloadCancelToken();
-    _activeTokens[item.taskId] = token;
-
-    final relativePath = OmniDownApiService.formatRelativePathFromTemplate(
-      template: _namingTemplate,
-      item: item,
-      suffix: suffix,
-      quality: quality,
-      organizeByPlatform: _organizeByPlatform,
+    DownloadCancelToken token,
+  ) async {
+    if (item.sourceUrl.isEmpty) throw const DownloadFailure('原始地址缺失，请重新解析');
+    final result = await api.extract(
+      item.sourceUrl,
+      preset: 'manual',
+      forceH264: item.activeForceH264,
     );
+    token.check();
+    final fresh = result.items
+        .where((v) => v.sourceUrl == item.sourceUrl)
+        .singleOrNull;
+    if (fresh == null || !item.refreshOutput(fresh)) {
+      throw const DownloadFailure('无法确认原规格，请取消后重新解析并选择');
+    }
+    await _persistHistory();
+  }
 
+  Future<void> _executeDownload(ExtractedMedia item) async {
+    _runningDownloads++;
+    final api = _api;
+    final token = DownloadCancelToken();
+    _activeTokens[item.queueId] = token;
     setState(() {
       item.isQueued = false;
-      item.isPaused = false;
       item.isDownloading = true;
-      item.statusText = item.progress > 0 ? '断点续传中…' : '连接媒体流…';
+      item.statusText = item.pendingExport != null ? '重新导出中…' : '正在核对任务和文件…';
     });
-    _notifyAndroidProgress(item.title, item.statusText, 2, true);
-
-    var lastNotifMs = 0;
+    _notifyAndroidProgress(item, true);
+    final ticker = Stopwatch()..start();
+    var lastCheckpoint = 0;
+    var lastNotification = 0;
+    final count = item.savingGallery ? item.albumOutputs.length : 1;
     try {
-      final rawSaved = await _api.downloadToDevice(
-        relativeOrFullUrl: relativeUrl,
-        relativeTargetPath: relativePath,
-        cancelToken: token,
-        forceH264: _forceH264,
-        isVideo: isVideo,
-        extraHeaders: item.directHeaders,
-        customJobPayload: jobPayload,
-        onProgress: (p, label) {
-          if (!mounted) return;
-          setState(() {
-            item.progress = p;
-            item.statusText = label;
-          });
-          final nowMs = DateTime.now().millisecondsSinceEpoch;
-          if (nowMs - lastNotifMs > 500) {
-            lastNotifMs = nowMs;
-            _notifyAndroidProgress(
-                item.title, label, (p * 100).round().clamp(1, 99), true);
+      if (item.activeService != null && item.activeService != api.baseUrl) {
+        throw const DownloadFailure('服务地址已改变，请切回原服务继续或取消任务');
+      }
+      if (count == 0 ||
+          item.galleryCursor < 0 ||
+          item.galleryCursor > count ||
+          (item.galleryCursor == count && item.savedPath == null)) {
+        throw const DownloadFailure('无法确认已保存的文件，请重新解析');
+      }
+      for (
+        var i = item.savingGallery ? item.galleryCursor : 0;
+        i < count;
+        i++
+      ) {
+        token.check();
+        if (item.savingGallery) {
+          final target = item.albumOutputs[i];
+          item
+            ..activeDownloadUrl = target.url
+            ..activeSuffix = target.suffix
+            ..activeQuality = target.quality
+            ..activeIsVideo = target.isVideo;
+        }
+        final relative = item.activeRelativePath ??=
+            OmniDownApiService.formatRelativePathFromTemplate(
+              template: _namingTemplate,
+              item: item,
+              suffix: item.activeSuffix!,
+              quality: item.activeQuality ?? 'HD',
+              organizeByPlatform: _organizeByPlatform,
+            );
+        if (item.pendingExport != null &&
+            !await File(item.pendingExport!).exists()) {
+          item.pendingExport = null;
+        }
+        await _persistHistory();
+        for (var refreshes = 0; item.pendingExport == null; refreshes++) {
+          token.check();
+          try {
+            item.pendingExport = await api.downloadToDevice(
+              relativeOrFullUrl: item.activeDownloadUrl!,
+              relativeTargetPath: relative,
+              transferKey: item.transferKey,
+              item: item,
+              onCheckpoint: _persistHistory,
+              cancelToken: token,
+              forceH264: item.activeForceH264,
+              isVideo: item.activeIsVideo,
+              extraHeaders: item.directHeaders,
+              customJobPayload: item.activeJobPayload,
+              onProgress: (progress, label) {
+                if (!mounted || token.isCanceled || token.isPaused) return;
+                setState(() {
+                  item.progress = ((i + progress) / count).clamp(0.0, 0.99);
+                  item.statusText = item.savingGallery
+                      ? '${i + 1}/$count · $label'
+                      : label;
+                });
+                final now = ticker.elapsedMilliseconds;
+                if (now - lastNotification >= 750) {
+                  lastNotification = now;
+                  _notifyAndroidProgress(item, true);
+                }
+                if (now - lastCheckpoint >= 2000) {
+                  lastCheckpoint = now;
+                  unawaited(_persistHistory());
+                }
+              },
+            );
+          } on DownloadFailure catch (e) {
+            if (!e.expired || refreshes > 0) rethrow;
+            token.check();
+            await _refreshOutput(api, item, token);
           }
-        },
-      );
-      final saved = await _exportAndScanAndroidMedia(rawSaved);
-      if (item.isWholeOutput(relativeUrl, customJob: jobPayload != null)) {
-        await _recordDelivery(item);
+        }
+        await _persistHistory();
+        token.check();
+        item.savedPath = (api.customSaveDir?.isNotEmpty ?? false)
+            ? item.pendingExport!
+            : await _exportMedia(item.pendingExport!);
+        item.pendingExport = null;
+        if (item.savingGallery) {
+          item.galleryCursor = i + 1;
+          item.activeRelativePath = null;
+          await _persistHistory();
+        }
       }
-      _notifyAndroidProgress('下载完成：${item.title}', '已写入公共媒体库与系统相册', 100, false);
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.isPaused = false;
-        item.isCompleted = true;
-        item.progress = 1;
-        item.savedPath = saved;
-        item.statusText = _isAndroid ? '已保存至系统公共相册/媒体库：$saved' : '已保存：$saved';
-      });
-      await _persistHistory();
-      _showSnack('下载完成：$saved');
-    } on DownloadPausedException catch (p) {
-      _notifyAndroidProgress('已暂停：${item.title}', '可随时继续断点续传', 0, false);
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.isPaused = true;
-        item.statusText = '已暂停（已落盘 ${(p.bytesSaved / 1024).round()} KB，可随时续传）';
-      });
+      if (token.isCanceled) throw const DownloadCanceledException();
+      final whole =
+          item.savingGallery ||
+          item.isWholeOutput(
+            item.activeDownloadUrl!,
+            customJob: item.activeJobPayload != null,
+          );
+      item
+        ..isCompleted = true
+        ..progress = 1
+        ..jobId = null
+        ..requestId = null
+        ..statusText = item.savingGallery
+            ? '已保存全部 $count 项图片和实况'
+            : '已保存至 ${item.savedPath}';
+      if (whole) await _recordDelivery(item, api);
+    } on DownloadPausedException {
+      item.isPaused = true;
+      item.statusText = '已暂停，继续时将核对文件';
     } on DownloadCanceledException {
-      if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
-        _mediaChannel.invokeMethod('cancelDownloadNotification').catchError((_) {});
-      }
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.isPaused = false;
-        item.progress = 0;
-        item.statusText = '已取消';
-      });
+      await _discard(item, api);
     } catch (e) {
-      _notifyAndroidProgress('下载失败：${item.title}', '$e', 0, false);
-      if (!mounted) return;
-      setState(() {
-        item.isDownloading = false;
-        item.statusText = '下载失败：$e';
-      });
-      _showSnack('下载失败：$e', isError: true);
+      item.isFailed = true;
+      final detail = e is DownloadFailure
+          ? e.message
+          : e is FileSystemException
+          ? '请检查保存目录和磁盘空间'
+          : '请检查网络或重新解析';
+      final prefix = item.savingGallery
+          ? '已保存 ${item.galleryCursor}/$count 项，'
+          : '';
+      item.statusText = '$prefix$detail';
+      _showSnack(item.statusText, isError: true);
     } finally {
-      _activeTokens.remove(item.taskId);
-      _runningDownloads = (_runningDownloads - 1).clamp(0, 99);
+      item.isDownloading = false;
+      _activeTokens.remove(item.queueId);
+      _runningDownloads--;
+      _notifyAndroidProgress(item, false);
+      if (mounted) setState(() {});
+      unawaited(_persistHistory());
       _pumpWaitQueue();
     }
   }
 
   void _pauseItem(ExtractedMedia item) {
     if (item.isQueued) {
-      _waitQueue.removeWhere((q) => q.item.taskId == item.taskId);
+      _waitQueue.remove(item);
       setState(() {
         item.isQueued = false;
         item.isPaused = true;
         item.statusText = '已暂停排队';
       });
-      return;
+      unawaited(_persistHistory());
+    } else {
+      _activeTokens[item.queueId]?.pause();
     }
-    _activeTokens[item.taskId]?.pause();
   }
 
   void _resumeItem(ExtractedMedia item) {
-    if (item.activeDownloadUrl == null) {
-      _downloadDefault(item);
+    if (item.activeDownloadUrl == null || item.activeSuffix == null) {
+      _showSnack('任务信息不完整，请取消后重新解析', isError: true);
       return;
     }
-    _enqueueDownload(
-      item,
-      item.activeDownloadUrl!,
-      item.activeSuffix ?? '.mp4',
-      quality: item.activeQuality ?? 'HD',
-      isVideo: item.activeIsVideo,
-      jobPayload: item.activeJobPayload,
+    _schedule(item);
+  }
+
+  Future<void> _discard(ExtractedMedia item, OmniDownApiService api) async {
+    if (item.activeService == api.baseUrl && item.activeRelativePath != null) {
+      try {
+        await api.cancelTransfer(item, item.transferKey);
+      } catch (_) {
+        _showSnack('本地已取消，请检查服务端任务状态', isError: true);
+      }
+    }
+    item
+      ..isQueued = false
+      ..isFailed = false
+      ..isPaused = false
+      ..jobId = null
+      ..requestId = null
+      ..pendingExport = null
+      ..activeRelativePath = null
+      ..progress = 0
+      ..statusText = '已取消';
+  }
+
+  Future<void> _cancelItem(ExtractedMedia item) async {
+    if (!item.hasPendingWork) return;
+    _waitQueue.remove(item);
+    final token = _activeTokens[item.queueId];
+    if (token != null) {
+      token.cancel();
+      return;
+    }
+    if (item.isDownloading) return;
+    setState(() {
+      item.isDownloading = true;
+      item.isQueued = false;
+    });
+    await _discard(item, _api);
+    item.isDownloading = false;
+    if (mounted) setState(() {});
+    await _persistHistory();
+  }
+
+  Future<void> _openFile(String path) async {
+    try {
+      if (_isAndroid && path.startsWith('content://')) {
+        await _mediaChannel.invokeMethod('openMedia', {'path': path});
+      } else {
+        await OmniDownApiService.openSavedFile(path);
+      }
+    } catch (_) {
+      _showSnack('无法打开文件，请确认文件仍在保存目录中', isError: true);
+    }
+  }
+
+  Widget _preview(
+    ExtractedMedia item,
+    String path,
+    OmniPalette p,
+    IconData icon,
+  ) {
+    final url = _api.resolveUrl(path);
+    Widget fallback() => ColoredBox(
+      color: p.inset,
+      child: Icon(icon, color: p.textMuted, size: 22),
+    );
+    if (_api.isServiceUrl(url) && _api.headersFor(url).isNotEmpty) {
+      if (_previews.length >= 80 && !_previews.containsKey(url)) {
+        _previews.remove(_previews.keys.first);
+      }
+      final bytes = _previews.putIfAbsent(url, () => _api.thumbnail(url));
+      return FutureBuilder<Uint8List>(
+        future: bytes,
+        builder: (_, snapshot) => snapshot.hasData
+            ? Image.memory(
+                snapshot.data!,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => fallback(),
+              )
+            : fallback(),
+      );
+    }
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      headers: {
+        for (final h
+            in (item.directHeaders ?? const <String, String>{}).entries)
+          if (const {
+            'user-agent',
+            'referer',
+            'origin',
+          }.contains(h.key.toLowerCase()))
+            h.key: h.value.split('?').first,
+      },
+      errorBuilder: (_, _, _) => fallback(),
     );
   }
 
-  void _cancelItem(ExtractedMedia item) {
-    _waitQueue.removeWhere((q) => q.item.taskId == item.taskId);
-    final tok = _activeTokens[item.taskId];
-    if (tok != null) {
-      tok.cancel();
-    } else {
-      setState(() {
-        item.isQueued = false;
-        item.isPaused = false;
-        item.isDownloading = false;
-        item.progress = 0;
-        item.statusText = '';
-      });
+  Future<void> _showDiagnostics(BuildContext context) async {
+    String text;
+    try {
+      final info = await _api.diagnostics();
+      final dns = switch (info['dns']) {
+        'ok' => '正常',
+        'reserved' => '解析到保留地址，请检查服务端网络',
+        _ => '无法解析',
+      };
+      text = [
+        'DNS · $dns',
+        for (final name in ['FFmpeg', 'FFprobe', 'aria2', 'Chromium'])
+          '$name · ${info['${name.toLowerCase()}_available'] == true ? '可用' : '未检测到'}',
+      ].join('\n');
+    } catch (_) {
+      text = '无法连接诊断接口，请检查已保存的服务地址、密钥和服务端版本。';
     }
+    if (!context.mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('服务端自检'),
+        content: Text(text),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _openSettingsDialog() async {
@@ -1003,7 +1080,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final xhsCookieCtrl = TextEditingController();
     final ksCookieCtrl = TextEditingController();
     final wbCookieCtrl = TextEditingController();
-    final xCookieCtrl = TextEditingController();
+    final biliCookieCtrl = TextEditingController();
+    var clearCookies = false;
+    serverCtrl.addListener(() {
+      if (serverCtrl.text.trim() != _api.baseUrl && apiKeyCtrl.text == _api.apiKey) {
+        apiKeyCtrl.clear();
+      }
+    });
     var orgPlatform = _organizeByPlatform;
     var conc = _maxConcurrency;
     var updatingKernel = false;
@@ -1018,7 +1101,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } catch (_) {}
 
     int configuredCookieCount() {
-      const keys = ['douyin', 'xiaohongshu', 'kuaishou', 'weibo', 'twitter_x'];
+      const keys = ['douyin', 'xiaohongshu', 'kuaishou', 'weibo', 'universal'];
       var n = 0;
       for (final k in keys) {
         if (cookieStatus[k]?['configured'] == true ||
@@ -1085,7 +1168,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             border: Border.all(color: p.hairline),
                           ),
                           child: Text(
-                            'v3.4.1',
+                            'v3.5.0',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -1120,7 +1203,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             controller: saveDirCtrl,
                             label: '自定义存储路径（可选）',
                             hint: _isAndroid
-                                ? '留空自动写入小米系统相册 Movies / Pictures'
+                                ? '留空自动导出到系统相册，指定目录则只保存到该目录'
                                 : '留空默认保存至系统 Downloads/OmniDown',
                           ),
                           const SizedBox(height: 12),
@@ -1201,8 +1284,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   palette: p,
                                   controller: apiKeyCtrl,
                                   obscureText: true,
-                                  label: '访问密钥 API Key（可选）',
-                                  hint: '本地免密；公网部署填密钥',
+                                  label: '访问密钥（仅本次运行）',
+                                  hint: '更换服务需重新输入',
                                 ),
                               ),
                               if (!_api.isStandaloneMode) ...[
@@ -1242,6 +1325,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 12),
 
+                    if (!_api.isStandaloneMode)
+                      TextButton.icon(onPressed:()=>_showDiagnostics(ctx),
+                        icon:const Icon(Icons.monitor_heart_outlined),label:const Text('检查网络和服务端组件')),
                     // Group 3: Collapsible Platform Cookies Drawer
                     Container(
                       decoration: BoxDecoration(
@@ -1266,7 +1352,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      '平台登录态 Cookie（手机直连生效）',
+                                      '站点 Cookie（仅本次直连）',
                                       style: TextStyle(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w600,
@@ -1310,10 +1396,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
+                                  const Text('手动填写的 Cookie 仅在本次运行时用于对应站点的本机解析，不会上传到服务端。'),
+                                  if (_api.localCookies.isNotEmpty)
+                                    TextButton(onPressed:()=>setSheetState(()=>clearCookies = !clearCookies),
+                                      child:Text(clearCookies ? '保存后清除本机会话 · 撤销' : '清除本机会话 Cookie')),
                                   if (_isDesktop &&
                                       localBrowsers.isNotEmpty) ...[
                                     Text(
-                                      '从本机浏览器一键导入：',
+                                      '从服务所在电脑的浏览器导入到服务端（会保存）',
                                       style: TextStyle(
                                           fontSize: 11.5,
                                           color: p.textSecondary),
@@ -1411,13 +1501,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   const SizedBox(height: 8),
                                   OmniInsetField(
                                     palette: p,
-                                    controller: xCookieCtrl,
+                                    controller: biliCookieCtrl,
                                     obscureText: true,
-                                    label: 'X / Twitter Cookie',
-                                    hint: (cookieStatus['twitter_x']
+                                    label: '哔哩哔哩 Cookie',
+                                    hint: (cookieStatus['universal']
                                                     ?['configured'] ==
                                                 true ||
-                                            (_api.localCookies['twitter_x']
+                                            (_api.localCookies['universal']
                                                     ?.isNotEmpty ??
                                                 false))
                                         ? '已配置（留空保持不变）'
@@ -1442,21 +1532,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                         ),
                         onPressed: () async {
-                          final newUrl = serverCtrl.text.trim();
+                          final newUrl = serverCtrl.text.trim().replaceFirst(RegExp(r'/+$'),'');
+                          if (!_validServer(newUrl)) {
+                            _showSnack('服务地址只能包含 HTTP(S) 地址和路径，不要加入密钥或查询参数',isError:true);
+                            return;
+                          }
                           final newKey = apiKeyCtrl.text.trim().isEmpty
                               ? null
                               : apiKeyCtrl.text.trim();
                           final newDir = saveDirCtrl.text.trim().isEmpty
                               ? null
                               : saveDirCtrl.text.trim();
-                          final updatedCookies =
+                          if (newDir != _api.customSaveDir && _queue.any((e) => e.media?.hasPendingWork == true)) {
+                            _showSnack('请先完成或取消待处理任务，再更改保存目录',isError:true);
+                            return;
+                          }
+                          final updatedCookies = clearCookies ? <String, String>{} :
                               Map<String, String>.from(_api.localCookies);
                           final pairs = <String, String>{
                             'douyin': douyinCookieCtrl.text.trim(),
                             'xiaohongshu': xhsCookieCtrl.text.trim(),
                             'kuaishou': ksCookieCtrl.text.trim(),
                             'weibo': wbCookieCtrl.text.trim(),
-                            'twitter_x': xCookieCtrl.text.trim(),
+                            'universal': biliCookieCtrl.text.trim(),
                           };
                           for (final kv in pairs.entries) {
                             if (kv.value.isNotEmpty) {
@@ -1465,6 +1563,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           }
 
                           setState(() {
+                            _previews.clear();
                             _api = OmniDownApiService(
                               newUrl,
                               customSaveDir: newDir,
@@ -1480,17 +1579,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           await _savePrefs();
                           _pumpWaitQueue();
 
-                          if (!_api.isStandaloneMode) {
-                            try {
-                              for (final kv in pairs.entries) {
-                                if (kv.value.isNotEmpty) {
-                                  await _api.saveCookie(kv.key, kv.value);
-                                }
-                              }
-                            } catch (e) {
-                              _showSnack('已保存手机本地 Cookie（远端同步跳过: $e）');
-                            }
-                          }
                           if (ctx.mounted) Navigator.pop(ctx);
                           await _refreshHealth();
                         },
@@ -2448,7 +2536,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         borderRadius: BorderRadius.circular(12),
                         onTap: () {
                           setState(() {
-                            _selectedVariantIdx[item.taskId] = c.index;
+                            item.selectedIndex = c.index;
                           });
                           Navigator.pop(ctx);
                           _enqueueDownload(
@@ -2722,7 +2810,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     final choices = item.outputChoices;
     final activeChoice = item.selectedOutput(
-        _preset, _selectedVariantIdx[item.taskId]);
+        _preset, item.selectedIndex);
 
     final canGif = item.gifConvertUrl != null &&
         (item.variants.any((v) => v.isGifSource) ||
@@ -2759,16 +2847,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     fit: StackFit.expand,
                     children: [
                       item.coverUrl != null
-                          ? Image.network(
-                              _api.resolveUrl(item.coverUrl!),
-                              headers: item.directHeaders,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, _, _) => Container(
-                                color: p.inset,
-                                child: Icon(Icons.movie_outlined,
-                                    color: p.textMuted, size: 22),
-                              ),
-                            )
+                          ? _preview(item, item.coverUrl!, p, Icons.movie_outlined)
                           : Container(
                               color: p.inset,
                               child: Icon(Icons.movie_outlined,
@@ -2898,7 +2977,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     primary: true,
                     icon: Icons.photo_library_outlined,
                     label: '保存全部 (${item.gallery.length}张)',
-                    onTap: item.isDownloading
+                    onTap: item.hasPendingWork
                         ? null
                         : () => _saveAllGalleryToAlbum(item),
                   )
@@ -2908,7 +2987,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     primary: true,
                     icon: Icons.folder_zip_outlined,
                     label: '打包下载 (${item.gallery.length}张)',
-                    onTap: item.isDownloading
+                    onTap: item.hasPendingWork
                         ? null
                         : () => _enqueueDownload(
                               item,
@@ -2923,7 +3002,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     palette: p,
                     icon: Icons.music_note_rounded,
                     label: activeChoice.label,
-                    onTap: item.isDownloading
+                    onTap: item.hasPendingWork
                         ? null
                         : () => _enqueueDownload(
                               item,
@@ -2941,7 +3020,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       ? Icons.south_rounded
                       : Icons.music_note_rounded,
                   label: '下载 ${activeChoice.label}',
-                  onTap: item.isDownloading
+                  onTap: item.hasPendingWork
                       ? null
                       : () => _enqueueDownload(
                             item,
@@ -2956,7 +3035,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     palette: p,
                     icon: Icons.unfold_more_rounded,
                     label: '切换规格 (${choices.length})',
-                    onTap: item.isDownloading
+                    onTap: item.hasPendingWork
                         ? null
                         : () => _openFormatPickerSheet(
                             item, choices, activeChoice.index),
@@ -2967,7 +3046,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   palette: p,
                   icon: Icons.unfold_more_rounded,
                   label: '无音轨，选择其他格式',
-                  onTap: item.isDownloading
+                  onTap: item.hasPendingWork
                       ? null
                       : () => _openFormatPickerSheet(item, choices, -2),
                 ),
@@ -2976,7 +3055,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   palette: p,
                   icon: Icons.more_horiz_rounded,
                   label: '更多',
-                  onTap: item.isDownloading
+                  onTap: item.hasPendingWork
                       ? null
                       : () => _openCardToolsSheet(item),
                 ),
@@ -3003,16 +3082,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      Image.network(
-                        _api.resolveUrl(g.previewUrl),
-                        headers: item.directHeaders,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => Container(
-                          color: p.inset,
-                          child: Icon(Icons.image_outlined,
-                              color: p.textMuted, size: 20),
-                        ),
-                      ),
+                      _preview(item,g.previewUrl,p,Icons.image_outlined),
                       Positioned(
                         right: 5,
                         bottom: 5,
@@ -3130,11 +3200,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         label: '取消',
                         onTap: () => _cancelItem(item),
                       ),
-                    ] else if (item.isPaused) ...[
+                    ] else if (item.isPaused || item.isFailed) ...[
                       OmniMicroPillButton(
                         palette: p,
                         primary: true,
-                        label: '继续续传',
+                        label: item.isFailed ? '重试' : '继续',
                         onTap: () => _resumeItem(item),
                       ),
                       const SizedBox(width: 6),
@@ -3151,7 +3221,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         icon: Icons.play_arrow_rounded,
                         label: '打开文件',
                         onTap: () =>
-                            OmniDownApiService.openSavedFile(item.savedPath!),
+                            _openFile(item.savedPath!),
                       ),
                       if (_isDesktop) ...[
                         const SizedBox(width: 6),

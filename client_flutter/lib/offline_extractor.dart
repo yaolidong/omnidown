@@ -67,8 +67,53 @@ class OfflineExtractor {
     return _matchesDomain(host, ['bilibili.com', 'b23.tv']);
   }
 
-  /// Follow HTTP redirects manually while preserving User-Agent, Accept-Language, and Cookie.
-  static Future<(String finalUrl, String body, int statusCode)> _fetchHtmlFollowRedirects(
+  static Map<String, String> pageHeaders(
+    Uri origin,
+    Uri target,
+    Map<String, String> headers,
+  ) {
+    final trusted =
+        origin.scheme == 'https' &&
+        target.origin == origin.origin &&
+        target.port == 443 &&
+        target.userInfo.isEmpty;
+    return {
+      for (final entry in headers.entries)
+        if (entry.value.isNotEmpty &&
+            (trusted ||
+                const {
+                  'user-agent',
+                  'accept-language',
+                  'accept',
+                }.contains(entry.key.toLowerCase())))
+          entry.key: entry.value,
+    };
+  }
+
+  static Future<http.Response> _platformApi(
+    Uri uri, {
+    required Map<String, String> headers,
+  }) async {
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', uri)
+        ..followRedirects = false
+        ..headers.addAll(pageHeaders(uri, uri, headers));
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode != 200) {
+        throw HttpException('平台接口返回 HTTP ${response.statusCode}');
+      }
+      return await http.Response.fromStream(response)
+          .timeout(const Duration(seconds: 12));
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<(String finalUrl, String body, int statusCode)>
+  _fetchHtmlFollowRedirects(
     String rawUrl, {
     required Map<String, String> headers,
     int maxRedirects = 6,
@@ -77,11 +122,19 @@ class OfflineExtractor {
     client.connectionTimeout = const Duration(seconds: 10);
     client.userAgent = headers['User-Agent'] ?? _mobileUa;
     try {
-      var current = Uri.parse(rawUrl);
+      final origin = Uri.parse(rawUrl);
+      var current = origin;
       for (var hop = 0; hop <= maxRedirects; hop++) {
-        final req = await client.getUrl(current).timeout(const Duration(seconds: 12));
+        if (!const {'http', 'https'}.contains(current.scheme) ||
+            current.userInfo.isNotEmpty ||
+            (origin.scheme == 'https' && current.scheme != 'https')) {
+          throw const HttpException('页面重定向地址不可用');
+        }
+        final req = await client
+            .getUrl(current)
+            .timeout(const Duration(seconds: 12));
         req.followRedirects = false;
-        headers.forEach((k, v) {
+        pageHeaders(origin, current, headers).forEach((k, v) {
           if (v.isNotEmpty) req.headers.set(k, v);
         });
         final resp = await req.close().timeout(const Duration(seconds: 14));
@@ -94,8 +147,15 @@ class OfflineExtractor {
             continue;
           }
         }
-        final bytes = await resp.fold<List<int>>(<int>[], (acc, b) => acc..addAll(b));
-        return (current.toString(), utf8.decode(bytes, allowMalformed: true), resp.statusCode);
+        final bytes = await resp.fold<List<int>>(
+          <int>[],
+          (acc, b) => acc..addAll(b),
+        );
+        return (
+          current.toString(),
+          utf8.decode(bytes, allowMalformed: true),
+          resp.statusCode,
+        );
       }
       throw Exception('重定向次数过多');
     } finally {
@@ -147,7 +207,7 @@ class OfflineExtractor {
         errors.add(ExtractErrorItem(
           url: url,
           platform: platform,
-          error: '$e',
+          error: e is IOException || e is http.ClientException ? '站点连接失败，请稍后重试' : '$e',
           hint: '若触发平台访客风控，可在右上角设置中填入该平台 Cookie，或连接电脑端 OmniDown 服务。',
         ));
       }
@@ -908,7 +968,7 @@ class OfflineExtractor {
     final id = idMatch?.group(1) ?? idMatch?.group(2);
     if (id == null) throw Exception('无法识别微博作品 ID');
 
-    final resp = await http.get(
+    final resp = await _platformApi(
       Uri.parse('https://m.weibo.cn/statuses/show?id=$id'),
       headers: {
         'User-Agent': _mobileUa,
@@ -1043,8 +1103,7 @@ class OfflineExtractor {
       if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
     };
 
-    final viewResp = await http
-        .get(Uri.parse('https://api.bilibili.com/x/web-interface/view?bvid=$bvid'),
+    final viewResp = await _platformApi(Uri.parse('https://api.bilibili.com/x/web-interface/view?bvid=$bvid'),
             headers: hdrs)
         .timeout(const Duration(seconds: 12));
     final viewJson = jsonDecode(utf8.decode(viewResp.bodyBytes)) as Map<String, dynamic>;
@@ -1062,8 +1121,7 @@ class OfflineExtractor {
       cid = pages[idx]['cid'] ?? cid;
     }
 
-    final playResp = await http
-        .get(
+    final playResp = await _platformApi(
           Uri.parse(
               'https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80&platform=html5&high_quality=1'),
           headers: hdrs,
@@ -1091,7 +1149,7 @@ class OfflineExtractor {
       platform: 'universal',
       platformLabel: 'Bilibili · 手机直连',
       sourceUrl: url,
-      resolvedUrl: 'https://www.bilibili.com/video/$bvid',
+      resolvedUrl: 'https://www.bilibili.com/video/$bvid?p=$pageParam',
       title: title,
       author: author,
       coverUrl: cover,

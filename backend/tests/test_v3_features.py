@@ -380,29 +380,22 @@ def test_clipping_soft_subtitle_mux_mute_and_sponsorblock_cut_jobs(tmp_path: Pat
 
 
 def test_concurrent_hls_prefetch_joins_segments_and_blocks_ssrf(tmp_path: Path):
-    m3u8_good = "#EXTM3U\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n"
-    m3u8_ssrf = "#EXTM3U\n#EXTINF:2.0,\nhttp://127.0.0.1/secret.ts\n"
+    manifest = "#EXTM3U\n#EXTINF:2.0,\nseg1.ts\n#EXTINF:2.0,\nseg2.ts\n#EXT-X-ENDLIST\n"
+    def origin(request):
+        if request.url.path.endswith("bad.m3u8"):
+            return httpx.Response(200, text=manifest.replace("seg2.ts", "http://127.0.0.1/private.ts"))
+        if request.url.path.endswith(".m3u8"):
+            return httpx.Response(200, text=manifest)
+        assert request.url.host == "93.184.216.34"
+        return httpx.Response(200, content=b"TS_PART_ONE_" if request.url.path.endswith("seg1.ts") else b"TS_PART_TWO")
 
-    async def _mock_get_good(self, url, headers=None):
-        u = str(url)
-        if u.endswith(".m3u8"):
-            return httpx.Response(200, text=m3u8_good, request=httpx.Request("GET", u))
-        if u.endswith("seg1.ts"):
-            return httpx.Response(200, content=b"TS_PART_ONE_", request=httpx.Request("GET", u))
-        return httpx.Response(200, content=b"TS_PART_TWO", request=httpx.Request("GET", u))
-
-    with patch("app.accelerator.validate_public_url", side_effect=lambda u, **kw: (_ for _ in ()).throw(ValueError("SSRF")) if "127.0.0.1" in u else u):
-        with patch.object(httpx.AsyncClient, "get", new=_mock_get_good):
-            joined = asyncio.run(concurrent_hls_prefetch_ts("https://cdn.example.com/live/index.m3u8", {}, str(tmp_path)))
-            assert joined is not None
-            assert Path(joined).read_bytes() == b"TS_PART_ONE_TS_PART_TWO"
-
-        async def _mock_get_ssrf(self, url, headers=None):
-            return httpx.Response(200, text=m3u8_ssrf, request=httpx.Request("GET", str(url)))
-
-        with patch.object(httpx.AsyncClient, "get", new=_mock_get_ssrf):
-            blocked = asyncio.run(concurrent_hls_prefetch_ts("https://cdn.example.com/bad.m3u8", {}, str(tmp_path)))
-            assert blocked is None
+    with patch("app.accelerator.build_safe_async_client",
+               side_effect=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(origin), **kw)):
+        joined = asyncio.run(concurrent_hls_prefetch_ts("https://93.184.216.34/live/index.m3u8", {}, str(tmp_path)))
+        assert joined is not None
+        assert Path(joined).read_bytes() == b"TS_PART_ONE_TS_PART_TWO"
+        blocked = asyncio.run(concurrent_hls_prefetch_ts("https://93.184.216.34/bad.m3u8", {}, str(tmp_path)))
+        assert blocked is None
 
 
 # --- Phase 3 (v3.0): Kuaishou, Weibo, Creator Profile Incremental Filtering, Local Browser Cookies ---

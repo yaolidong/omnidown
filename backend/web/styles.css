@@ -1691,3 +1691,23 @@ kbd {
   background: var(--bg-surface);
   flex-shrink: 0;
 }
+
+.transfer-toolbar:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 14px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+#transfer-summary { flex: 1 1 160px; }
+.progress-label-text { overflow-wrap: anywhere; }
+.progress-meta { gap: 8px; }
+.progress-meta > button { flex-shrink: 0; }
+@media (max-width: 640px) {
+  .thumb-wrap:not(:has(img)) { display: none; }
+  .thumb-wrap:has(img) { max-height: 150px; }
+  .queue-controls { gap: 6px; }
+}

@@ -27,18 +27,16 @@ function detectPlatformFromUrl(rawUrl) {
 }
 
 async function getPrefs() {
-  const res = await chrome.storage.local.get({
-    serverUrl: DEFAULT_SERVER,
-    apiKey: "",
-    autoCookie: true,
-    syncCookieToServer: true,
-  });
-  return {
-    serverUrl: String(res.serverUrl || DEFAULT_SERVER).replace(/\/+$/, ""),
-    apiKey: String(res.apiKey || "").trim(),
-    autoCookie: Boolean(res.autoCookie),
-    syncCookieToServer: Boolean(res.syncCookieToServer),
-  };
+  const res = await chrome.storage.local.get({serverUrl: DEFAULT_SERVER});
+  const serverUrl = String(res.serverUrl || DEFAULT_SERVER).replace(/\/+$/, "");
+  const session = await chrome.storage.session.get("access");
+  const apiKey = session.access?.server === serverUrl ? session.access.key : "";
+  return {serverUrl, apiKey};
+}
+
+function allowsLogin(grant, targetUrl, serverUrl) {
+  return grant && grant.url === targetUrl && grant.server === serverUrl &&
+    /^https?:\/\//i.test(targetUrl);
 }
 
 function buildHeaders(apiKey, json = true) {
@@ -58,27 +56,19 @@ async function captureCookiesForUrl(targetUrl) {
   }
 }
 
-async function sendUrlToOmniDown(targetUrl) {
+async function sendUrlToOmniDown(targetUrl, grant) {
   const prefs = await getPrefs();
   const platform = detectPlatformFromUrl(targetUrl);
   const cookiesMap = {};
 
-  if (prefs.autoCookie) {
-    const cookieStr = await captureCookiesForUrl(targetUrl);
-    if (cookieStr) {
-      cookiesMap[platform] = cookieStr;
-      if (prefs.syncCookieToServer) {
-        fetch(`${prefs.serverUrl}/api/v1/settings/cookies`, {
-          method: "POST",
-          headers: buildHeaders(prefs.apiKey, true),
-          body: JSON.stringify({ platform, cookie: cookieStr }),
-        }).catch(() => {});
-      }
-    }
+  if (allowsLogin(grant, targetUrl, prefs.serverUrl)) {
+    const cookie = await captureCookiesForUrl(targetUrl);
+    if (cookie) cookiesMap[platform] = cookie;
   }
 
   const resp = await fetch(`${prefs.serverUrl}/api/v1/extract`, {
     method: "POST",
+    redirect: "error",
     headers: buildHeaders(prefs.apiKey, true),
     body: JSON.stringify({
       text: targetUrl,
@@ -113,31 +103,23 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const target = info.linkUrl || info.srcUrl || info.pageUrl || (tab && tab.url);
   if (!target) return;
   const prefs = await getPrefs();
-  if (prefs.autoCookie) {
-    const plat = detectPlatformFromUrl(target);
-    const ck = await captureCookiesForUrl(target);
-    if (ck) {
-      fetch(`${prefs.serverUrl}/api/v1/settings/cookies`, {
-        method: "POST",
-        headers: buildHeaders(prefs.apiKey, true),
-        body: JSON.stringify({ platform: plat, cookie: ck }),
-      }).catch(() => {});
-    }
-  }
+  // Context-menu sends never share credentials.
   chrome.tabs.create({
-    url: `${prefs.serverUrl}/?url=${encodeURIComponent(target)}`,
+    url: `${prefs.serverUrl}/#url=${encodeURIComponent(target)}`,
   });
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "OMNIDOWN_EXTRACT_URL") {
-    sendUrlToOmniDown(msg.url)
+    sendUrlToOmniDown(msg.url, msg.grant)
       .then((res) => sendResponse({ ok: true, ...res }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
   if (msg && msg.type === "OMNIDOWN_CAPTURE_COOKIES") {
-    captureCookiesForUrl(msg.url)
+    getPrefs()
+      .then((prefs) => allowsLogin(msg.grant, msg.url, prefs.serverUrl)
+        ? captureCookiesForUrl(msg.url) : "")
       .then((cookie) => sendResponse({ ok: true, cookie, platform: detectPlatformFromUrl(msg.url) }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

@@ -23,6 +23,7 @@ from app.binaries import (
 
 prepend_hot_plugin_path()
 
+from app.diagnostics import diagnostics
 from app.browser_cookies import detect_local_browsers, import_cookies_from_local_browser
 from app.cookies import delete_cookie, list_cookie_status, set_cookie
 from app.extractors import dispatch_extract
@@ -48,6 +49,7 @@ from app.security import (
     OmniDownSecurityMiddleware,
     get_rate_limit_per_min,
     is_auth_required,
+    issue_ticket,
     is_loopback_request,
 )
 from app.sponsorblock import fetch_sponsor_segments
@@ -61,9 +63,8 @@ from app.storage import (
 )
 from app.updater import current_ytdlp_version, hot_update_ytdlp, is_hot_patched
 
-os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
 
-APP_VERSION = "3.4.1"
+APP_VERSION = "3.5.0"
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _BACKEND_DIR.parent
 _WEB_DIR = _BACKEND_DIR / "web"
@@ -77,7 +78,7 @@ _BROWSER_EXT_DIR = (
 
 app = FastAPI(
     title="OmniDown API",
-    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v3.4.1).",
+    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v3.5.0).",
     version=APP_VERSION,
 )
 
@@ -110,7 +111,7 @@ async def health() -> dict[str, Any]:
         "yt_dlp_version": current_ytdlp_version(),
         "yt_dlp_hot_patched": is_hot_patched(),
         "archive_count": count_archived(),
-        "playwright_browsers_path": os.environ.get("PLAYWRIGHT_BROWSERS_PATH"),
+        "ffprobe_available": bool(resolve_ffprobe()),
         "supported_platforms": [
             {"id": "twitter_x", "label": "X / Twitter", "features": ["HD MP4", "多视频推文", "真 GIF 转换", "Multi-Photo", "ID3 MP3/FLAC"]},
             {"id": "douyin", "label": "抖音", "features": ["无水印 MP4", "博主主页/合集", "图文原图", "LivePhoto", "原声 BGM"]},
@@ -129,6 +130,17 @@ def _redact_path(raw: str | Path | None, show_full: bool) -> str | None:
         return None
     s = str(raw)
     return s if show_full else Path(s).name
+
+
+@app.post("/api/v1/download-ticket")
+async def create_download_ticket(payload: dict[str, str], response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    return issue_ticket(payload.get("path", ""))
+
+
+@app.get("/api/v1/system/diagnostics")
+async def check_runtime() -> dict:
+    return await diagnostics()
 
 
 @app.get("/api/v1/system/engine")
@@ -189,6 +201,8 @@ async def clear_download_archive() -> dict[str, Any]:
 
 def _platform_hint(platform: PlatformType, error_msg: str) -> str:
     low = error_msg.lower()
+    if "resolves to private/reserved" in low:
+        return "域名解析到保留地址，请检查服务端 DNS 或代理环境。"
     if "private" in low or "localhost" in low or "scheme" in low:
         return "仅支持公开访问的 HTTP/HTTPS 媒体链接。"
     if platform == "douyin":
@@ -239,7 +253,10 @@ async def extract_links(req: ExtractRequest) -> BatchExtractResponse:
 
         async with sem:
             try:
-                media = await dispatch_extract(url, platform, cookies=req.cookies)
+                scoped = None
+                if req.cookies and platform in req.cookies and (platform != "universal" or len(urls) == 1):
+                    scoped = {platform: req.cookies[platform]}
+                media = await dispatch_extract(url, platform, cookies=scoped)
                 if req.check_sponsorblock and media.media_kind == "video":
                     segs = await fetch_sponsor_segments(media.resolved_url or url)
                     if segs:

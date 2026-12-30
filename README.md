@@ -1,8 +1,16 @@
-# OmniDown v3.4.1
+# OmniDown v3.5.0
 
-**OmniDown v3.4.1** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
+**OmniDown v3.5.0** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
 
 ---
+
+## 3.5.0 下载与恢复
+
+- 原生端和 Web 会保留待处理任务。重新打开后点“继续”，客户端先核对原任务、输出规格和本地文件。服务端进程重启时未完成的转码会标记为中断，重试会重新转码。文件标识、长度或区间不符时会从头下载。若链接失效后找不到原规格，需重新选择。
+- 已经交给浏览器保存的大文件由浏览器管理。请在下载列表核对文件，保存成功后再点“确认已保存”。关闭无痕窗口、清除站点数据或删除应用数据会丢失本地进度。
+- Android 下载使用前台服务，进度按活动任务汇总。请允许通知。系统可能因省电限制、后台时限或强制停止中断传输，重开后可手动继续。图集按已导出的项目恢复，导出失败可重试。
+- 升级会清除客户端原先明文保存的服务密钥和本机 Cookie。密钥仅在当前会话使用，请先确认能重新取得密钥。原生端手动输入的站点 Cookie 仅用于本机直连。浏览器扩展默认匿名，每次发送前单独授权。服务端主动导入的 Cookie 仍由服务端管理。
+- 自建客户端请同步升级后端。访问密钥通过请求头传递，浏览器原生下载使用与具体资源绑定、90 秒有效的一次性票据。队列中仍含原链接和短期媒体地址，请保护好本机应用数据和服务端数据目录。可在设置里检查服务端 DNS、FFmpeg、FFprobe、aria2 和 Chromium。
 
 ## 3.4.1 稳定性更新
 
@@ -43,7 +51,7 @@
 - **Android 10–15 原生体验闭环**：
   - 适配 Android 10–15 作用域存储，通过 `MediaStore` 后台线程无权限自动写入公共相册/音乐/下载目录（`Movies/OmniDown`、`Pictures/OmniDown`、`Music/OmniDown`），微信/剪映立即可见且卸载不丢文件；
   - **系统通知栏实时下载进度条** + `PARTIAL_WAKE_LOCK` 后台下载防休眠保活；
-  - **五平台纯本地离线解析兜底 (`OfflineExtractor`)**：无服务端时手机本地可直接无水印解析下载抖音、小红书、快手、微博与 X 公开分享链接。
+  - **六平台纯本地离线解析兜底 (`OfflineExtractor`)**：无服务端时手机本地可直接无水印解析下载抖音、小红书、快手、微博、B 站与 X 公开分享链接。
 - **纵深安全防护与 SQLite 持久化账本**：
   - 全链路 HTTP 重定向跳点 SSRF 拦截（含 120s 域名级 DNS 缓存）、Playwright 子资源路由 SSRF 拦截、FFmpeg/Cookie 控制字符防 CRLF 注入；
   - 防 `X-Forwarded-For` 伪造限流绕过（默认仅在 `OMNIDOWN_TRUST_PROXY=1` 时信任反代头），未设 `OMNIDOWN_API_KEY` 时自动隔离本机敏感接口至环回地址并脱敏绝对路径。

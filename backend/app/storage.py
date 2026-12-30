@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import hashlib
 import json
 import os
@@ -63,6 +65,13 @@ def _get_conn() -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_task_media_created ON task_media(created_at);
 
+        CREATE TABLE IF NOT EXISTS transcode_jobs (
+            job_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_jobs_updated ON transcode_jobs(updated_at);
+
         CREATE TABLE IF NOT EXISTS download_archive (
             archive_key TEXT PRIMARY KEY,
             platform TEXT NOT NULL,
@@ -89,6 +98,23 @@ def reset_db_connection_for_tests() -> None:
             except Exception:
                 pass
             _CONN = None
+
+
+def persist_job(job_id: str, state: dict[str, Any], updated_at: float) -> None:
+    with _DB_LOCK:
+        conn = _get_conn()
+        conn.execute("INSERT OR REPLACE INTO transcode_jobs VALUES (?, ?, ?)",
+                     (job_id, json.dumps(state, ensure_ascii=False), updated_at))
+        conn.commit()
+
+
+def load_job(job_id: str, max_age: float) -> dict[str, Any] | None:
+    with _DB_LOCK:
+        row = _get_conn().execute(
+            "SELECT payload_json FROM transcode_jobs WHERE job_id=? AND updated_at>=?",
+            (job_id, time.time() - max_age),
+        ).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def persist_proxy_token(token: str, payload: dict[str, Any], created_at: float) -> None:
@@ -159,6 +185,7 @@ def prune_expired_sqlite_rows(ttl_seconds: float = 14400) -> None:
         conn = _get_conn()
         conn.execute("DELETE FROM proxy_tokens WHERE created_at < ?", (cutoff,))
         conn.execute("DELETE FROM task_media WHERE created_at < ?", (cutoff,))
+        conn.execute("DELETE FROM transcode_jobs WHERE updated_at < ?", (cutoff,))
         conn.commit()
 
 
@@ -306,6 +333,39 @@ def get_temp_cache_usage_mb() -> float:
     return round(total_bytes / (1024 * 1024), 2)
 
 
+_ACTIVE_DIRS: dict[Path, int] = {}
+_TEMP_LOCK = threading.Lock()
+
+
+@contextmanager
+def active_workspace(path: str | Path):
+    """Pin a workspace until all concurrent producers and readers release it."""
+    directory = Path(path).resolve()
+    with _TEMP_LOCK:
+        _ACTIVE_DIRS[directory] = _ACTIVE_DIRS.get(directory, 0) + 1
+    try:
+        yield directory
+    finally:
+        with _TEMP_LOCK:
+            _ACTIVE_DIRS[directory] -= 1
+            if not _ACTIVE_DIRS[directory]:
+                del _ACTIVE_DIRS[directory]
+
+
+def _evict_if_idle(path: Path) -> bool:
+    with _TEMP_LOCK:
+        if path.resolve() in _ACTIVE_DIRS or path.is_symlink():
+            return False
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError:
+            return False
+        return True
+
+
 def enforce_temp_cache_quota(max_mb: int = 1536, max_age_sec: int = 7200) -> dict[str, Any]:
     """Prune stale or over-quota temporary transcode/mux directories in /tmp."""
     tmp_root = Path(tempfile.gettempdir())
@@ -322,14 +382,7 @@ def enforce_temp_cache_quota(max_mb: int = 1536, max_age_sec: int = 7200) -> dic
             except OSError:
                 continue
             if now - mtime > max_age_sec:
-                if child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    try:
-                        child.unlink()
-                    except OSError:
-                        pass
-                removed += 1
+                removed += int(_evict_if_idle(child))
             else:
                 candidates.append((mtime, _dir_size_bytes(child), child))
     except OSError:
@@ -340,14 +393,8 @@ def enforce_temp_cache_quota(max_mb: int = 1536, max_age_sec: int = 7200) -> dic
     quota_bytes = max_mb * 1024 * 1024
     while total_bytes > quota_bytes and candidates:
         _, sz, victim = candidates.pop(0)
-        if victim.is_dir():
-            shutil.rmtree(victim, ignore_errors=True)
-        else:
-            try:
-                victim.unlink()
-            except OSError:
-                pass
-        total_bytes -= sz
-        removed += 1
+        if _evict_if_idle(victim):
+            total_bytes -= sz
+            removed += 1
 
     return {"removed_entries": removed, "remaining_mb": round(max(0, total_bytes) / (1024 * 1024), 2)}

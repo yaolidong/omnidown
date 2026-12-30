@@ -39,7 +39,10 @@ def upstream(handler):
 def test_only_confirmed_delivery_is_archived(status):
     tok = register_proxy_token(BASE + "/clip.mp4", platform="twitter_x", source_page_url=SOURCE)
     def serve(request):
-        return httpx.Response(status, headers={"content-type": "video/mp4"},
+        headers = {"content-type": "video/mp4"}
+        if status == 206:
+            headers["content-range"] = "bytes 0-4/12"
+        return httpx.Response(status, headers=headers,
                               stream=httpx.ByteStream(b"media"))
     with patch("app.proxy.build_safe_async_client", upstream(serve)):
         r = client.get("/api/v1/stream", params={"token": tok},

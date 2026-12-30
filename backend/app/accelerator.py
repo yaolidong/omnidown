@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from urllib.parse import urljoin
+import shutil
+import tempfile
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from app.binaries import resolve_aria2c
 from app.sanitizer import build_safe_async_client, validate_public_url
+from app.media_validation import terminate_process
 
 _TIME_TOKEN_RE = re.compile(r"^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$")
 
@@ -86,13 +90,15 @@ async def aria2_prefetch_file(
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         try:
             await asyncio.wait_for(proc.wait(), timeout=180.0)
         except asyncio.TimeoutError:
-            proc.kill()
             return None
+        finally:
+            if proc.returncode is None:
+                await terminate_process(proc)
 
         out_path = os.path.join(dest_dir, filename)
         if proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
@@ -125,7 +131,7 @@ async def concurrent_hls_prefetch_ts(
 
             # Only concatenate self-contained segments. Byte ranges and timeline
             # changes must be interpreted by the HLS demuxer, not plain GETs.
-            if not manifest.lstrip().startswith("#EXTM3U") or any(tag in manifest for tag in (
+            if "#EXT-X-ENDLIST" not in manifest or not manifest.lstrip().startswith("#EXTM3U") or any(tag in manifest for tag in (
                 "#EXT-X-STREAM-INF", "#EXT-X-KEY", "#EXT-X-BYTERANGE", "BYTERANGE=",
                 "#EXT-X-DISCONTINUITY", "#EXT-X-GAP", "#EXT-X-PART", "#EXT-X-SKIP",
             )) or manifest.count("#EXT-X-MAP:") > 1:
@@ -151,36 +157,68 @@ async def concurrent_hls_prefetch_ts(
             if not seg_urls or len(seg_urls) > 350:
                 return None
 
-            sem = asyncio.Semaphore(max(2, min(concurrency, 16)))
+            window = max(1, min(concurrency, 16))
             total = len(seg_urls)
             completed = 0
 
-            async def _fetch_one(idx: int, u: str) -> bytes:
+            async def fetch_segment(u: str, path: Path) -> None:
                 nonlocal completed
-                async with sem:
-                    r = await client.get(u, headers=headers)
-                    r.raise_for_status()
-                    completed += 1
-                    if on_segment_progress:
-                        on_segment_progress(completed, total)
-                    return r.content
+                same_origin = urlsplit(u)[:2] == urlsplit(m3u8_url)[:2]
+                safe_headers = {k: v for k, v in headers.items()
+                                if same_origin or k.lower() not in ("cookie", "authorization")}
+                for attempt in range(3):
+                    delay = 0.2 * (2 ** attempt)
+                    try:
+                        async with client.stream("GET", u, headers=safe_headers) as r:
+                            if r.status_code in (408, 429) or r.status_code >= 500:
+                                retry = r.headers.get("retry-after", "")
+                                if retry.isdigit():
+                                    delay = max(delay, min(60, int(retry)))
+                                raise httpx.ReadError("Temporary segment failure")
+                            if (r.status_code != 200 or
+                                    r.headers.get("content-type", "").startswith(("text/", "application/json"))):
+                                raise ValueError("Invalid media segment")
+                            with path.open("wb") as fp:
+                                async for data in r.aiter_bytes(65536):
+                                    fp.write(data)
+                            if path.stat().st_size == 0:
+                                raise httpx.ReadError("Empty segment")
+                        if path.name != "init":
+                            completed += 1
+                            if on_segment_progress:
+                                on_segment_progress(completed, total)
+                        return
+                    except httpx.TransportError:
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(delay)
 
-            init_bytes = b""
-            if init_map_url:
-                ir = await client.get(init_map_url, headers=headers)
-                ir.raise_for_status()
-                init_bytes = ir.content
-
-            chunks = await asyncio.gather(*[_fetch_one(i, u) for i, u in enumerate(seg_urls)])
-
-        joined_path = os.path.join(dest_dir, "joined_segments.ts")
-        with open(joined_path, "wb") as fp:
-            if init_bytes:
-                fp.write(init_bytes)
-            for c in chunks:
-                fp.write(c)
-        if os.path.getsize(joined_path) > 0:
-            return joined_path
-    except Exception:
+            # Keep only one bounded window of segment files. Write in playlist
+            # order regardless of response order, and publish only a full file.
+            with tempfile.TemporaryDirectory(dir=dest_dir) as scratch:
+                tmp = Path(scratch)
+                with (tmp / "joined").open("wb") as joined:
+                    if init_map_url:
+                        await fetch_segment(init_map_url, tmp / "init")
+                        with (tmp / "init").open("rb") as src:
+                            shutil.copyfileobj(src, joined)
+                    for offset in range(0, total, window):
+                        batch = seg_urls[offset:offset + window]
+                        paths = [tmp / str(offset + n) for n in range(len(batch))]
+                        tasks = [asyncio.create_task(fetch_segment(u, path)) for u, path in zip(batch, paths)]
+                        try:
+                            await asyncio.gather(*tasks)
+                        finally:
+                            for task in tasks:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                        for path in paths:
+                            with path.open("rb") as src:
+                                shutil.copyfileobj(src, joined)
+                            path.unlink()
+                out = Path(dest_dir) / "joined_segments.ts"
+                (tmp / "joined").replace(out)
+                return str(out)
+    except (ValueError, OSError, httpx.HTTPError):
         return None
-    return None

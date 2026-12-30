@@ -1,7 +1,7 @@
 name: omnidown_client
 description: "OmniDown — 全平台无水印视频、音频与图文下载器"
 publish_to: 'none'
-version: 3.4.1+35
+version: 3.5.0+36
 
 environment:
   sdk: ^3.14.0
@@ -21,6 +21,8 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
   http: ^1.2.2
+  crypto: ^3.0.8
+  path: ^1.9.1
   shared_preferences: ^2.3.2
   path_provider: ^2.1.4
   url_launcher: ^6.3.0

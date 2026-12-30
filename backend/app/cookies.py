@@ -65,6 +65,9 @@ def _clean_cookie_str(raw: str) -> str:
 def get_cookie(platform: PlatformType, overrides: dict[str, str] | None = None) -> str | None:
     if overrides and overrides.get(platform, "").strip():
         return _clean_cookie_str(overrides[platform])
+    # Unscoped cookies must never be replayed to arbitrary websites.
+    if platform == "universal":
+        return None
     with _LOCK:
         val = _read_raw().get(platform)
         return _clean_cookie_str(val) if val else None

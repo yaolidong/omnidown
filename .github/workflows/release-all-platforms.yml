@@ -32,6 +32,8 @@ jobs:
         run: |
           export OMNIDOWN_API_KEY="$(openssl rand -hex 24)"
           docker compose config --format json | python -c 'import json,os,sys; assert json.load(sys.stdin)["services"]["omnidown"]["environment"]["OMNIDOWN_API_KEY"] == os.environ["OMNIDOWN_API_KEY"]'
+      - name: Check extension behavior
+        run: node --test backend/tests/*.test.cjs
       - name: Run pytest (full suite)
         working-directory: backend
         run: pytest -v
@@ -69,6 +71,8 @@ jobs:
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release*.apk ../unsigned/OmniDown-xiaomi-arm64.apk
           flutter build apk --release
           cp build/app/outputs/flutter-apk/app-release*.apk ../unsigned/OmniDown-Android.apk
+      - name: Verify concurrent Android transfers and MediaStore publication
+        run: bash client_flutter/android/tests/run.sh
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-android

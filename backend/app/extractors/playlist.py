@@ -384,7 +384,7 @@ async def inspect_playlist(
         if tw_res is not None:
             return _apply_archive_flags(tw_res, skip_downloaded=skip_downloaded)
 
-    cookie_header = get_cookie(platform, cookies) or get_cookie("universal", cookies)
+    cookie_header = get_cookie(platform, cookies)
 
     if platform == "weibo" and _WEIBO_UID_RE.search(url):
         wb_prof = await _inspect_weibo_user_profile(url, cookie_header, limit)
@@ -397,9 +397,7 @@ async def inspect_playlist(
     try:
         if cookie_header:
             host = urlparse(url).hostname or "example.com"
-            parts = host.split(".")
-            domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
-            cookie_file = write_netscape_cookie_tempfile(cookie_header, domain)
+            cookie_file = write_netscape_cookie_tempfile(cookie_header, host)
 
         info = await asyncio.to_thread(_inspect_sync, url, cookie_file, limit)
     except Exception as exc:

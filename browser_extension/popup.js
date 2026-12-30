@@ -47,22 +47,47 @@
     }
   }
 
-  function buildAuthDownloadUrl(pathOrUrl) {
-    const full = pathOrUrl.startsWith("http") ? pathOrUrl : serverUrl + pathOrUrl;
-    if (!apiKey) return full;
-    try {
-      const u = new URL(full);
-      u.searchParams.set("api_key", apiKey);
-      return u.toString();
-    } catch (_) {
-      return full;
+  function buildDownloadUrl(path) {
+    const target = new URL(path, serverUrl + "/");
+    if (target.origin !== new URL(serverUrl).origin || !target.pathname.startsWith("/api/v1/")) {
+      throw new Error("下载地址与当前服务不匹配");
     }
+    target.searchParams.delete("api_key");
+    return target.toString();
+  }
+
+  resultBox.addEventListener("click", async (event) => {
+    const link = event.target.closest("a.dl-link");
+    if (!link) return;
+    event.preventDefault();
+    try {
+      const target = new URL(buildDownloadUrl(link.href));
+      if (apiKey) {
+        const response = await fetch(`${serverUrl}/api/v1/download-ticket`, {
+          method: "POST", redirect: "error",
+          headers: { "X-OmniDown-Key": apiKey, "Content-Type": "application/json" },
+          body: JSON.stringify({path: target.pathname + target.search}),
+        });
+        if (!response.ok) throw new Error("无法授权下载，请检查服务地址和密钥");
+        target.searchParams.set("ticket", (await response.json()).ticket);
+      }
+      await chrome.tabs.create({url: target.toString()});
+    } catch (err) {
+      statusLine.textContent = err.message;
+      statusLine.className = "status err";
+    }
+  });
+
+  function takeGrant() {
+    if (!chkAutoCookie.checked) return null;
+    chkAutoCookie.checked = false;
+    return {url: activeTab.url, server: serverUrl};
   }
 
   async function checkServer() {
     try {
       const hdrs = apiKey ? { "X-OmniDown-Key": apiKey } : {};
-      const r = await fetch(`${serverUrl}/api/v1/health`, { headers: hdrs });
+      const r = await fetch(`${serverUrl}/api/v1/health`, { headers: hdrs, redirect: "error" });
       const d = await r.json();
       const lockNote = d.auth_required ? (apiKey ? " · 已填密钥" : " · 需填密钥") : "";
       statusLine.textContent = `引擎已连接 · v${d.version}${lockNote}`;
@@ -80,28 +105,28 @@
       choices.push({
         label: "打包图集 ZIP",
         shortLabel: "打包下载 ZIP",
-        url: buildAuthDownloadUrl(item.zip_download_url),
+        url: buildDownloadUrl(item.zip_download_url),
       });
     }
     (item.variants || []).forEach((v) => {
       choices.push({
         label: v.label,
         shortLabel: `下载 ${v.label}`,
-        url: buildAuthDownloadUrl(v.download_url),
+        url: buildDownloadUrl(v.download_url),
       });
     });
     if (item.audio_extract_url && !(item.variants || []).some((v) => v.format === "mp3")) {
       choices.push({
         label: "提取 MP3 音频",
         shortLabel: "提取 MP3",
-        url: buildAuthDownloadUrl(item.audio_extract_url),
+        url: buildDownloadUrl(item.audio_extract_url),
       });
     }
     if (item.media_kind !== "gallery" && item.zip_download_url) {
       choices.push({
         label: "打包图集 ZIP",
         shortLabel: "打包 ZIP",
-        url: buildAuthDownloadUrl(item.zip_download_url),
+        url: buildDownloadUrl(item.zip_download_url),
       });
     }
 
@@ -119,14 +144,14 @@
     }
     (item.subtitles || []).slice(0, 2).forEach((sub) => {
       controls.push(
-        `<a class="dl-link" href="${esc(buildAuthDownloadUrl(sub.download_url))}" target="_blank">字幕 ${esc(sub.label)}</a>`
+        `<a class="dl-link" href="${esc(buildDownloadUrl(sub.download_url))}" target="_blank">字幕 ${esc(sub.label)}</a>`
       );
     });
 
     resultBox.innerHTML = `
       <div class="res-title">${esc(item.title)}</div>
       <div class="res-meta">
-        ${esc(item.platform_label)} · ${esc(item.author)}${cookieAttached ? " · 已同步登录态" : ""}
+        ${esc(item.platform_label)} · ${esc(item.author)}${cookieAttached ? " · 本次已携带登录信息" : ""}
       </div>
       <div class="variant-list">${controls.join("")}</div>
     `;
@@ -179,17 +204,17 @@
   async function init() {
     const prefs = await chrome.storage.local.get({
       serverUrl: DEFAULT_SERVER,
-      apiKey: "",
-      autoCookie: true,
       extTheme: "",
     });
     applyExtTheme(resolveInitialTheme(prefs.extTheme), false);
 
     serverUrl = String(prefs.serverUrl || DEFAULT_SERVER).replace(/\/+$/, "");
-    apiKey = String(prefs.apiKey || "").trim();
+    const session = await chrome.storage.session.get("access");
+    apiKey = session.access?.server === serverUrl ? session.access.key : "";
+    await chrome.storage.local.remove(["apiKey", "autoCookie", "syncCookieToServer"]);
     inputServer.value = serverUrl;
     if (inputApiKey) inputApiKey.value = apiKey;
-    chkAutoCookie.checked = Boolean(prefs.autoCookie);
+    chkAutoCookie.checked = false;
 
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     activeTab = tabs[0] || null;
@@ -211,16 +236,26 @@
     });
   }
 
-  chkAutoCookie.addEventListener("change", () => {
-    chrome.storage.local.set({ autoCookie: chkAutoCookie.checked });
+  inputServer.addEventListener("input", () => {
+    if (inputApiKey) inputApiKey.value = "";
+    chkAutoCookie.checked = false;
   });
 
   btnSaveServer.addEventListener("click", async () => {
     const v = (inputServer.value || "").trim().replace(/\/+$/, "") || DEFAULT_SERVER;
     const k = inputApiKey ? (inputApiKey.value || "").trim() : "";
+    let address;
+    try { address = new URL(v); } catch (_) {}
+    if (!address || !["http:", "https:"].includes(address.protocol) ||
+        address.username || address.password || address.search || address.hash) {
+      statusLine.textContent = "请输入有效的 HTTP 或 HTTPS 服务地址";
+      return;
+    }
     serverUrl = v;
     apiKey = k;
-    await chrome.storage.local.set({ serverUrl: v, apiKey: k });
+    resultBox.hidden = true;
+    await chrome.storage.local.set({serverUrl: v});
+    await chrome.storage.session.set({access: {server: v, key: k}});
     await checkServer();
   });
 
@@ -235,7 +270,7 @@
     resultBox.hidden = true;
 
     chrome.runtime.sendMessage(
-      { type: "OMNIDOWN_EXTRACT_URL", url: activeTab.url },
+      { type: "OMNIDOWN_EXTRACT_URL", url: activeTab.url, grant: takeGrant() },
       (res) => {
         btnSend.disabled = false;
         if (btnSendLabel) btnSendLabel.textContent = "一键解析当前页";
@@ -270,25 +305,26 @@
       if (!payload || !payload.streams || payload.streams.length === 0) {
         throw new Error("当前页面尚未捕获到直链 mp4/m3u8 流，请先在页面点击播放视频后再试");
       }
-      const ckRes = await new Promise((resolve) =>
-        chrome.runtime.sendMessage({ type: "OMNIDOWN_CAPTURE_COOKIES", url: activeTab.url }, resolve)
-      );
+      const grant = takeGrant();
+      const ckRes = grant && payload.pageUrl === activeTab.url
+        ? await chrome.runtime.sendMessage({type: "OMNIDOWN_CAPTURE_COOKIES", url: activeTab.url, grant})
+        : null;
       const hdrs = { "Content-Type": "application/json" };
       if (apiKey) hdrs["X-OmniDown-Key"] = apiKey;
       const resp = await fetch(`${serverUrl}/api/v1/uge/import`, {
-        method: "POST",
+        method: "POST", redirect: "error",
         headers: hdrs,
         body: JSON.stringify({
           page_url: payload.pageUrl,
           title: payload.title,
           user_agent: payload.userAgent,
-          cookie: chkAutoCookie.checked && ckRes && ckRes.cookie ? ckRes.cookie : null,
+          cookie: ckRes?.cookie || null,
           streams: payload.streams.map((s) => s.url),
         }),
       });
       const media = await resp.json();
       if (!resp.ok) throw new Error(media.detail || `HTTP ${resp.status}`);
-      renderExtractedItem(media, chkAutoCookie.checked);
+      renderExtractedItem(media, Boolean(ckRes?.cookie));
     } catch (err) {
       resultBox.hidden = false;
       resultBox.innerHTML = `<div class="res-error">UGE 嗅探提示：${esc(err.message)}</div>`;

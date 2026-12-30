@@ -351,14 +351,12 @@ async def extract_with_ytdlp(
     cookies: dict[str, str] | None = None,
 ) -> ExtractedMedia:
     validate_public_url(url)
-    cookie_header = get_cookie(platform, cookies) or get_cookie("universal", cookies)
+    cookie_header = get_cookie(platform, cookies)
     cookie_file: str | None = None
     try:
         if cookie_header:
             host = urlparse(url).hostname or "example.com"
-            parts = host.split(".")
-            domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
-            cookie_file = write_netscape_cookie_tempfile(cookie_header, domain)
+            cookie_file = write_netscape_cookie_tempfile(cookie_header, host)
 
         raw_info = await asyncio.to_thread(_extract_sync, url, cookie_file)
     finally:

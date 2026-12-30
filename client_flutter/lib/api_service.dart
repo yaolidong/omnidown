@@ -1,14 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as paths;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'models.dart';
 import 'offline_extractor.dart';
+
+part 'transfer_io.dart';
 
 class DownloadPausedException implements Exception {
   final int bytesSaved;
@@ -26,8 +32,53 @@ class DownloadCancelToken {
   bool get isPaused => _paused;
   bool get isCanceled => _canceled;
 
-  void pause() => _paused = true;
-  void cancel() => _canceled = true;
+  void Function()? _interrupt;
+
+  void pause() {
+    _paused = true;
+    _interrupt?.call();
+  }
+
+  void cancel() {
+    _canceled = true;
+    _interrupt?.call();
+  }
+
+  void check([int bytes = 0]) {
+    if (_canceled) throw const DownloadCanceledException();
+    if (_paused) throw DownloadPausedException(bytes);
+  }
+
+  // Closing a client alone doesn't wake every pending send or stream.
+  Future<T> _wait<T>(Future<T> work) async {
+    final stopped = Completer<T>();
+    _interrupt = () {
+      if (!stopped.isCompleted) {
+        stopped.completeError(
+          _canceled
+              ? const DownloadCanceledException()
+              : const DownloadPausedException(0),
+        );
+      }
+    };
+    try {
+      if (_paused || _canceled) _interrupt!();
+      return await Future.any([work, stopped.future]);
+    } finally {
+      _interrupt = null;
+    }
+  }
+
+  Future<void> _delay(Duration duration) async {
+    check();
+    final done = Completer<void>();
+    final timer = Timer(duration, done.complete);
+    try {
+      await _wait(done.future);
+    } finally {
+      timer.cancel();
+    }
+  }
 }
 
 class OmniDownApiService {
@@ -63,39 +114,86 @@ class OmniDownApiService {
 
   bool get isStandaloneMode => _cleanBase().isEmpty;
 
-  Map<String, String> _authHeaders({bool json = false}) {
-    final hdrs = <String, String>{};
-    if (json) hdrs['Content-Type'] = 'application/json';
-    if (apiKey != null && apiKey!.trim().isNotEmpty) {
-      hdrs['X-OmniDown-Key'] = apiKey!.trim();
-    }
-    return hdrs;
+  String resolveUrl(String pathOrUrl) {
+    final base = _cleanBase();
+    final uri = Uri.tryParse(pathOrUrl);
+    if (base.isEmpty || uri == null || uri.hasScheme) return pathOrUrl;
+    if (uri.hasAuthority) return '${Uri.tryParse(base)?.scheme}:$pathOrUrl';
+    return pathOrUrl.startsWith('/') ? '$base$pathOrUrl' : '$base/$pathOrUrl';
   }
 
-  String resolveUrl(String pathOrUrl) {
-    String resolved;
-    if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
-      resolved = pathOrUrl;
-      final base = _cleanBase();
-      if (base.isEmpty || !resolved.startsWith(base)) {
-        return resolved;
-      }
-    } else {
-      final base = _cleanBase();
-      if (base.isEmpty) return pathOrUrl;
-      final prefix = pathOrUrl.startsWith('/') ? '' : '/';
-      resolved = '$base$prefix$pathOrUrl';
-    }
-    if (apiKey != null && apiKey!.trim().isNotEmpty) {
-      final u = Uri.tryParse(resolved);
-      if (u != null && !u.queryParameters.containsKey('api_key')) {
-        final qp = Map<String, String>.from(u.queryParameters);
-        qp['api_key'] = apiKey!.trim();
-        return u.replace(queryParameters: qp).toString();
-      }
-    }
-    return resolved;
+  bool isServiceUrl(String url) {
+    final base = Uri.tryParse(_cleanBase());
+    final uri = Uri.tryParse(resolveUrl(url));
+    return base != null &&
+        uri != null &&
+        (base.scheme == 'http' || base.scheme == 'https') &&
+        base.host.isNotEmpty &&
+        base.userInfo.isEmpty &&
+        !base.hasQuery &&
+        !base.hasFragment &&
+        uri.userInfo.isEmpty &&
+        uri.scheme == base.scheme &&
+        uri.host == base.host &&
+        uri.port == base.port;
   }
+
+  Map<String, String> headersFor(String url) {
+    final key = apiKey?.trim() ?? '';
+    return {if (key.isNotEmpty && isServiceUrl(url)) 'X-OmniDown-Key': key};
+  }
+
+  Uri _endpoint(String path) {
+    final url = resolveUrl('/api/v1/$path');
+    if (!isServiceUrl(url)) throw const DownloadFailure('请检查服务地址');
+    return Uri.parse(url);
+  }
+
+  Future<Map<String, dynamic>> _api(
+    String path, {
+    String method = 'GET',
+    Map<String, dynamic>? body,
+    int seconds = 15,
+    DownloadCancelToken? token,
+  }) async {
+    token?.check();
+    final uri = _endpoint(path);
+    final client = http.Client();
+    try {
+      final request = http.Request(method, uri)
+        ..followRedirects = false
+        ..headers.addAll(headersFor(uri.toString()));
+      if (body != null) {
+        request.headers['Content-Type'] = 'application/json';
+        request.bodyBytes = utf8.encode(jsonEncode(body));
+      }
+      final work = client
+          .send(request)
+          .then((response) async {
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+              unawaited(
+                response.stream.listen(null, onError: (Object _) {}).cancel(),
+              );
+              throw DownloadFailure.response(
+                response.statusCode,
+                response.headers,
+              );
+            }
+            final bytes = await response.stream.toBytes();
+            if (bytes.isEmpty) return <String, dynamic>{};
+            return jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+          })
+          .timeout(Duration(seconds: seconds));
+      return await (token == null ? work : token._wait(work));
+    } catch (error) {
+      token?.check();
+      throw _safeFailure(error);
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<Map<String, dynamic>> diagnostics() => _api('system/diagnostics');
 
   Future<bool> _quickTcpProbe(Uri uri, Duration timeout) async {
     if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -115,20 +213,7 @@ class OmniDownApiService {
     if (isStandaloneMode) {
       throw const SocketException('Standalone direct mode enabled');
     }
-    final uri = Uri.parse('${_cleanBase()}/api/v1/health');
-    final probeTimeout = uri.host == '10.0.2.2'
-        ? const Duration(milliseconds: 900)
-        : const Duration(milliseconds: 2200);
-    if (!await _quickTcpProbe(uri, probeTimeout)) {
-      throw SocketException('Backend ${uri.host}:${uri.port} unreachable');
-    }
-    final resp = await http
-        .get(uri, headers: _authHeaders())
-        .timeout(const Duration(seconds: 4));
-    if (resp.statusCode != 200) {
-      throw Exception('HTTP ${resp.statusCode}');
-    }
-    return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+    return _api('health', seconds: 4);
   }
 
   Future<ExtractBatchResult> _runOfflineFallback(String text) async {
@@ -153,39 +238,26 @@ class OmniDownApiService {
       return _runOfflineFallback(text);
     }
 
-    final uri = Uri.parse('${_cleanBase()}/api/v1/extract');
-    // Fast TCP probe prevents 45-second blackhole hangs on unreachable LAN/10.0.2.2 IPs
+    final uri = _endpoint('extract');
     final probeTimeout = uri.host == '10.0.2.2'
         ? const Duration(milliseconds: 900)
         : const Duration(milliseconds: 2200);
     if (!await _quickTcpProbe(uri, probeTimeout)) {
       return _runOfflineFallback(text);
     }
-
-    http.Response resp;
+    final Map<String, dynamic> decoded;
     try {
-      resp = await http
-          .post(
-            uri,
-            headers: _authHeaders(json: true),
-            body: jsonEncode({
-              'text': text,
-              'quality_preset': preset,
-              'force_h264': forceH264,
-              'cookies': localCookies.isNotEmpty ? localCookies : null,
-            }),
-          )
-          .timeout(const Duration(seconds: 45));
-    } on SocketException {
-      return _runOfflineFallback(text);
-    } on TimeoutException {
-      return _runOfflineFallback(text);
-    }
-
-    final decoded =
-        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-    if (resp.statusCode >= 400) {
-      throw Exception(decoded['detail']?.toString() ?? 'HTTP ${resp.statusCode}');
+      decoded = await _api(
+        'extract',
+        method: 'POST',
+        seconds: 45,
+        body: {'text': text, 'quality_preset': preset, 'force_h264': forceH264},
+      );
+    } on DownloadFailure catch (error) {
+      if (error.status == 408 || error.network) {
+        return _runOfflineFallback(text);
+      }
+      rethrow;
     }
 
     final urls = (decoded['detected_urls'] as List<dynamic>? ?? [])
@@ -202,94 +274,50 @@ class OmniDownApiService {
     return ExtractBatchResult(detectedUrls: urls, items: items, errors: errors);
   }
 
-  Future<PlaylistInspectResult> inspectPlaylist(String url,
-      {int limit = 50}) async {
-    final uri = Uri.parse('${_cleanBase()}/api/v1/playlist/inspect');
-    final resp = await http
-        .post(
-          uri,
-          headers: _authHeaders(json: true),
-          body: jsonEncode({'url': url, 'limit': limit}),
-        )
-        .timeout(const Duration(seconds: 25));
-    final decoded =
-        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-    if (resp.statusCode >= 400) {
-      throw Exception(decoded['detail']?.toString() ?? 'HTTP ${resp.statusCode}');
-    }
-    return PlaylistInspectResult.fromJson(decoded);
+  Future<PlaylistInspectResult> inspectPlaylist(
+    String url, {
+    int limit = 50,
+  }) async {
+    return PlaylistInspectResult.fromJson(
+      await _api(
+        'playlist/inspect',
+        method: 'POST',
+        seconds: 25,
+        body: {'url': url, 'limit': limit},
+      ),
+    );
   }
 
   Future<ExtractedMedia> ugeSniff(String url) async {
-    final uri = Uri.parse('${_cleanBase()}/api/v1/uge/sniff');
-    final resp = await http
-        .post(
-          uri,
-          headers: _authHeaders(json: true),
-          body: jsonEncode({'url': url, 'wait_ms': 3500}),
-        )
-        .timeout(const Duration(seconds: 30));
-    final decoded =
-        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-    if (resp.statusCode >= 400) {
-      throw Exception(decoded['detail']?.toString() ?? 'HTTP ${resp.statusCode}');
-    }
-    return ExtractedMedia.fromJson(decoded);
+    return ExtractedMedia.fromJson(
+      await _api(
+        'uge/sniff',
+        method: 'POST',
+        seconds: 30,
+        body: {'url': url, 'wait_ms': 3500},
+      ),
+    );
   }
 
-  Future<Map<String, dynamic>> hotUpdateYtDlp() async {
-    final uri = Uri.parse('${_cleanBase()}/api/v1/system/update-ytdlp');
-    final resp = await http
-        .post(uri, headers: _authHeaders())
-        .timeout(const Duration(seconds: 50));
-    final decoded =
-        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-    if (resp.statusCode >= 400) {
-      throw Exception(decoded['detail']?.toString() ?? '热更新失败');
-    }
-    return decoded;
-  }
+  Future<Map<String, dynamic>> hotUpdateYtDlp() =>
+      _api('system/update-ytdlp', method: 'POST', seconds: 50);
 
-  Future<Map<String, dynamic>> importLocalBrowserCookies(String browser) async {
-    final uri =
-        Uri.parse('${_cleanBase()}/api/v1/settings/browser-cookies/import');
-    final resp = await http
-        .post(
-          uri,
-          headers: _authHeaders(json: true),
-          body: jsonEncode({'browser': browser}),
-        )
-        .timeout(const Duration(seconds: 20));
-    final decoded =
-        jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-    if (resp.statusCode >= 400) {
-      throw Exception(decoded['detail']?.toString() ?? '读取本机浏览器失败');
-    }
-    return decoded;
-  }
+  Future<Map<String, dynamic>> importLocalBrowserCookies(String browser) =>
+      _api(
+        'settings/browser-cookies/import',
+        method: 'POST',
+        seconds: 20,
+        body: {'browser': browser},
+      );
 
-  Future<Map<String, dynamic>> fetchCookieStatus() async {
-    final uri = Uri.parse('${_cleanBase()}/api/v1/settings/cookies');
-    final resp = await http
-        .get(uri, headers: _authHeaders())
-        .timeout(const Duration(seconds: 6));
-    if (resp.statusCode != 200) {
-      throw Exception('HTTP ${resp.statusCode}');
-    }
-    return jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
-  }
+  Future<Map<String, dynamic>> fetchCookieStatus() =>
+      _api('settings/cookies', seconds: 6);
 
   Future<void> saveCookie(String platform, String cookie) async {
-    final uri = Uri.parse('${_cleanBase()}/api/v1/settings/cookies');
-    final resp = await http
-        .post(
-          uri,
-          headers: _authHeaders(json: true),
-          body: jsonEncode({'platform': platform, 'cookie': cookie}),
-        )
-        .timeout(const Duration(seconds: 8));
-    if (resp.statusCode >= 400) {
-      throw Exception('HTTP ${resp.statusCode}');
+    if (cookie.isEmpty) {
+      localCookies.remove(platform);
+    } else {
+      localCookies[platform] = cookie;
     }
   }
 
@@ -328,68 +356,94 @@ class OmniDownApiService {
 
   Future<void> markArchived(ExtractedMedia item) async {
     if (isStandaloneMode) return;
-    final response = await http.post(
-      Uri.parse('${_cleanBase()}/api/v1/archive/mark'),
-      headers: _authHeaders(json: true),
-      body: jsonEncode({
+    await _api(
+      'archive/mark',
+      method: 'POST',
+      seconds: 6,
+      body: {
         'source_url': item.sourceUrl,
         'platform': item.platform,
         'title': item.title,
         'author': item.author,
-      }),
-    ).timeout(const Duration(seconds: 6));
-    if (response.statusCode != 200) {
-      throw Exception('HTTP ${response.statusCode}');
+      },
+    );
+  }
+
+  Future<Uint8List> thumbnail(String url) async {
+    final uri = Uri.tryParse(resolveUrl(url));
+    if (uri == null ||
+        !isServiceUrl(url) ||
+        uri.path != _endpoint('thumb').path) {
+      throw const DownloadFailure('缩略图地址无效');
+    }
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', uri)
+        ..followRedirects = false
+        ..headers.addAll(headersFor(url));
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) {
+        throw DownloadFailure.response(response.statusCode, response.headers);
+      }
+      if (!(response.headers['content-type'] ?? '').toLowerCase().startsWith(
+        'image/',
+      )) {
+        throw const DownloadFailure('缩略图格式无效');
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.stream.timeout(
+        const Duration(seconds: 15),
+      )) {
+        if (bytes.length + chunk.length > 10 * 1024 * 1024) {
+          throw const DownloadFailure('缩略图过大');
+        }
+        bytes.add(chunk);
+      }
+      return bytes.takeBytes();
+    } catch (error) {
+      throw _safeFailure(error);
+    } finally {
+      client.close();
     }
   }
 
-  Future<String> _pollAsyncTranscodeJob({
-    required Map<String, dynamic> payload,
-    required DownloadCancelToken cancelToken,
-    required void Function(double progress, String label) onProgress,
-  }) async {
-    final createResp = await http.post(
-      Uri.parse('${_cleanBase()}/api/v1/jobs'),
-      headers: _authHeaders(json: true),
-      body: jsonEncode(payload),
-    );
-    final job =
-        jsonDecode(utf8.decode(createResp.bodyBytes)) as Map<String, dynamic>;
-    if (createResp.statusCode >= 400) {
-      throw Exception(job['detail']?.toString() ?? '转码任务提交失败');
-    }
-    final jobId = job['job_id'].toString();
-    var delay = const Duration(milliseconds: 1500);
+  final _active = <String, (DownloadCancelToken, Future<void>)>{};
 
-    while (true) {
-      if (cancelToken.isCanceled) throw const DownloadCanceledException();
-      if (cancelToken.isPaused) throw const DownloadPausedException(0);
-      await Future<void>.delayed(delay);
-      final stResp = await http.get(
-        Uri.parse('${_cleanBase()}/api/v1/jobs/$jobId'),
-        headers: _authHeaders(),
-      );
-      if (stResp.statusCode == 429) {
-        final retry = int.tryParse(stResp.headers['retry-after'] ?? '') ?? 5;
-        delay = Duration(seconds: retry.clamp(1, 120).toInt());
-        continue;
+  Future<void> _deleteJob(String? id) async {
+    if (id == null || isStandaloneMode || !_validJob(id)) return;
+    try {
+      await _api('jobs/$id', method: 'DELETE', seconds: 6);
+    } on DownloadFailure catch (error) {
+      if (error.status != 404 && error.status != 410) rethrow;
+    }
+  }
+
+  bool _validJob(String id) => RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(id);
+
+  Future<void> cancelTransfer(ExtractedMedia item, String transferKey) async {
+    final running = _active[transferKey];
+    if (running != null) {
+      running.$1.cancel();
+      await running.$2;
+      return;
+    }
+    final relative = item.activeRelativePath;
+    final id = item.jobId ?? item.requestId;
+    item.jobId = item.requestId = null;
+    try {
+      if (relative != null && relative.isNotEmpty) {
+        await _PartialFile(
+          await resolveDownloadDirectory(),
+          relative,
+          transferKey,
+        ).reset();
       }
-      delay = const Duration(milliseconds: 1500);
-      final st =
-          jsonDecode(utf8.decode(stResp.bodyBytes)) as Map<String, dynamic>;
-      if (stResp.statusCode >= 400) {
-        throw Exception(st['detail']?.toString() ?? '查询转码状态失败');
-      }
-      final status = st['status']?.toString() ?? '';
-      final pct = ((st['progress_pct'] as num?)?.toDouble() ?? 0.0) / 100.0;
-      final stage = st['stage']?.toString() ?? '转码中…';
-      onProgress(pct.clamp(0.02, 0.99), '$stage (${(pct * 100).round()}%)');
-      if (status == 'failed') {
-        throw Exception(st['error']?.toString() ?? 'FFmpeg 处理失败');
-      }
-      if (status == 'completed' && st['download_url'] != null) {
-        return st['download_url'].toString();
-      }
+    } catch (error) {
+      throw _safeFailure(error);
+    } finally {
+      await _deleteJob(id);
     }
   }
 
@@ -408,157 +462,180 @@ class OmniDownApiService {
     bool isVideo = true,
     Map<String, String>? extraHeaders,
     Map<String, dynamic>? customJobPayload,
+    String? transferKey,
+    ExtractedMedia? item,
+    Future<void> Function()? onCheckpoint,
   }) async {
-    var effectiveUrl = relativeOrFullUrl;
-    final baseDir = await resolveDownloadDirectory();
-    final targetFile =
-        File('${baseDir.path}${Platform.pathSeparator}$relativeTargetPath');
-    await targetFile.parent.create(recursive: true);
-    final partFile = File('${targetFile.path}.part');
-    final filenameOnly = targetFile.uri.pathSegments.last;
-
-    if (customJobPayload != null) {
-      final jobBody = Map<String, dynamic>.from(customJobPayload);
-      jobBody['filename'] ??= filenameOnly;
-      effectiveUrl = await _pollAsyncTranscodeJob(
-        payload: jobBody,
-        cancelToken: cancelToken,
-        onProgress: onProgress,
-      );
-    } else {
-      final tok = extractToken(relativeOrFullUrl);
-      if (tok != null &&
-          (relativeOrFullUrl.contains('/api/v1/audio') ||
-              relativeOrFullUrl.contains('/api/v1/gif') ||
-              (forceH264 &&
-                  isVideo &&
-                  relativeOrFullUrl.contains('/api/v1/stream')))) {
-        final mode = relativeOrFullUrl.contains('/api/v1/gif')
-            ? 'gif'
-            : (relativeOrFullUrl.contains('/api/v1/audio')
-                ? 'mp3'
-                : 'h264_mp4');
-        effectiveUrl = await _pollAsyncTranscodeJob(
-          payload: {
-            'token': tok,
-            'mode': mode,
-            'filename': filenameOnly,
-            'use_aria2': true,
-          },
-          cancelToken: cancelToken,
-          onProgress: onProgress,
-        );
-      }
-    }
-
-    final fullUrl = resolveUrl(effectiveUrl);
-    final client = http.Client();
-    IOSink? sink;
-    var existingBytes = 0;
-    if (await partFile.exists()) {
-      existingBytes = await partFile.length();
+    final key =
+        transferKey ??
+        jsonEncode([
+          item?.taskId,
+          relativeOrFullUrl,
+          relativeTargetPath,
+          customJobPayload,
+          forceH264,
+          isVideo,
+        ]);
+    if (_active.containsKey(key)) throw const DownloadFailure('任务正在下载');
+    final finished = Completer<void>();
+    _active[key] = (cancelToken, finished.future);
+    _PartialFile? partial;
+    String? job = item?.jobId;
+    String? request = item?.requestId;
+    Future<void> clearJob() async {
+      job = request = null;
+      item?.jobId = null;
+      item?.requestId = null;
+      await onCheckpoint?.call();
     }
 
     try {
-      final request = http.Request('GET', Uri.parse(fullUrl));
-      if (extraHeaders != null) {
-        request.headers.addAll(extraHeaders);
-      }
-      if (fullUrl.startsWith(_cleanBase())) {
-        request.headers.addAll(_authHeaders());
-      }
-      if (existingBytes > 0) {
-        request.headers['Range'] = 'bytes=$existingBytes-';
-      }
-      final response = await client.send(request);
-      if (response.statusCode >= 400) {
-        throw Exception('下载失败 (HTTP ${response.statusCode})');
-      }
-
-      final appendMode = existingBytes > 0 && response.statusCode == 206;
-      if (!appendMode) {
-        existingBytes = 0;
-      }
-
-      final contentLen = response.contentLength ?? 0;
-      final total = contentLen > 0 ? existingBytes + contentLen : 0;
-      var received = existingBytes;
-      var sessionBytes = 0;
-      final sw = Stopwatch()..start();
-
-      final activeSink = partFile.openWrite(
-          mode: appendMode ? FileMode.append : FileMode.write);
-      sink = activeSink;
-
-      await for (final chunk in response.stream) {
-        if (cancelToken.isCanceled) {
-          await activeSink.close();
-          sink = null;
-          if (await partFile.exists()) await partFile.delete();
-          throw const DownloadCanceledException();
+      final root = await resolveDownloadDirectory();
+      partial = _PartialFile(root, relativeTargetPath, key);
+      cancelToken.check();
+      await partial.target.parent.create(recursive: true);
+      var url = relativeOrFullUrl;
+      Map<String, dynamic>? payload;
+      if (customJobPayload != null) {
+        payload = Map.of(customJobPayload)..remove('cookies');
+      } else if (isServiceUrl(url)) {
+        final token = extractToken(url);
+        final path = Uri.parse(resolveUrl(url)).path;
+        final mode = path == _endpoint('audio').path
+            ? 'mp3'
+            : path == _endpoint('gif').path
+            ? 'gif'
+            : forceH264 && isVideo && path == _endpoint('stream').path
+            ? 'h264_mp4'
+            : null;
+        if (token != null && mode != null) {
+          payload = {'token': token, 'mode': mode, 'use_aria2': true};
         }
-        if (cancelToken.isPaused) {
-          await activeSink.flush();
-          await activeSink.close();
-          sink = null;
-          throw DownloadPausedException(received);
+      }
+      if (payload != null || job != null) {
+        Map<String, dynamic>? state;
+        if (job == null) {
+          request ??= _requestId();
+          item?.requestId = request;
+          await onCheckpoint?.call();
+          final body = payload!;
+          body['filename'] ??= paths.basename(relativeTargetPath);
+          body['request_id'] = request;
+          state = await _retry<Map<String, dynamic>>(
+            cancelToken,
+            () => _api('jobs', method: 'POST', body: body, token: cancelToken),
+          );
+          job = state['job_id'] as String?;
+          if (job != null && _validJob(job!)) {
+            item?.jobId = job;
+            await onCheckpoint?.call();
+          }
         }
-
-        activeSink.add(chunk);
-        received += chunk.length;
-        sessionBytes += chunk.length;
-
-        final secs = sw.elapsedMilliseconds / 1000.0;
-        final speed = secs > 0.1 ? sessionBytes / secs : 0.0;
-        final pct = total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
-        final text = total > 0
-            ? '${(pct * 100).round()}% · ${_fmtBytes(received)} / ${_fmtBytes(total)} · ${_fmtBytes(speed)}/s'
-            : '${_fmtBytes(received)} · ${_fmtBytes(speed)}/s';
-        onProgress(pct, text);
+        final id = job;
+        if (id == null || !_validJob(id)) {
+          await clearJob();
+          throw const DownloadFailure('无效的转码任务编号');
+        }
+        while (true) {
+          cancelToken.check();
+          state ??= await _retry<Map<String, dynamic>>(
+            cancelToken,
+            () => _api('jobs/$id', token: cancelToken),
+          );
+          final status = state['status'];
+          if (status == 'completed') {
+            final output = state['download_url'];
+            if (output is! String ||
+                !isServiceUrl(output) ||
+                Uri.parse(resolveUrl(output)).path !=
+                    _endpoint('jobs/$id/download').path) {
+              await clearJob();
+              throw const DownloadFailure('转码结果已失效', status: 410);
+            }
+            url = output;
+            break;
+          }
+          if (status != 'queued' && status != 'running') {
+            await clearJob();
+            if (status == 'expired' || state['error_code'] == 'expired') {
+              throw const DownloadFailure('转码链接已过期', status: 410);
+            }
+            throw DownloadFailure(switch (status) {
+              'cancelled' || 'canceled' => '服务端任务已取消',
+              'interrupted' => '服务端任务已中断，请重试',
+              'failed' => switch (state['error_code']) {
+                'network' => '服务端网络中断，请稍后重试',
+                'storage' => '服务端空间不足，请清理后重试',
+                'component' => '服务端组件不可用，请检查 FFmpeg',
+                'invalid_media' => '成片校验失败，请更换画质或格式',
+                _ => '转码失败，请重试或更换格式',
+              },
+              _ => '转码任务状态无效',
+            });
+          }
+          final pct = ((state['progress_pct'] as num? ?? 0) / 100).clamp(
+            0.0,
+            0.99,
+          );
+          onProgress(
+            pct,
+            status == 'queued' ? '等待转码' : '转码中 ${(pct * 100).round()}%',
+          );
+          await cancelToken._delay(const Duration(milliseconds: 1500));
+          state = null;
+        }
       }
-
-      await activeSink.flush();
-      await activeSink.close();
-      sink = null;
-
-      var finalFile = targetFile;
-      if (await finalFile.exists()) {
-        final ts = DateTime.now().millisecondsSinceEpoch;
-        final path = finalFile.path;
-        final dot = path.lastIndexOf('.');
-        finalFile = dot > 0
-            ? File('${path.substring(0, dot)}_$ts${path.substring(dot)}')
-            : File('${path}_$ts');
+      final saved = await _NativeTransfer(
+        this,
+        partial,
+        cancelToken,
+        onProgress,
+      ).receive(url, extraHeaders);
+      // The caller checkpoints the published path before advancing to the next gallery entry.
+      if (item?.savingGallery == true) {
+        item?.jobId = null;
+        item?.requestId = null;
       }
-      await partFile.rename(finalFile.path);
-      return finalFile.path;
+      return saved;
+    } on DownloadPausedException {
+      rethrow;
+    } on DownloadCanceledException {
+      final id = job ?? request;
+      try {
+        await partial?.reset();
+        await clearJob();
+      } finally {
+        try {
+          await _deleteJob(id);
+        } on DownloadFailure {
+          // The server may be offline. Local cancellation still takes effect.
+        }
+      }
+      rethrow;
+    } catch (error) {
+      final failure = _safeFailure(error);
+      if ((failure.expired || failure.status == 409 || failure.status == 422) &&
+          (job != null || request != null)) {
+        await clearJob();
+      }
+      throw failure;
     } finally {
-      await sink?.close();
-      client.close();
+      _active.remove(key);
+      finished.complete();
     }
   }
 
   Future<Directory> resolveDownloadDirectory() async {
     if (customSaveDir != null && customSaveDir!.trim().isNotEmpty) {
       final d = Directory(customSaveDir!.trim());
-      try {
-        await d.create(recursive: true);
-        return d;
-      } catch (_) {}
+      return d.create(recursive: true);
     }
     if (!kIsWeb && Platform.isAndroid) {
-      final publicDownloads =
-          Directory('/storage/emulated/0/Download/OmniDown');
-      try {
-        await publicDownloads.create(recursive: true);
-        final probe = File('${publicDownloads.path}/.probe');
-        await probe.writeAsString('ok');
-        await probe.delete();
-        return publicDownloads;
-      } catch (_) {
-        final ext = await getExternalStorageDirectory();
-        if (ext != null) return Directory('${ext.path}/Downloads');
-      }
+      // Only verified MediaStore publications become visible in public storage.
+      final ext = await getExternalStorageDirectory();
+      if (ext != null) return Directory('${ext.path}/Downloads/.exports');
+      final docs = await getApplicationDocumentsDirectory();
+      return Directory('${docs.path}/OmniDown/.exports');
     }
     try {
       final dl = await getDownloadsDirectory();
@@ -601,8 +678,7 @@ class OmniDownApiService {
   }
 
   static String _sanitizeSegment(String name, int maxLen) {
-    final cleaned =
-        name.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), '_').trim();
+    final cleaned = name.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), '_').trim();
     if (cleaned.isEmpty) return 'omnidown';
     return cleaned.length > maxLen ? cleaned.substring(0, maxLen) : cleaned;
   }

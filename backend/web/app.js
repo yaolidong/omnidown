@@ -1,4 +1,4 @@
-/* OmniDown v3.4.1 Web / PWA Client */
+/* OmniDown v3.5.0 Web / PWA Client */
 (() => {
   "use strict";
 
@@ -60,14 +60,16 @@
       if ([40, 80, 200].includes(Number(p.largeFileMb))) {
         state.largeFileMb = Number(p.largeFileMb);
       }
-      if (typeof p.apiKey === "string") {
-        state.apiKey = p.apiKey;
-      }
+      state.apiKey = sessionStorage.getItem("omnidown_session") ||
+        (typeof p.apiKey === "string" ? p.apiKey : "");
+      localStorage.removeItem("omnidown_prefs_v2");
     } catch (_) {}
   }
 
   function savePrefs() {
     try {
+      if (state.apiKey) sessionStorage.setItem("omnidown_session", state.apiKey);
+      else sessionStorage.removeItem("omnidown_session");
       localStorage.setItem(
         PREFS_KEY,
         JSON.stringify({
@@ -78,20 +80,57 @@
           namingTemplate: state.namingTemplate,
           maxConcurrency: state.maxConcurrency,
           largeFileMb: state.largeFileMb,
-          apiKey: state.apiKey,
         })
       );
     } catch (_) {}
   }
 
-  function withAuthUrl(rawUrl) {
-    if (!rawUrl || !state.apiKey) return rawUrl;
-    if (!rawUrl.startsWith("/") && !rawUrl.startsWith(window.location.origin)) {
-      return rawUrl;
+  function localPath(raw) {
+    const u = new URL(raw, location.origin);
+    if (u.origin !== location.origin || !u.pathname.startsWith("/api/v1/")) {
+      throw new Error("仅可连接当前 OmniDown 服务");
     }
-    const u = new URL(rawUrl, window.location.origin);
-    u.searchParams.set("api_key", state.apiKey);
+    u.searchParams.delete("api_key");
+    u.searchParams.delete("ticket");
     return u.pathname + u.search;
+  }
+
+  async function nativeHandoff(raw, filename, signal) {
+    const u = new URL(localPath(raw), location.origin);
+    if (state.apiKey) {
+      const res = await apiFetch("/api/v1/download-ticket", {
+        method: "POST", signal, headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({path: u.pathname + u.search}),
+      });
+      if (!res.ok) throw new Error("未能授权下载，请检查访问密钥");
+      u.searchParams.set("ticket", (await res.json()).ticket);
+    }
+    if (!signal?.aborted) directBrowserDownload(u.toString(), filename);
+  }
+
+  function previewSource(raw) {
+    if (!raw) return "";
+    try {
+      const url = new URL(raw, location.origin);
+      if (!["http:", "https:"].includes(url.protocol)) return "";
+      if (url.origin === location.origin) {
+        const attr = state.apiKey ? "data-preview" : "src";
+        return `${attr}="${escapeHtml(localPath(raw))}"`;
+      }
+      return `src="${escapeHtml(url.href)}" referrerpolicy="no-referrer"`;
+    } catch (_) { return ""; }
+  }
+
+  async function showPreview(img) {
+    try {
+      const res = await apiFetch(img.dataset.preview);
+      if (!res.ok || !img.isConnected) return;
+      const blob = await res.blob();
+      if (!img.isConnected) return;
+      const url = URL.createObjectURL(blob);
+      img.onload = img.onerror = () => URL.revokeObjectURL(url);
+      img.src = url;
+    } catch (_) { /* Thumbnails are optional. */ }
   }
 
   async function apiFetch(url, options = {}) {
@@ -99,10 +138,10 @@
     if (state.apiKey) {
       hdrs["X-OmniDown-Key"] = state.apiKey;
     }
-    const resp = await fetch(url, { ...options, headers: hdrs });
+    const resp = await fetch(localPath(url), { ...options, headers: hdrs, redirect: "error" });
     if (resp.status === 401) {
       toast("该服务启用了访问密钥保护，请在「偏好与引擎」中填写 API Key", "error");
-      openPrefsModal();
+      if ($("modal-prefs").hidden) openPrefsModal();
       setTimeout(() => $("input-api-key") && $("input-api-key").focus(), 80);
     }
     return resp;
@@ -129,8 +168,11 @@
         state.items = list
           .filter((it) => it && !it._skeleton)
           .map((it) => {
-            if (it._progress && it._progress.active) {
-              it._progress = null;
+            delete it._chunks;
+            it._receivedBytes = 0;
+            if (it._progress?.active) {
+              it._progress = it._dlTargetUrl ? { ...it._progress, queued: false, paused: true,
+                label: it._jobId ? "可继续查询原转码任务" : "下载中断，继续时将核对缓存" } : null;
             }
             return it;
           });
@@ -140,18 +182,23 @@
 
   function saveQueue() {
     try {
+      let history = 0;
       const persist = state.items
-        .filter((it) => !it._skeleton)
-        .slice(0, 80)
+        .filter((it) => !it._skeleton && (!it._completed || ++history <= 80))
         .map((it) => {
           const copy = { ...it };
           delete copy._chunks;
+          delete copy.raw_metadata;
+          delete copy.direct_headers;
           delete copy._receivedBytes;
           delete copy._totalBytes;
           return copy;
         });
       localStorage.setItem(STORAGE_KEY, JSON.stringify(persist));
-    } catch (_) {}
+    } catch (_) {
+      if (!state.storageWarning) toast("本地存储空间不足，部分进度可能无法恢复", "error");
+      state.storageWarning = true;
+    }
   }
 
   function toast(message, kind = "info") {
@@ -239,16 +286,13 @@
     return `${cleanBase}${suffix}`;
   }
 
-  function decorateStreamUrl(rawUrl, filename, isVideo = true) {
+  function decorateStreamUrl(rawUrl, filename, isVideo, forceH264) {
     const u = new URL(rawUrl, window.location.origin);
     if (filename) u.searchParams.set("filename", filename);
-    if (isVideo && state.forceH264 && u.pathname.endsWith("/stream")) {
+    if (isVideo && forceH264 && u.pathname.endsWith("/stream")) {
       u.searchParams.set("h264", "true");
     }
-    if (state.apiKey) {
-      u.searchParams.set("api_key", state.apiKey);
-    }
-    return u.pathname + u.search;
+    return localPath(u);
   }
 
   function extractTokenFromUrl(rawUrl) {
@@ -366,22 +410,32 @@
     }
   }
 
+  function publicSource(raw) {
+    try {
+      const u = new URL(raw);
+      const safe = new URL(u.origin + u.pathname);
+      for (const key of ["p", "v"]) {
+        if (u.searchParams.has(key)) safe.searchParams.set(key, u.searchParams.get(key));
+      }
+      return safe.toString();
+    } catch (_) { return ""; }
+  }
+
   function exportMetadataJson(item) {
     const payload = {
       platform: item.platform,
       title: item.title,
       author: item.author,
       author_handle: item.author_handle,
-      source_url: item.source_url,
-      resolved_url: item.resolved_url,
+      source_url: publicSource(item.source_url),
+      resolved_url: publicSource(item.resolved_url),
       duration_seconds: item.duration_seconds,
       media_kind: item.media_kind,
-      subtitles: item.subtitles,
+      subtitles: (item.subtitles || []).map(({lang, label}) => ({lang, label})),
       chapters: item.chapters,
       sponsor_segments: item.sponsor_segments,
       extractor_engine: item.extractor_engine,
       created_at: item.created_at,
-      raw_metadata: item.raw_metadata,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     saveBlob(blob, formatFilename(item, ".json", "meta"));
@@ -397,14 +451,15 @@
     item._completed = false;
     item._handedOff = false;
     item._failed = false;
-    if (opts.isVideo && state.forceH264 && !opts.jobPayload && rawUrl.includes("/api/v1/stream")) {
+    opts.forceH264 ??= state.forceH264;
+    if (opts.isVideo && opts.forceH264 && !opts.jobPayload && rawUrl.includes("/api/v1/stream")) {
       filename = filename.replace(/\.[^.]+$/, ".mp4");
     }
     const jobSig = opts.jobPayload ? JSON.stringify(opts.jobPayload) : "";
-    if (item._dlTargetUrl !== rawUrl || item._dlJobSig !== jobSig || item._dlFilename !== filename) {
-      item._chunks = [];
-      item._receivedBytes = 0;
-      item._totalBytes = 0;
+    if (item._dlTargetUrl !== rawUrl || (item._dlJobSig || "") !== jobSig ||
+        item._dlFilename !== filename || item._dlOpts?.forceH264 !== opts.forceH264) {
+      cancelServerJob(item);
+      transfers.discard(item);
       item._dlTargetUrl = rawUrl;
       item._dlJobSig = jobSig;
       item._dlFilename = filename;
@@ -422,6 +477,7 @@
       if (!dlWaitQueue.some((q) => q.item.task_id === item.task_id)) {
         dlWaitQueue.push({ item, rawUrl, filename, opts });
       }
+      saveQueue();
       renderQueue();
       return;
     }
@@ -438,195 +494,44 @@
     }
   }
 
-  async function runAsyncFfmpegJob(item, jobPayload, controller) {
-    item._progress = { active: true, paused: false, pct: 5, label: "提交服务端高速处理队列…" };
-    renderQueue();
-    const createResp = await apiFetch("/api/v1/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(jobPayload),
-      signal: controller.signal,
-    });
-    const job = await createResp.json();
-    if (!createResp.ok) throw new Error(job.detail || "创建转码任务失败");
+  const transfers = window.OmniTransfer.engine({
+    api: apiFetch, save: saveQueue, update: updateProgressDOM, render: renderQueue,
+    filenameUrl: decorateStreamUrl, handoff: nativeHandoff, saveBlob, size: formatBytes,
+    threshold: () => state.largeFileMb * 1024 * 1024,
+  });
 
-    let delay = 1500;
-    while (true) {
-      if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      await new Promise((r) => setTimeout(r, delay));
-      const stResp = await apiFetch(`/api/v1/jobs/${job.job_id}`, { signal: controller.signal });
-      if (stResp.status === 429) {
-        const retry = Number(stResp.headers.get("Retry-After"));
-        delay = Math.max(1500, Math.min(120000, (retry || 5) * 1000));
-        continue;
-      }
-      delay = 1500;
-      const st = await stResp.json();
-      if (!stResp.ok) throw new Error(st.detail || "查询进度失败");
-      if (st.status === "failed") throw new Error(st.error || "FFmpeg 处理失败");
-      item._progress = {
-        active: true,
-        paused: false,
-        pct: st.progress_pct || 15,
-        label: `${st.stage || "处理中…"} (${st.progress_pct || 0}%)`,
-      };
-      updateProgressDOM(item);
-      if (st.status === "completed" && st.download_url) {
-        return withAuthUrl(st.download_url);
-      }
-    }
+  function cancelServerJob(item) {
+    const id = item._jobId || item._requestId;
+    item._jobId = item._requestId = null;
+    if (id) apiFetch(`/api/v1/jobs/${encodeURIComponent(id)}`, {method: "DELETE"})
+      .catch(() => toast("任务已从本地移除，请检查服务端是否仍在处理", "info"));
   }
 
-  async function startDownloadWorker(item, rawUrl, filename, opts = {}) {
+  async function startDownloadWorker(item) {
     activeDownloadsCount += 1;
     const controller = new AbortController();
     dlControllers.set(item.task_id, controller);
-
-    const isVideo = opts.isVideo !== false;
-    let fetchUrl = decorateStreamUrl(rawUrl, filename, isVideo);
-    const thresholdBytes = state.largeFileMb * 1024 * 1024;
-
-    if (
-      !opts.jobPayload &&
-      opts.filesize &&
-      opts.filesize > thresholdBytes &&
-      !(state.forceH264 && isVideo)
-    ) {
-      activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
-      dlControllers.delete(item.task_id);
-      directBrowserDownload(fetchUrl, filename);
-      awaitSaveConfirmation(item, filename);
-      pumpWaitQueue();
-      return;
-    }
-
+    item._progress = {active: true, pct: item._progress?.pct || 0, label: "正在核对文件与进度…"};
+    saveQueue();
+    renderQueue();
     try {
-      const tok = extractTokenFromUrl(rawUrl);
-      if (opts.jobPayload) {
-        fetchUrl = await runAsyncFfmpegJob(item, opts.jobPayload, controller);
-      } else if (
-        tok &&
-        (rawUrl.includes("/api/v1/audio") ||
-          rawUrl.includes("/api/v1/gif") ||
-          (state.forceH264 && isVideo && rawUrl.includes("/api/v1/stream")))
-      ) {
-        const mode = rawUrl.includes("/api/v1/gif")
-          ? "gif"
-          : rawUrl.includes("/api/v1/audio")
-            ? "mp3"
-            : "h264_mp4";
-        fetchUrl = await runAsyncFfmpegJob(
-          item,
-          { token: tok, mode, filename, use_aria2: true },
-          controller
-        );
-      }
-
-      const startByte = item._receivedBytes || 0;
-      const reqHeaders = {};
-      if (startByte > 0) {
-        reqHeaders["Range"] = `bytes=${startByte}-`;
-      }
-
-      item._progress = {
-        active: true,
-        paused: false,
-        pct: item._totalBytes ? Math.round((startByte / item._totalBytes) * 100) : 8,
-        label: startByte > 0 ? `断点续传中 (${formatBytes(startByte)})…` : "接收媒体数据流…",
-      };
-      renderQueue();
-
-      const resp = await apiFetch(fetchUrl, { headers: reqHeaders, signal: controller.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-      if (startByte > 0 && resp.status === 200) {
-        item._chunks = [];
-        item._receivedBytes = 0;
-      }
-
-      const contentLen = Number(resp.headers.get("content-length") || 0);
-      const total = resp.status === 206 ? (item._receivedBytes || 0) + contentLen : contentLen;
-      if (total > 0) item._totalBytes = total;
-
-      if (total > thresholdBytes && (item._receivedBytes || 0) === 0) {
-        controller.abort("LARGE_FILE_OFFLOAD");
-        directBrowserDownload(fetchUrl, filename);
-        awaitSaveConfirmation(item, filename);
-        return;
-      }
-
-      if (!item._chunks) item._chunks = [];
-      if (!resp.body) {
-        const blob = await resp.blob();
-        saveBlob(blob, filename);
-      } else {
-        const reader = resp.body.getReader();
-        const startTs = performance.now();
-        let sessionBytes = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          item._chunks.push(value);
-          item._receivedBytes = (item._receivedBytes || 0) + value.byteLength;
-          sessionBytes += value.byteLength;
-
-          const elapsed = Math.max((performance.now() - startTs) / 1000, 0.1);
-          const speed = sessionBytes / elapsed;
-          const pct =
-            item._totalBytes > 0
-              ? Math.min(100, Math.round((item._receivedBytes / item._totalBytes) * 100))
-              : 50;
-          item._progress = {
-            active: true,
-            paused: false,
-            pct,
-            label: item._totalBytes
-              ? `${pct}% · ${formatBytes(item._receivedBytes)} / ${formatBytes(item._totalBytes)} · ${formatBytes(speed)}/s`
-              : `已接收 ${formatBytes(item._receivedBytes)} · ${formatBytes(speed)}/s`,
-          };
-          updateProgressDOM(item);
-        }
-        const contentType = resp.headers.get("content-type") || "application/octet-stream";
-        const blob = new Blob(item._chunks, { type: contentType });
-        saveBlob(blob, filename);
-      }
-
-      awaitSaveConfirmation(item, filename);
+      await transfers.run(item, controller.signal);
+      awaitSaveConfirmation(item, item._dlFilename);
     } catch (err) {
-      if (controller.signal.aborted) {
-        const reason = controller.signal.reason;
-        if (reason === "PAUSE") {
-          const pct = item._totalBytes
-            ? Math.round(((item._receivedBytes || 0) / item._totalBytes) * 100)
-            : 0;
-          item._progress = {
-            active: true,
-            paused: true,
-            pct,
-            label: `已暂停 · 已缓存 ${formatBytes(item._receivedBytes || 0)}`,
-          };
-          renderQueue();
-          return;
-        }
-        if (reason === "CANCEL") {
-          item._chunks = [];
-          item._receivedBytes = 0;
-          item._progress = null;
-          renderQueue();
-          toast("已取消下载", "info");
-          return;
-        }
-        if (reason === "LARGE_FILE_OFFLOAD") {
-          return;
-        }
+      if (controller.signal.reason === "PAUSE") {
+        item._progress = {active: true, paused: true, pct: item._progress?.pct || 0,
+          label: item._jobId ? "已暂停接收，服务端继续处理" : "已暂停，继续时将核对进度"};
+      } else if (controller.signal.reason === "CANCEL") {
+        transfers.discard(item);
+        item._progress = null;
+        item._failed = false;
+      } else {
+        item._failed = true;
+        item._progress = {active: false, pct: 0, label: `下载失败 · ${err.message}`};
+        toast(item._progress.label, "error");
       }
-      item._chunks = [];
-      item._receivedBytes = 0;
-      item._failed = true;
-      item._progress = { active: false, pct: 0, label: `下载失败 · ${err.message}` };
       saveQueue();
       renderQueue();
-      toast(item._progress.label, "error");
     } finally {
       dlControllers.delete(item.task_id);
       activeDownloadsCount = Math.max(0, activeDownloadsCount - 1);
@@ -639,6 +544,7 @@
     if (qIdx >= 0) {
       dlWaitQueue.splice(qIdx, 1);
       item._progress = { active: true, paused: true, pct: 0, label: "已暂停排队" };
+      saveQueue();
       renderQueue();
       return;
     }
@@ -655,12 +561,14 @@
     const qIdx = dlWaitQueue.findIndex((q) => q.item.task_id === item.task_id);
     if (qIdx >= 0) dlWaitQueue.splice(qIdx, 1);
     const ctrl = dlControllers.get(item.task_id);
+    cancelServerJob(item);
     if (ctrl) {
       ctrl.abort("CANCEL");
     } else {
-      item._chunks = [];
-      item._receivedBytes = 0;
+      transfers.discard(item);
       item._progress = null;
+      item._failed = false;
+      saveQueue();
       renderQueue();
     }
   }
@@ -681,6 +589,7 @@
   }
 
   function updateProgressDOM(item) {
+    updateSummary();
     const card = queueList.querySelector(`[data-task-id="${item.task_id}"]`);
     if (!card || !item._progress) return;
     const fill = card.querySelector(".progress-fill");
@@ -909,7 +818,29 @@
     opus: ".opus",
   };
 
+  function updateSummary() {
+    const running = state.items.filter(it => it._progress?.active);
+    const failures = state.items.filter(it => it._failed);
+    const awaiting = state.items.filter(it => it._handedOff);
+    const paused = running.filter(it => it._progress?.paused);
+    const done = state.items.filter(it => it._completed);
+    const summary = [];
+    if (running.length > paused.length) {
+      const mean = running.reduce((n,it) => n + (it._progress?.pct || 0), 0) / running.length;
+      summary.push(`处理中 ${running.length - paused.length} · 平均进度 ${Math.round(mean)}%`);
+    }
+    if (paused.length) summary.push(`暂停 ${paused.length}`);
+    if (awaiting.length) summary.push(`待确认 ${awaiting.length}`);
+    if (failures.length) summary.push(`失败 ${failures.length}`);
+    if (done.length) summary.push(`已保存 ${done.length}`);
+    $("transfer-summary").textContent = summary.join(" · ");
+    $("btn-retry-failed").hidden = !failures.length;
+    $("btn-resume-all").hidden = !paused.length;
+    $("transfer-toolbar").hidden = !summary.length;
+  }
+
   function renderQueue() {
+    updateSummary();
     const validCount = state.items.filter((x) => !x._skeleton && !x._error).length;
     queueCountBadge.textContent = String(validCount);
     btnDownloadAll.disabled = !state.items.some(pickDefaultDownload);
@@ -965,9 +896,9 @@
 
       card.className = `task-card${item._completed ? " is-done" : ""}`;
       const duration = formatDuration(item.duration_seconds);
-      const coverSrc = item.cover_url ? withAuthUrl(item.cover_url) : "";
+      const coverSrc = previewSource(item.cover_url);
       const thumbHtml = coverSrc
-        ? `<img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
+        ? `<img ${coverSrc} alt="${escapeHtml(item.title)}" loading="lazy" />`
         : `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="6" width="20" height="12" rx="2"/><polygon points="10 9 15 12 10 15 10 9"/></svg>`;
 
       const galleryLen = (item.gallery || []).length;
@@ -1107,7 +1038,7 @@
             .map(
               (g) => `
           <div class="gallery-item">
-            <img src="${escapeHtml(withAuthUrl(g.preview_url))}" alt="图集 ${g.index}" loading="lazy" />
+            <img ${previewSource(g.preview_url)} alt="图集 ${g.index}" loading="lazy" />
             <div class="gallery-actions">
               ${g.live_video_url ? `<button type="button" class="gallery-chip" data-dl-url="${escapeHtml(g.live_video_url)}" data-dl-ext="_live_${g.index}.mp4" data-dl-q="Live" data-dl-video="true">实况</button>` : ""}
               <button type="button" class="gallery-chip" data-dl-url="${escapeHtml(g.download_url)}" data-dl-ext="_${String(g.index).padStart(2, "0")}.jpg" data-dl-q="IMG${g.index}" data-dl-video="false">保存</button>
@@ -1304,6 +1235,7 @@
       });
 
       queueList.appendChild(card);
+      card.querySelectorAll("img[data-preview]").forEach(showPreview);
     }
   }
 
@@ -1312,7 +1244,7 @@
       const resp = await fetch("/api/v1/health");
       const data = await resp.json();
       state.lastHealth = data;
-      engineStatus.textContent = data.auth_required ? "引擎已就绪 · 密钥保护" : "引擎已就绪";
+      engineStatus.textContent = data.auth_required ? "服务已连接 · 密钥保护" : "服务已连接";
     } catch (_) {
       engineStatus.textContent = "解析引擎离线";
     }
@@ -1333,13 +1265,13 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.4.1)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.5.0)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>
             ${
               data.browser_extension.ready
-                ? `<a class="primary-btn client-link-btn" href="${escapeHtml(withAuthUrl(data.browser_extension.download_url))}" download="omnidown-browser-extension.zip">下载扩展 ZIP</a>`
+                ? `<a class="primary-btn client-link-btn" href="${escapeHtml(localPath(data.browser_extension.download_url))}" download="omnidown-browser-extension.zip">下载扩展 ZIP</a>`
                 : `<span class="plat-chip">未就绪</span>`
             }
           </div>`);
@@ -1354,7 +1286,7 @@
           </div>
           ${
             data.android.ready
-              ? `<a class="primary-btn client-link-btn" href="${escapeHtml(withAuthUrl(data.android.download_url))}" download="omnidown-android.apk">下载 APK</a>`
+              ? `<a class="primary-btn client-link-btn" href="${escapeHtml(localPath(data.android.download_url))}" download="omnidown-android.apk">下载 APK</a>`
               : `<span class="plat-chip">构建中</span>`
           }
         </div>`);
@@ -1392,6 +1324,12 @@
         </div>`);
 
       body.innerHTML = rows.join("");
+      for (const link of body.querySelectorAll("a[download]")) {
+        link.addEventListener("click", event => {
+          event.preventDefault();
+          nativeHandoff(link.href, link.download).catch(e => toast(e.message, "error"));
+        });
+      }
       const installBtn = $("btn-install-pwa");
       if (installBtn) {
         installBtn.addEventListener("click", async () => {
@@ -1439,7 +1377,19 @@
         return;
       }
       const d = await readJsonSafe(resp);
-      el.textContent = `yt-dlp ${d.yt_dlp_version}${d.yt_dlp_hot_patched ? " (热更)" : ""} · 已去重账本 ${d.archive_count} 条 · 临时缓存 ${d.temp_cache_mb} MB`;
+      el.textContent = `yt-dlp ${d.yt_dlp_version} · 去重记录 ${d.archive_count} 条 · 临时缓存 ${d.temp_cache_mb} MB`;
+      const probe = await apiFetch("/api/v1/system/diagnostics");
+      if (probe.ok) {
+        const diag = await probe.json();
+        const dns = {ok: "DNS 抽检正常", reserved: "域名解析到保留地址，请检查 DNS 或代理", unavailable: "DNS 抽检失败"};
+        el.textContent += " · " + [
+          dns[diag.dns] || "未检查 DNS",
+          diag.ffmpeg_available ? "FFmpeg 可用" : "缺少 FFmpeg，无法转码",
+          diag.ffprobe_available ? "FFprobe 可用" : "使用 FFmpeg 检查成片",
+          diag.aria2_available ? "aria2 可用" : "未安装 aria2",
+          diag.chromium_available ? "Chromium 已安装" : "缺少 Chromium，可使用浏览器扩展",
+        ].join(" · ");
+      }
     } catch (_) {
       applyFallback();
     }
@@ -1628,6 +1578,12 @@
       urlInput.focus();
     });
 
+    $("btn-retry-failed").addEventListener("click", () => {
+      state.items.filter(it => it._failed).forEach(resumeDownload);
+    });
+    $("btn-resume-all").addEventListener("click", () => {
+      state.items.filter(it => it._progress?.paused).forEach(resumeDownload);
+    });
     $("btn-clear-history").addEventListener("click", () => {
       state.items = state.items.filter((it) => !it._completed || it._progress?.active);
       saveQueue();
@@ -1763,6 +1719,7 @@
     $("btn-save-prefs").addEventListener("click", () => {
       state.namingTemplate = ($("input-naming-tpl").value || "{author}_{title}").trim();
       state.apiKey = ($("input-api-key").value || "").trim();
+      renderQueue();
       const activeConc = document.querySelector("#concurrency-group .seg-btn.active");
       if (activeConc) state.maxConcurrency = Number(activeConc.dataset.conc);
       const activeThresh = document.querySelector("#threshold-group .seg-btn.active");
@@ -1860,7 +1817,7 @@
   }
 
   function handleShareTargetParams() {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(location.hash.startsWith("#url=") ? location.hash.slice(1) : location.search);
     if (params.get("demo") === "1") {
       if (!state.items.some((x) => x.task_id === "demo_v34")) {
         state.items.unshift({

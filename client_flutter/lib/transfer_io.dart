@@ -1,0 +1,393 @@
+part of 'api_service.dart';
+
+class DownloadFailure implements Exception {
+  const DownloadFailure(
+    this.message, {
+    this.status = 0,
+    this.retryAfter,
+    this.network = false,
+  });
+  final String message;
+  final int status;
+  final bool network;
+  final Duration? retryAfter;
+
+  @override
+  String toString() => message;
+
+  bool get expired => const {403, 404, 410}.contains(status);
+  bool get transient =>
+      network ||
+      status == 408 ||
+      status == 429 ||
+      (status >= 500 && status < 600);
+
+  factory DownloadFailure.response(int code, Map<String, String> headers) {
+    final raw = headers['retry-after']?.trim() ?? '';
+    final seconds = int.tryParse(raw);
+    Duration? delay;
+    if (seconds != null && seconds >= 0) {
+      delay = Duration(seconds: math.min(seconds, 86400));
+    } else if (raw.isNotEmpty) {
+      try {
+        delay = HttpDate.parse(raw).difference(DateTime.now());
+        if (delay.isNegative) delay = Duration.zero;
+      } on HttpException {
+        // Invalid hints use the normal backoff.
+      }
+    }
+    final message = switch (code) {
+      401 => '服务密钥无效，请检查设置',
+      403 || 404 || 410 => '链接失效或访问受限，请重新解析',
+      416 => '服务器返回的续传位置与文件不匹配',
+      429 => '请求过于频繁，请稍后重试',
+      503 => '服务暂时不可用，请检查组件状态',
+      _ => '下载失败（HTTP $code）',
+    };
+    return DownloadFailure(message, status: code, retryAfter: delay);
+  }
+}
+
+DownloadFailure _safeFailure(Object error) {
+  if (error is DownloadFailure) return error;
+  if (error is TimeoutException) {
+    return const DownloadFailure('请求超时，请重试', status: 408);
+  }
+  if (error is FileSystemException) {
+    return const DownloadFailure('文件读写失败，请检查权限和可用空间');
+  }
+  if (error is HandshakeException) {
+    return const DownloadFailure('安全连接失败，请检查服务证书');
+  }
+  if (error is SocketException ||
+      error is http.ClientException ||
+      error is HttpException) {
+    return const DownloadFailure('网络连接中断，请检查网络后重试', network: true);
+  }
+  return const DownloadFailure('请求或响应格式无效');
+}
+
+Future<T> _retry<T>(
+  DownloadCancelToken token,
+  Future<T> Function() action,
+) async {
+  for (var attempt = 0; ; attempt++) {
+    token.check();
+    try {
+      return await action();
+    } on DownloadFailure catch (error) {
+      final delay = error.retryAfter ?? Duration(milliseconds: 500 << attempt);
+      if (!error.transient ||
+          attempt >= 2 ||
+          delay > const Duration(minutes: 2)) {
+        rethrow;
+      }
+      await token._delay(delay);
+    }
+  }
+}
+
+String _requestId() {
+  final random = math.Random.secure();
+  return List.generate(
+    16,
+    (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+}
+
+typedef _Progress = void Function(double progress, String label);
+
+class _PartialFile {
+  final File target;
+  final File data;
+  final File metadata;
+
+  _PartialFile._(this.target, this.data, this.metadata);
+
+  factory _PartialFile(Directory root, String relative, String identity) {
+    final abs = paths.normalize(paths.join(root.absolute.path, relative));
+    if (paths.isAbsolute(relative) ||
+        !paths.isWithin(root.absolute.path, abs)) {
+      throw const DownloadFailure('请检查下载目录和文件名');
+    }
+    final target = File(abs);
+    final suffix = sha256
+        .convert(utf8.encode(jsonEncode([identity, relative])))
+        .toString()
+        .substring(0, 24);
+    final tmp = paths.join(target.parent.path, '.omnidown-$suffix.part');
+    return _PartialFile._(target, File(tmp), File('$tmp.json'));
+  }
+
+  Future<void> reset() async {
+    for (final f in [data, metadata]) {
+      if (await f.exists()) await f.delete();
+    }
+  }
+
+  Future<({int size, int total, String? validator, String? destination})>
+  inspect(String source) async {
+    if (await data.exists() && await metadata.exists()) {
+      try {
+        final state =
+            jsonDecode(await metadata.readAsString()) as Map<String, dynamic>;
+        final total = state['total'] as int;
+        final validator = state['validator'] as String;
+        final size = await data.length();
+        final destination = state['destination'] as String;
+        if (state['source'] == source &&
+            validator.isNotEmpty &&
+            size > 0 &&
+            size < total) {
+          return (
+            size: size,
+            total: total,
+            validator: validator,
+            destination: destination,
+          );
+        }
+      } catch (_) {
+        // A partial write to the sidecar cannot establish a safe offset.
+      }
+    }
+    await reset();
+    return (size: 0, total: 0, validator: null, destination: null);
+  }
+
+  Future<String> publish() async {
+    // Reserve an unused name atomically, including when two jobs finish together.
+    for (var n = 0; n < 10000; n++) {
+      final file = n == 0
+          ? target
+          : File(
+              '${paths.withoutExtension(target.path)} ($n)${paths.extension(target.path)}',
+            );
+      try {
+        await file.create(exclusive: true);
+      } on FileSystemException {
+        if (await file.exists()) continue;
+        rethrow;
+      }
+      try {
+        await data.rename(file.path);
+      } catch (_) {
+        if (await file.exists() && await file.length() == 0) {
+          await file.delete();
+        }
+        rethrow;
+      }
+      try {
+        if (await metadata.exists()) await metadata.delete();
+      } on FileSystemException {
+        // The verified download was already committed.
+      }
+      return file.path;
+    }
+    throw const DownloadFailure('文件重名太多，请更换文件名');
+  }
+}
+
+class _NativeTransfer {
+  final OmniDownApiService service;
+  final _PartialFile partial;
+  final DownloadCancelToken token;
+  final _Progress progress;
+
+  _NativeTransfer(this.service, this.partial, this.token, this.progress);
+
+  Future<(http.StreamedResponse, String)> _open(
+    http.Client client,
+    String url,
+    Map<String, String>? extra,
+    int size,
+    String? validator,
+    String? previous,
+  ) async {
+    var uri = Uri.parse(service.resolveUrl(url));
+    if (!['http', 'https'].contains(uri.scheme) || uri.host.isEmpty) {
+      throw const DownloadFailure('下载地址不可用');
+    }
+    final origin = uri.origin;
+    for (var hop = 0; hop < 6; hop++) {
+      token.check(size);
+      if (!['http', 'https'].contains(uri.scheme) || uri.userInfo.isNotEmpty) {
+        throw const DownloadFailure('下载地址不可用');
+      }
+      final request = http.Request('GET', uri)..followRedirects = false;
+      if (origin == uri.origin && !service.isServiceUrl(uri.toString())) {
+        for (final h in (extra ?? const <String, String>{}).entries) {
+          if (const {
+            'referer',
+            'origin',
+            'user-agent',
+            'accept',
+          }.contains(h.key.toLowerCase())) {
+            request.headers[h.key] = h.value;
+          }
+        }
+      }
+      if (uri.origin == origin) {
+        request.headers.addAll(service.headersFor(uri.toString()));
+      }
+      request.headers['Accept-Encoding'] = 'identity';
+      final destination = sha256
+          .convert(utf8.encode(uri.toString()))
+          .toString();
+      if (size > 0 && destination == previous) {
+        request.headers['Range'] = 'bytes=$size-';
+        request.headers['If-Range'] = validator!;
+      }
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 35));
+      if (!service.isServiceUrl(uri.toString()) &&
+          const {301, 302, 303, 307, 308}.contains(response.statusCode) &&
+          response.headers['location'] != null) {
+        await response.stream.listen(null).cancel();
+        final next = uri.resolve(response.headers['location']!);
+        if (uri.scheme == 'https' && next.scheme != 'https') {
+          throw const DownloadFailure('拒绝不安全的下载重定向');
+        }
+        uri = next;
+        continue;
+      }
+      return (response, destination);
+    }
+    throw const DownloadFailure('下载重定向次数过多');
+  }
+
+  Future<String> receive(String url, Map<String, String>? headers) {
+    var reset = false;
+    return _retry(token, () async {
+      try {
+        return await _receive(url, headers);
+      } on DownloadFailure catch (error) {
+        if (error.status != 416 || reset) rethrow;
+        reset = true;
+        await partial.reset();
+        token.check();
+        return _receive(url, headers);
+      }
+    });
+  }
+
+  Future<String> _receive(String url, Map<String, String>? headers) async {
+    final source = sha256
+        .convert(utf8.encode(service.resolveUrl(url)))
+        .toString();
+    final old = await partial.inspect(source);
+    var received = old.size;
+    final client = http.Client();
+
+    try {
+      final (response, destination) = await token._wait(
+        _open(client, url, headers, received, old.validator, old.destination),
+      );
+      token.check(received);
+      final status = response.statusCode;
+      if (status != 200 && status != 206) {
+        throw DownloadFailure.response(status, response.headers);
+      }
+      final type = response.headers['content-type']?.toLowerCase() ?? '';
+      if (type.startsWith('text/html') ||
+          type.startsWith('application/json') ||
+          type.startsWith('application/xhtml') ||
+          (response.headers['content-encoding'] ?? 'identity') != 'identity') {
+        throw const DownloadFailure('响应不是可下载的媒体，请检查登录状态');
+      }
+      final etag = response.headers['etag'];
+      final validator = etag != null && etag.startsWith('"')
+          ? etag
+          : response.headers['last-modified'];
+      final contentLength = response.contentLength;
+      var total = contentLength ?? 0;
+      if (status == 206) {
+        final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$')
+            .firstMatch(response.headers['content-range'] ?? '');
+        final start = int.tryParse(match?[1] ?? '');
+        final end = int.tryParse(match?[2] ?? '');
+        final size = int.tryParse(match?[3] ?? '');
+        if (start != received ||
+            size == null ||
+            size <= received ||
+            end != size - 1 ||
+            (contentLength != null && received + contentLength != size) ||
+            (received > 0 &&
+                (destination != old.destination ||
+                    size != old.total ||
+                    validator == null ||
+                    validator != old.validator))) {
+          throw DownloadFailure.response(416, response.headers);
+        }
+        total = size;
+      } else {
+        await partial.reset();
+        received = 0;
+      }
+      if (total > 0 && validator != null) {
+        await partial.metadata.writeAsString(
+          jsonEncode({
+            'total': total,
+            'validator': validator,
+            'source': source,
+            'destination': destination,
+          }),
+          flush: true,
+        );
+      }
+      final chunks = StreamIterator(response.stream);
+      final file = await partial.data.open(
+        mode: received > 0 ? FileMode.append : FileMode.write,
+      );
+      final timer = Stopwatch()..start();
+      var session = 0;
+      var lastProgress = -300;
+      try {
+        while (await token._wait(
+          chunks.moveNext().timeout(const Duration(seconds: 45)),
+        )) {
+          final chunk = chunks.current;
+          if (total > 0 && received + chunk.length > total) {
+            throw const DownloadFailure('响应超出文件长度', status: 416);
+          }
+          token.check(received);
+          await file.writeFrom(chunk);
+          received += chunk.length;
+          session += chunk.length;
+          if (timer.elapsedMilliseconds - lastProgress >= 250 ||
+              received == total) {
+            lastProgress = timer.elapsedMilliseconds;
+            final speed =
+                session * 1000 / math.max(1, timer.elapsedMilliseconds);
+            final pct = total > 0 ? (received / total).clamp(0.0, 0.99) : 0.0;
+            final done = OmniDownApiService._fmtBytes(received);
+            final bound = total > 0
+                ? ' / ${OmniDownApiService._fmtBytes(total)}'
+                : '';
+            progress(
+              pct,
+              '$done$bound · ${OmniDownApiService._fmtBytes(speed)}/s',
+            );
+          }
+          token.check(received);
+        }
+        await file.flush();
+      } finally {
+        unawaited(chunks.cancel());
+        await file.close();
+      }
+      token.check(received);
+      if (received == 0 ||
+          await partial.data.length() != received ||
+          (total > 0 && received != total)) {
+        throw const DownloadFailure('文件长度不符，请继续下载', status: 502);
+      }
+      return await partial.publish();
+    } catch (error) {
+      token.check(received);
+      throw _safeFailure(error);
+    } finally {
+      client.close();
+    }
+  }
+}

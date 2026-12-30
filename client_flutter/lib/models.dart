@@ -1,3 +1,13 @@
+import 'dart:math' as math;
+
+String _newQueueId() {
+  final random = math.Random.secure();
+  return List.generate(
+    16,
+    (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+}
+
 class MediaVariant {
   final String id;
   final String label;
@@ -42,18 +52,18 @@ class MediaVariant {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'label': label,
-        'format': format,
-        'quality': quality,
-        'width': width,
-        'height': height,
-        'filesize': filesize,
-        'vcodec': vcodec,
-        'is_audio_only': isAudioOnly,
-        'is_gif_source': isGifSource,
-        'download_url': downloadUrl,
-      };
+    'id': id,
+    'label': label,
+    'format': format,
+    'quality': quality,
+    'width': width,
+    'height': height,
+    'filesize': filesize,
+    'vcodec': vcodec,
+    'is_audio_only': isAudioOnly,
+    'is_gif_source': isGifSource,
+    'download_url': downloadUrl,
+  };
 }
 
 class SubtitleTrack {
@@ -85,13 +95,13 @@ class SubtitleTrack {
   }
 
   Map<String, dynamic> toJson() => {
-        'lang': lang,
-        'label': label,
-        'ext': ext,
-        'is_auto': isAuto,
-        'token': token,
-        'download_url': downloadUrl,
-      };
+    'lang': lang,
+    'label': label,
+    'ext': ext,
+    'is_auto': isAuto,
+    'token': token,
+    'download_url': downloadUrl,
+  };
 }
 
 class ChapterItem {
@@ -114,10 +124,10 @@ class ChapterItem {
   }
 
   Map<String, dynamic> toJson() => {
-        'title': title,
-        'start_seconds': startSeconds,
-        'end_seconds': endSeconds,
-      };
+    'title': title,
+    'start_seconds': startSeconds,
+    'end_seconds': endSeconds,
+  };
 }
 
 class SponsorSegment {
@@ -140,10 +150,10 @@ class SponsorSegment {
   }
 
   Map<String, dynamic> toJson() => {
-        'category': category,
-        'start_seconds': startSeconds,
-        'end_seconds': endSeconds,
-      };
+    'category': category,
+    'start_seconds': startSeconds,
+    'end_seconds': endSeconds,
+  };
 }
 
 class GalleryItem {
@@ -169,11 +179,11 @@ class GalleryItem {
   }
 
   Map<String, dynamic> toJson() => {
-        'index': index,
-        'preview_url': previewUrl,
-        'download_url': downloadUrl,
-        'live_video_url': liveVideoUrl,
-      };
+    'index': index,
+    'preview_url': previewUrl,
+    'download_url': downloadUrl,
+    'live_video_url': liveVideoUrl,
+  };
 }
 
 typedef DownloadChoice = ({
@@ -187,6 +197,8 @@ typedef DownloadChoice = ({
 
 class ExtractedMedia {
   final String taskId;
+  // A site can give a repeated extraction the same task ID.
+  String queueId = _newQueueId();
   final String platform;
   final String platformLabel;
   final String sourceUrl;
@@ -194,20 +206,20 @@ class ExtractedMedia {
   final String title;
   final String author;
   final String? authorHandle;
-  final String? coverUrl;
+  String? coverUrl;
   final double? durationSeconds;
   final String mediaKind;
-  final List<MediaVariant> variants;
-  final List<SubtitleTrack> subtitles;
+  List<MediaVariant> variants;
+  List<SubtitleTrack> subtitles;
   final List<ChapterItem> chapters;
   final List<SponsorSegment> sponsorSegments;
-  final List<GalleryItem> gallery;
-  final String? audioExtractUrl;
-  final String? gifConvertUrl;
-  final String? zipDownloadUrl;
+  List<GalleryItem> gallery;
+  String? audioExtractUrl;
+  String? gifConvertUrl;
+  String? zipDownloadUrl;
   bool alreadyDownloaded;
   final String extractorEngine;
-  final Map<String, String>? directHeaders;
+  Map<String, String>? directHeaders;
 
   // Client download lifecycle state
   bool isDownloading = false;
@@ -219,18 +231,152 @@ class ExtractedMedia {
   String? savedPath;
   String? activeDownloadUrl;
   bool activeIsVideo = true;
+  bool activeForceH264 = false;
+  bool isFailed = false;
+  String? jobId;
+  String? requestId;
+  String? activeRelativePath;
+  String? activeService;
+  int? selectedIndex;
+  bool savingGallery = false;
+  int galleryCursor = 0;
+  String? pendingExport;
+  bool get hasPendingWork =>
+      isPaused ||
+      isDownloading ||
+      isQueued ||
+      isFailed ||
+      pendingExport != null;
   String? activeSuffix;
   String? activeQuality;
   Map<String, dynamic>? activeJobPayload;
 
-  bool get canClearHistory =>
-      isCompleted && !isDownloading && !isQueued && !isPaused;
+  String get transferKey =>
+      savingGallery ? '$queueId/album/$galleryCursor' : queueId;
+
+  List<DownloadChoice> get albumOutputs => [
+    for (final g in gallery) ...[
+      (
+        index: g.index,
+        label: '图片',
+        url: g.downloadUrl,
+        suffix: '_${g.index.toString().padLeft(2, '0')}.jpg',
+        quality: 'IMG${g.index}',
+        isVideo: false,
+      ),
+      if (g.liveVideoUrl?.isNotEmpty == true)
+        (
+          index: g.index,
+          label: '实况',
+          url: g.liveVideoUrl!,
+          suffix: '_live_${g.index.toString().padLeft(2, '0')}.mp4',
+          quality: 'LIVE${g.index}',
+          isVideo: true,
+        ),
+    ],
+  ];
+
+  // Validate the entire replacement before dropping expired URLs and job IDs.
+  bool refreshOutput(ExtractedMedia fresh) {
+    final old = activeDownloadUrl;
+    if (old == null ||
+        old.isEmpty ||
+        sourceUrl != fresh.sourceUrl ||
+        platform != fresh.platform ||
+        mediaKind != fresh.mediaKind) {
+      return false;
+    }
+    MediaVariant? variant(MediaVariant v) {
+      final matches = fresh.variants.where(
+        (n) =>
+            n.format == v.format &&
+            n.quality == v.quality &&
+            n.isAudioOnly == v.isAudioOnly &&
+            n.height == v.height &&
+            n.width == v.width &&
+            n.vcodec == v.vcodec,
+      );
+      final exact = matches.where((n) => n.id == v.id);
+      return exact.singleOrNull ?? matches.singleOrNull;
+    }
+
+    SubtitleTrack? subtitle(SubtitleTrack v) => fresh.subtitles
+        .where(
+          (n) => n.lang == v.lang && n.ext == v.ext && n.isAuto == v.isAuto,
+        )
+        .singleOrNull;
+    final video = variants.where((v) => v.downloadUrl == old).firstOrNull;
+    final sub = subtitles.where((s) => s.downloadUrl == old).firstOrNull;
+    String? url;
+    if (old == zipDownloadUrl) {
+      url = fresh.zipDownloadUrl;
+    } else if (old == audioExtractUrl) {
+      url = fresh.audioExtractUrl;
+    } else if (old == gifConvertUrl) {
+      url = fresh.gifConvertUrl;
+    } else if (sub != null) {
+      url = subtitle(sub)?.downloadUrl;
+    } else if (video != null && !savingGallery) {
+      url = variant(video)?.downloadUrl;
+    } else {
+      final before = albumOutputs;
+      final after = fresh.albumOutputs;
+      if (before.length != after.length) return false;
+      for (var i = 0; i < before.length; i++) {
+        if (before[i].quality != after[i].quality) return false;
+        if (before[i].url == old && (!savingGallery || i == galleryCursor)) {
+          url = after[i].url;
+        }
+      }
+    }
+    if (url == null || url.isEmpty) return false;
+    final job = activeJobPayload;
+    if (job != null) {
+      final token = Uri.tryParse(url)?.queryParameters['token'];
+      if (token == null || token.isEmpty) return false;
+      String? replacement;
+      if (job['subtitle_token'] != null) {
+        final track = subtitles
+            .where((s) => s.token == job['subtitle_token'])
+            .singleOrNull;
+        if (track == null || (replacement = subtitle(track)?.token) == null) {
+          return false;
+        }
+      }
+      activeJobPayload = {
+        ...job,
+        'token': token,
+        'subtitle_token': ?replacement,
+      };
+    }
+    final selected = selectedIndex;
+    if (selected != null && selected >= 0) {
+      final match = selected < variants.length
+          ? variant(variants[selected])
+          : null;
+      selectedIndex = match == null ? null : fresh.variants.indexOf(match);
+    }
+    variants = fresh.variants;
+    subtitles = fresh.subtitles;
+    gallery = fresh.gallery;
+    audioExtractUrl = fresh.audioExtractUrl;
+    gifConvertUrl = fresh.gifConvertUrl;
+    zipDownloadUrl = fresh.zipDownloadUrl;
+    directHeaders = fresh.directHeaders;
+    coverUrl = fresh.coverUrl;
+    activeDownloadUrl = url;
+    jobId = requestId = null;
+    return true;
+  }
+
+  bool get canClearHistory => isCompleted && !hasPendingWork;
 
   bool isWholeOutput(String url, {bool customJob = false}) {
     if (customJob) return false;
     if (mediaKind == 'gallery') return url == zipDownloadUrl;
-    return variants.any((v) => v.downloadUrl == url &&
-        (!v.isAudioOnly || mediaKind == 'audio'));
+    return variants.any(
+      (v) => v.downloadUrl == url && (!v.isAudioOnly || mediaKind == 'audio'),
+    );
   }
 
   List<DownloadChoice> get outputChoices => [
@@ -303,7 +449,7 @@ class ExtractedMedia {
       );
     }
 
-    return ExtractedMedia(
+    final media = ExtractedMedia(
       taskId: (json['task_id'] ?? '').toString(),
       platform: (json['platform'] ?? 'universal').toString(),
       platformLabel: (json['platform_label'] ?? '通用站点').toString(),
@@ -347,35 +493,92 @@ class ExtractedMedia {
       savedPath: json['saved_path']?.toString(),
       statusText: (json['status_text'] ?? '').toString(),
     );
+    final queueId = json['queue_id'];
+    if (queueId is String && RegExp(r'^[a-f0-9]{32}$').hasMatch(queueId)) {
+      media.queueId = queueId;
+    }
+    media.selectedIndex = json['selected_index'] as int?;
+    final work = json['transfer'];
+    if (work is Map<String, dynamic>) {
+      media.activeDownloadUrl = work['url'] as String?;
+      media.activeRelativePath = work['target'] as String?;
+      media.activeService = work['service'] as String?;
+      media.activeQuality = work['quality'] as String?;
+      media.activeSuffix = work['suffix'] as String?;
+      media.activeIsVideo = work['video'] != false;
+      media.activeForceH264 = work['h264'] == true;
+      media.activeJobPayload = work['job'] as Map<String, dynamic>?;
+      media.jobId = work['job_id'] as String?;
+      media.requestId = work['request_id'] as String?;
+      media.galleryCursor = work['gallery_cursor'] as int? ?? 0;
+      media.savingGallery = work['gallery'] == true;
+      media.pendingExport = work['pending_export'] as String?;
+      media.progress = (work['progress'] as num?)?.toDouble() ?? 0;
+      media.isFailed = work['failed'] == true;
+      media.isPaused = !media.isFailed && !media.isCompleted;
+      if (media.isPaused) media.statusText = '已暂停，继续时将核对进度与文件';
+    }
+    return media;
   }
 
   Map<String, dynamic> toJson() => {
-        'task_id': taskId,
-        'platform': platform,
-        'platform_label': platformLabel,
-        'source_url': sourceUrl,
-        'resolved_url': resolvedUrl,
-        'title': title,
-        'author': author,
-        'author_handle': authorHandle,
-        'cover_url': coverUrl,
-        'duration_seconds': durationSeconds,
-        'media_kind': mediaKind,
-        'variants': variants.map((v) => v.toJson()).toList(),
-        'subtitles': subtitles.map((s) => s.toJson()).toList(),
-        'chapters': chapters.map((c) => c.toJson()).toList(),
-        'sponsor_segments': sponsorSegments.map((s) => s.toJson()).toList(),
-        'gallery': gallery.map((g) => g.toJson()).toList(),
-        'audio_extract_url': audioExtractUrl,
-        'gif_convert_url': gifConvertUrl,
-        'zip_download_url': zipDownloadUrl,
-        'already_downloaded': alreadyDownloaded,
-        'extractor_engine': extractorEngine,
-        if (directHeaders != null) 'direct_headers': directHeaders,
-        'is_completed': isCompleted,
-        'saved_path': savedPath,
-        'status_text': isCompleted ? statusText : '',
-      };
+    'task_id': taskId,
+    'queue_id': queueId,
+    'platform': platform,
+    'platform_label': platformLabel,
+    'source_url': sourceUrl,
+    'resolved_url': resolvedUrl,
+    'title': title,
+    'author': author,
+    'author_handle': authorHandle,
+    'cover_url': coverUrl,
+    'duration_seconds': durationSeconds,
+    'media_kind': mediaKind,
+    'variants': variants.map((v) => v.toJson()).toList(),
+    'subtitles': subtitles.map((s) => s.toJson()).toList(),
+    'chapters': chapters.map((c) => c.toJson()).toList(),
+    'sponsor_segments': sponsorSegments.map((s) => s.toJson()).toList(),
+    'gallery': gallery.map((g) => g.toJson()).toList(),
+    'audio_extract_url': audioExtractUrl,
+    'gif_convert_url': gifConvertUrl,
+    'zip_download_url': zipDownloadUrl,
+    'already_downloaded': alreadyDownloaded,
+    'extractor_engine': extractorEngine,
+    if (directHeaders != null)
+      'direct_headers': {
+        for (final h in directHeaders!.entries)
+          if (const {
+            'referer',
+            'origin',
+            'user-agent',
+          }.contains(h.key.toLowerCase()))
+            h.key: h.key.toLowerCase() == 'referer'
+                ? h.value.split('?').first
+                : h.value,
+      },
+    'selected_index': selectedIndex,
+    if (hasPendingWork)
+      'transfer': {
+        'url': activeDownloadUrl,
+        'target': activeRelativePath,
+        'service': activeService,
+        'quality': activeQuality,
+        'suffix': activeSuffix,
+        'video': activeIsVideo,
+        'h264': activeForceH264,
+        'job': activeJobPayload,
+        'job_id': jobId,
+        'request_id': requestId,
+        'progress': progress,
+        'failed': isFailed,
+        'gallery_cursor': galleryCursor,
+        'gallery': savingGallery,
+        'pending_export': pendingExport,
+      },
+    'is_completed': isCompleted,
+    'saved_path': savedPath,
+    'status_text': isCompleted || isFailed ? statusText : '',
+  };
 }
 
 class PlaylistEntryItem {

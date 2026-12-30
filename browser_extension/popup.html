@@ -10,7 +10,7 @@
     <div class="brand">
       <img src="icons/icon-48.png" alt="OmniDown" class="logo" />
       <div>
-        <div class="title">OmniDown <span class="ver-pill">v3.4.1</span></div>
+        <div class="title">OmniDown <span class="ver-pill">v3.5.0</span></div>
         <div id="status-line" class="status">检测服务中…</div>
       </div>
     </div>
@@ -46,9 +46,9 @@
     <div id="tab-url" class="tab-url"></div>
 
     <label class="toggle-row" for="chk-auto-cookie">
-      <input id="chk-auto-cookie" type="checkbox" checked />
+      <input id="chk-auto-cookie" type="checkbox" />
       <span class="switch-track"><span class="switch-thumb"></span></span>
-      <span class="toggle-copy">自动携带当前站点登录 Cookie</span>
+      <span class="toggle-copy">仅本次向所设服务发送当前站点 Cookie</span>
     </label>
 
     <div class="action-row">
@@ -78,7 +78,7 @@
         <input id="input-server" type="url" placeholder="http://localhost:8080" />
       </div>
       <div class="server-row">
-        <input id="input-api-key" type="password" placeholder="API Key（可选，远程/NAS 必填）" />
+        <input id="input-api-key" type="password" placeholder="访问密钥（仅本次浏览器会话）" />
         <button id="btn-save-server" type="button" class="secondary-btn">保存</button>
       </div>
     </div>

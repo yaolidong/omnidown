@@ -76,10 +76,16 @@ def build_uge_extracted_media(
         seen.add(s_url)
 
         ext, kind_label, is_hls, is_audio = _classify_stream(s_url, str(s.get("content_type") or ""))
-        hdrs = dict(base_headers)
+        page, stream = urlparse(page_url), urlparse(s_url)
+        same_origin = (page.scheme, page.netloc) == (stream.scheme, stream.netloc)
+        hdrs = {k: v for k, v in base_headers.items() if k.lower() != "cookie" or same_origin}
+        if not same_origin:
+            hdrs["Referer"] = f"{page.scheme}://{page.netloc}/"
         if isinstance(s.get("headers"), dict):
             for hk in ("referer", "user-agent", "origin", "cookie"):
                 for k, v in s["headers"].items():
+                    if hk in {"cookie", "referer"} and not same_origin:
+                        continue
                     if k.lower() == hk and v:
                         hdrs[k] = str(v)
 
@@ -159,15 +165,13 @@ async def sniff_webpage_media(
 ) -> ExtractedMedia:
     """Headless Playwright User-Guided Extraction (UGE) media stream sniffer."""
     validate_public_url(url)
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
     from playwright.async_api import async_playwright
 
     platform = detect_platform(url)
-    cookie_str = get_cookie(platform, cookies) or get_cookie("universal", cookies)
+    cookie_str = get_cookie(platform, cookies)
     ua = _MOBILE_UA if mobile else _DESKTOP_UA
     parsed_host = urlparse(url).hostname or "example.com"
-    domain_parts = parsed_host.split(".")
-    cookie_domain = "." + ".".join(domain_parts[-2:]) if len(domain_parts) >= 2 else parsed_host
+    cookie_domain = parsed_host
 
     captured: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -201,7 +205,7 @@ async def sniff_webpage_media(
             )
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        browser = await p.chromium.launch(headless=True, channel="chromium", args=["--no-sandbox"])
         try:
             context = await browser.new_context(
                 user_agent=ua,

@@ -172,6 +172,7 @@ class UgeImportRequest(BaseModel):
 
 
 class TranscodeJobCreateRequest(BaseModel):
+    request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     token: str = Field(..., min_length=8)
     mode: TranscodeModeType = "h264_mp4"
     filename: str | None = None
@@ -183,9 +184,13 @@ class TranscodeJobCreateRequest(BaseModel):
     use_aria2: bool = True
 
 
+JobStatus = Literal["queued", "running", "completed", "failed", "cancelled", "interrupted"]
+
+
 class TranscodeJobStatus(BaseModel):
     job_id: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: JobStatus
+    error_code: str | None = None
     progress_pct: int = 0
     stage: str = ""
     download_url: str | None = None

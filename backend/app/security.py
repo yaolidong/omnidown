@@ -3,10 +3,13 @@ from __future__ import annotations
 import collections
 import hmac
 import os
+import re
+import secrets
 import threading
+from urllib.parse import parse_qsl, urlsplit
 import time
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -26,6 +29,8 @@ _HEAVY_API_PREFIXES = (
     "/api/v1/playlist/inspect",
     "/api/v1/uge/sniff",
     "/api/v1/jobs",
+    "/api/v1/download-ticket",
+    "/api/v1/system/diagnostics",
     "/api/v1/system/update-ytdlp",
 )
 _MAX_TRACKED_IPS = 4096
@@ -64,10 +69,52 @@ def _extract_client_key(request: Request) -> str:
     auth = request.headers.get("authorization", "").strip()
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    q = request.query_params.get("api_key", "").strip()
-    if q:
-        return q
     return ""
+
+
+_TICKETS: dict[str, tuple[float, str, tuple]] = {}
+_TICKET_LOCK = threading.Lock()
+_TICKET_TTL = 90
+_FILE_PATH = re.compile(
+    r"/api/v1/(?:stream|thumb|zip|audio|gif|subtitle|jobs/[a-f0-9]{16,32}/download"
+    r"|clients/(?:browser-extension\.zip|android\.apk))"
+)
+
+
+def issue_ticket(path: str) -> dict:
+    if len(path) > 8192 or not path.startswith("/api/v1/"):
+        raise HTTPException(400, "仅允许本服务的下载地址")
+    parts = urlsplit(path)
+    query = tuple(sorted(parse_qsl(parts.query, keep_blank_values=True)))
+    if (parts.fragment or not _FILE_PATH.fullmatch(parts.path)
+            or any(k in {"api_key", "ticket"} for k, _ in query)
+            or len({k for k, _ in query}) != len(query)):
+        raise HTTPException(400, "下载地址无效")
+    now = time.monotonic()
+    ticket = secrets.token_urlsafe(32)
+    with _TICKET_LOCK:
+        while _TICKETS:
+            oldest = next(iter(_TICKETS))
+            if _TICKETS[oldest][0] > now and len(_TICKETS) < 4096:
+                break
+            del _TICKETS[oldest]
+        _TICKETS[ticket] = (now + _TICKET_TTL, parts.path, query)
+    return {"ticket": ticket, "expires_in": _TICKET_TTL}
+
+
+def _redeem_ticket(request: Request) -> bool:
+    if request.method != "GET":
+        return False
+    ticket = request.query_params.get("ticket")
+    if not ticket:
+        return False
+    query = tuple(sorted((k, v) for k, v in request.query_params.multi_items() if k != "ticket"))
+    with _TICKET_LOCK:
+        record = _TICKETS.get(ticket)
+        if not record or record[0] <= time.monotonic() or record[1:] != (request.url.path, query):
+            return False
+        del _TICKETS[ticket]
+        return True
 
 
 def _client_ip(request: Request) -> str:
@@ -95,7 +142,7 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
         expected_key = get_configured_api_key()
         if expected_key and path not in _EXEMPT_API_PATHS:
             provided = _extract_client_key(request)
-            if not provided or not hmac.compare_digest(provided, expected_key):
+            if not (provided and hmac.compare_digest(provided.encode(), expected_key.encode())) and not _redeem_ticket(request):
                 return JSONResponse(
                     status_code=401,
                     content={
