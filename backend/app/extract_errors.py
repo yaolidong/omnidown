@@ -5,14 +5,17 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-_URL = re.compile(r"https?://[^\s]+")
+_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 
 _XHS_GONE = ("404", "not found", "未解析到", "页面没有笔记", "笔记不存在", "链接已失效")
 _XHS_LOGIN = ("登录", "login", "验证")
 _XHS_TOKEN = ("分享参数",)
-_KS_SLIDER = ("滑块", "captcha", "verify", "触发了验证")
+_KS_SLIDER = ("滑块", "captcha", "触发了验证")
 _KS_TIMEOUT = ("timeout", "timed out", "超时")
 _RUNTIME = ("javascript runtime", "js runtime", "脚本运行环境")
+
+_XHS_HOSTS = ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com")
+_NOTE_PATHS = ("/explore/", "/discovery/item/", "/item/")
 
 
 class ClassifiedExtractError(RuntimeError):
@@ -32,6 +35,32 @@ def redact_error(message: str) -> str:
 def _has_any(text: str, needles: tuple[str, ...]) -> bool:
     low = text.lower()
     return any(needle.lower() in low for needle in needles)
+
+
+def _already_classified(text: str) -> bool:
+    return text.startswith(
+        (
+            "小红书笔记",
+            "小红书需要",
+            "小红书链接缺少",
+            "小红书解析失败",
+            "快手触发",
+            "快手解析超时",
+            "快手解析失败",
+            "缺少脚本",
+        )
+    )
+
+
+def _note_page_missing_token(resolved_url: str) -> bool:
+    if not resolved_url or "xsec_token=" in resolved_url:
+        return False
+    parts = urlsplit(resolved_url)
+    host = (parts.hostname or "").lower()
+    if not any(host == item or host.endswith("." + item) for item in _XHS_HOSTS):
+        return False
+    path = parts.path or ""
+    return any(marker in path for marker in _NOTE_PATHS)
 
 
 _SPECIFIC = ("小红书笔记", "小红书需要", "小红书链接缺少", "快手触发", "快手解析超时", "缺少脚本")
@@ -57,6 +86,25 @@ def classify_extract_error(
     resolved_url: str = "",
 ) -> tuple[str, str]:
     text = redact_error(message)
+    if _already_classified(text):
+        # The body is already the user-facing sentence. Recover the matching hint
+        # without wrapping the sentence a second time.
+        if text.startswith("小红书笔记"):
+            return text, "请换一条仍能打开的笔记链接后重试。"
+        if text.startswith("小红书需要"):
+            return text, "请先登录或完成验证，再重新解析。"
+        if text.startswith("小红书链接缺少"):
+            return text, "请重新复制带完整参数的分享链接后再试。"
+        if text.startswith("小红书解析失败"):
+            return text, "请确认链接仍可打开后重试。"
+        if text.startswith("快手触发"):
+            return text, "请完成页面验证后重试。"
+        if text.startswith("快手解析超时"):
+            return text, "请稍后重试。"
+        if text.startswith("快手解析失败"):
+            return text, "请确认作品仍可打开后重试。"
+        if text.startswith("缺少脚本"):
+            return text, "请在服务端安装 Deno，或 Node 22 及以上。"
     if platform == "xiaohongshu":
         if _has_any(text, _XHS_GONE):
             return (
@@ -68,10 +116,15 @@ def classify_extract_error(
                 "小红书需要登录或验证后才能解析",
                 "请先登录或完成验证，再重新解析。",
             )
-        if _has_any(text, _XHS_TOKEN) or (resolved_url and "xsec_token=" not in resolved_url):
+        if _has_any(text, _XHS_TOKEN) or _note_page_missing_token(resolved_url):
             return (
                 "小红书链接缺少完整分享参数",
                 "请重新复制带完整参数的分享链接后再试。",
+            )
+        if _has_any(text, _KS_TIMEOUT):
+            return (
+                f"小红书解析超时：{text}" if text else "小红书解析超时",
+                "请稍后重试。",
             )
         return (
             f"小红书解析失败：{text}" if text else "小红书解析失败",

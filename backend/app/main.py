@@ -206,11 +206,11 @@ def _platform_hint(platform: PlatformType, error_msg: str, resolved_url: str = "
     low = error_msg.lower()
     if "resolves to private/reserved" in low:
         return "域名解析到保留地址，请检查服务端 DNS 或代理环境。"
-    if "private" in low or "localhost" in low or "scheme" in low:
-        return "仅支持公开访问的 HTTP/HTTPS 媒体链接。"
     _error, classified = classify_extract_error(platform, error_msg, resolved_url)
     if classified:
         return classified
+    if "private" in low or "localhost" in low or "scheme" in low:
+        return "仅支持公开访问的 HTTP/HTTPS 媒体链接。"
     if platform == "douyin":
         return "支持 v.douyin.com 短链与口令；若遇风控，可点击「本机浏览器导入 Cookie」、安装浏览器扩展或点击「UGE 嗅探」。"
     if platform == "xiaohongshu":

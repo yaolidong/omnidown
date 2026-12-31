@@ -38,7 +38,7 @@ def js_runtime_available() -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    match = re.search(r"v?(\d+)", result.stdout or "")
+    match = re.search(r"(?:^|\n)\s*v(\d+)", result.stdout or "")
     return bool(match and int(match.group(1)) >= 22)
 
 
@@ -53,9 +53,10 @@ async def _has_chromium() -> bool:
 
 
 async def diagnostics() -> dict:
-    dns, chromium = await asyncio.gather(
+    dns, chromium, runtime = await asyncio.gather(
         asyncio.wait_for(asyncio.to_thread(_dns_status), timeout=4),
         asyncio.wait_for(_has_chromium(), timeout=4),
+        asyncio.wait_for(asyncio.to_thread(js_runtime_available), timeout=4),
         return_exceptions=True,
     )
     return {
@@ -64,5 +65,5 @@ async def diagnostics() -> dict:
         "ffmpeg_available": bool(resolve_ffmpeg()),
         "ffprobe_available": bool(resolve_ffprobe()),
         "aria2_available": bool(resolve_aria2c()),
-        "js_runtime_available": js_runtime_available(),
+        "js_runtime_available": runtime is True,
     }

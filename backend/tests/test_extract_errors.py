@@ -91,6 +91,68 @@ def test_later_timeout_wins_over_an_earlier_slider():
     assert "超时" in error
 
 
+def test_unresolved_short_link_timeout_is_not_missing_token():
+    error, hint = classify_extract_error(
+        "xiaohongshu",
+        "Connection timed out",
+        "https://xhslink.com/a/abc",
+    )
+    assert "分享参数" not in error
+    assert "分享参数" not in hint
+    assert "超时" in error or "timed out" in error.lower()
+
+
+def test_earlier_404_survives_a_later_generic_error_without_a_token():
+    from app.extract_errors import prefer_extract_failure
+
+    chosen = prefer_extract_failure("xiaohongshu", "Unsupported URL", "HTTP 404")
+    error, hint = classify_extract_error(
+        "xiaohongshu",
+        chosen,
+        "https://www.xiaohongshu.com/explore/abc",
+    )
+    assert "失效" in error
+    assert "分享参数" not in error
+    assert "Cookie" not in hint
+
+
+def test_classified_message_is_not_prefixed_twice():
+    error, _ = classify_extract_error(
+        "xiaohongshu",
+        "小红书解析失败：Connection timed out",
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=ok",
+    )
+    assert error.count("小红书解析失败") == 1
+
+
+def test_private_word_in_a_classified_body_does_not_change_the_hint():
+    from app.main import _platform_hint
+
+    body = "小红书解析失败：Private video"
+    hint = _platform_hint(
+        "xiaohongshu",
+        body,
+        "https://www.xiaohongshu.com/explore/abc?xsec_token=ok",
+    )
+    assert "公开访问" not in hint
+    assert "确认链接仍可打开" in hint
+
+
+def test_uppercase_url_query_is_redacted():
+    text = redact_error(
+        "failed HTTPS://www.xiaohongshu.com/explore/abc?xsec_token=SECRET"
+    )
+    assert "SECRET" not in text
+    assert "xsec_token" not in text
+
+
+def test_certificate_verify_is_not_called_a_kuaishou_slider():
+    error, hint = classify_extract_error("kuaishou", "certificate verify failed")
+    assert "滑块" not in error and "滑块" not in hint
+    assert "触发了验证" not in error
+    assert "certificate verify failed" in error
+
+
 def test_redact_error_drops_query_tokens():
     text = redact_error(
         "failed https://www.xiaohongshu.com/explore/abc?xsec_token=SECRET&x=1"
