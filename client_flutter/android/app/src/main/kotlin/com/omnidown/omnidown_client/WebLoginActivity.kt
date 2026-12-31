@@ -8,12 +8,15 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -256,12 +259,25 @@ class WebLoginActivity : Activity() {
         root.addView(webView)
 
         // Respect Android 15+ edge-to-edge status & navigation bar insets.
+        @Suppress("DEPRECATION")
+        window.statusBarColor = barColor
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = bgColor
         root.setOnApplyWindowInsetsListener { v, insets ->
-            @Suppress("DEPRECATION")
-            val top = insets.systemWindowInsetTop
-            @Suppress("DEPRECATION")
-            val bottom = insets.systemWindowInsetBottom
-            v.setPadding(0, top, 0, bottom)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(WindowInsets.Type.systemBars())
+                v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+                window.insetsController?.setSystemBarsAppearance(
+                    if (isDark) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                val top = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                val bottom = insets.systemWindowInsetBottom
+                v.setPadding(0, top, 0, bottom)
+            }
             insets
         }
 

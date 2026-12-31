@@ -682,7 +682,7 @@ Future<String> _downloadAndMuxDash(
       token,
       (p, label) => onProgress((p * 0.78).clamp(0.0, 0.78), '视频轨 · $label'),
     ).receive(videoUrl, extraHeaders);
-    token.check();
+    token.check(0, false);
     savedAudio = await _NativeTransfer(
       service,
       audioPartial,
@@ -690,7 +690,7 @@ Future<String> _downloadAndMuxDash(
       (p, label) =>
           onProgress((0.78 + p * 0.16).clamp(0.78, 0.94), '音频轨 · $label'),
     ).receive(audioUrl, extraHeaders);
-    token.check();
+    token.check(0, false);
     onProgress(0.96, '合并音视频中…');
     const mediaCh = MethodChannel('com.omnidown.app/media');
     await mediaCh.invokeMethod<bool>('muxAudioVideo', {
@@ -701,11 +701,11 @@ Future<String> _downloadAndMuxDash(
     if (!await outTmp.exists() || await outTmp.length() == 0) {
       throw const DownloadFailure('本机合并音视频失败，请连接服务端下载');
     }
-    if (await partial.target.exists()) {
-      await partial.target.delete();
-    }
-    await outTmp.rename(partial.target.path);
-    return partial.target.path;
+    await partial.reset();
+    await outTmp.rename(partial.data.path);
+    return await partial.publish();
+  } on DownloadPausedException catch (paused) {
+    throw DownloadPausedException(paused.bytesSaved, resumable: false);
   } on MissingPluginException {
     throw const DownloadFailure('当前平台暂不支持本机 DASH 合流，请连接服务端下载');
   } on PlatformException catch (e) {
@@ -748,7 +748,7 @@ Future<String> _downloadAndRemuxHls(
     var uri = Uri.parse(service.resolveUrl(targetUrl));
     final origin = uri.origin;
     for (var hop = 0; hop < 6; hop++) {
-      token.check();
+      token.check(0, false);
       final req = http.Request('GET', uri)..followRedirects = false;
       if (uri.origin == origin) {
         for (final h in (extraHeaders ?? const <String, String>{}).entries) {
@@ -804,7 +804,7 @@ Future<String> _downloadAndRemuxHls(
     final sink = rawJoined.openWrite();
     try {
       for (var i = 0; i < allParts.length; i++) {
-        token.check();
+        token.check(0, false);
         final (_, segBytes) = await fetchBytes(allParts[i]);
         if (segBytes.isEmpty) {
           throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
@@ -817,7 +817,7 @@ Future<String> _downloadAndRemuxHls(
     } finally {
       await sink.close();
     }
-    token.check();
+    token.check(0, false);
     onProgress(0.94, '封装 MP4 中…');
     const mediaCh = MethodChannel('com.omnidown.app/media');
     await mediaCh.invokeMethod<bool>('remuxStreamToMp4', {
@@ -827,11 +827,11 @@ Future<String> _downloadAndRemuxHls(
     if (!await outTmp.exists() || await outTmp.length() == 0) {
       throw const DownloadFailure('本机封装 MP4 失败，请连接服务端下载');
     }
-    if (await partial.target.exists()) {
-      await partial.target.delete();
-    }
-    await outTmp.rename(partial.target.path);
-    return partial.target.path;
+    await partial.reset();
+    await outTmp.rename(partial.data.path);
+    return await partial.publish();
+  } on DownloadPausedException catch (paused) {
+    throw DownloadPausedException(paused.bytesSaved, resumable: false);
   } on MissingPluginException {
     throw const DownloadFailure('当前平台暂不支持本机 HLS 封装，请连接服务端下载');
   } on PlatformException catch (e) {

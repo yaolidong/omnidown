@@ -221,6 +221,49 @@ void main() {
           onProgress: (_, _) {},
         );
         expect(await File(hlsOut).readAsString(), 'SEG0SEG1');
+
+        // Re-downloading to the same target filename must atomically deduplicate instead of overwriting.
+        final dashOut2 = await api.downloadToDevice(
+          relativeOrFullUrl: 'https://cdn.example/video.m4s',
+          dashAudioUrl: 'https://cdn.example/audio.m4s',
+          relativeTargetPath: 'dash_out.mp4',
+          transferKey: 'dash2',
+          cancelToken: DownloadCancelToken(),
+          onProgress: (_, _) {},
+        );
+        expect(dashOut2, isNot(dashOut));
+        expect(dashOut2, endsWith('dash_out (1).mp4'));
+        expect(await File(dashOut).readAsString(), 'VIDAUD');
+        expect(await File(dashOut2).readAsString(), 'VIDAUD');
+
+        final hlsOut2 = await api.downloadToDevice(
+          relativeOrFullUrl: 'https://cdn.example/hls/play.m3u8',
+          isHls: true,
+          relativeTargetPath: 'hls_out.mp4',
+          transferKey: 'hls2',
+          cancelToken: DownloadCancelToken(),
+          onProgress: (_, _) {},
+        );
+        expect(hlsOut2, isNot(hlsOut));
+        expect(hlsOut2, endsWith('hls_out (1).mp4'));
+        expect(await File(hlsOut2).readAsString(), 'SEG0SEG1');
+
+        // Pausing an HLS transfer reports non-resumable accurately.
+        final pauseToken = DownloadCancelToken();
+        await expectLater(
+          api.downloadToDevice(
+            relativeOrFullUrl: 'https://cdn.example/hls/play.m3u8',
+            isHls: true,
+            relativeTargetPath: 'hls_paused.mp4',
+            transferKey: 'hls3',
+            cancelToken: pauseToken,
+            onProgress: (_, _) => pauseToken.pause(),
+          ),
+          throwsA(
+            isA<DownloadPausedException>()
+                .having((e) => e.resumable, 'resumable', isFalse),
+          ),
+        );
       },
       () => MockClient((req) async {
         switch (req.url.path) {

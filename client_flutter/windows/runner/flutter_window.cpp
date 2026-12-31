@@ -34,7 +34,19 @@ std::string WideToUtf8(const std::wstring& wide) {
   return out;
 }
 
-std::optional<std::string> PickDirectoryDialog(HWND owner) {
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return L"";
+  int needed = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return L"";
+  std::wstring out(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
+                      out.data(), needed);
+  return out;
+}
+
+std::optional<std::string> PickDirectoryDialog(HWND owner,
+                                               const std::string& initial_dir) {
   IFileOpenDialog* dialog = nullptr;
   HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
@@ -46,6 +58,17 @@ std::optional<std::string> PickDirectoryDialog(HWND owner) {
     dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
   }
   dialog->SetTitle(L"选择 OmniDown 默认保存目录");
+  if (!initial_dir.empty()) {
+    std::wstring wide_dir = Utf8ToWide(initial_dir);
+    IShellItem* initial_item = nullptr;
+    if (!wide_dir.empty() &&
+        SUCCEEDED(SHCreateItemFromParsingName(wide_dir.c_str(), nullptr,
+                                              IID_PPV_ARGS(&initial_item))) &&
+        initial_item != nullptr) {
+      dialog->SetFolder(initial_item);
+      initial_item->Release();
+    }
+  }
 
   std::optional<std::string> picked;
   if (SUCCEEDED(dialog->Show(owner))) {
@@ -242,7 +265,11 @@ void FlutterWindow::ShowTrayContextMenu(HWND hwnd) {
 }
 
 void FlutterWindow::HandleDropFiles(HDROP hdrop) {
-  if (!hdrop || !desktop_channel_) return;
+  if (!hdrop) return;
+  if (!desktop_channel_) {
+    DragFinish(hdrop);
+    return;
+  }
   UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
   std::string collected;
   for (UINT i = 0; i < count; ++i) {
@@ -318,7 +345,13 @@ bool FlutterWindow::OnCreate() {
           }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "pickDirectory") {
-          auto chosen = PickDirectoryDialog(win);
+          std::string initial_dir;
+          if (call.arguments()) {
+            if (const auto* s = std::get_if<std::string>(call.arguments())) {
+              initial_dir = *s;
+            }
+          }
+          auto chosen = PickDirectoryDialog(win, initial_dir);
           if (chosen.has_value()) {
             result->Success(flutter::EncodableValue(*chosen));
           } else {
@@ -432,7 +465,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           return 0;
         case kMenuQuit:
           RemoveTrayIcon();
-          PostQuitMessage(0);
+          DestroyWindow(hwnd);
           return 0;
         default:
           break;
