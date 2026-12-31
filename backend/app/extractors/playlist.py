@@ -9,7 +9,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 import yt_dlp
 
-from app.cookies import get_cookie, write_netscape_cookie_tempfile
+from app.cookies import cookie_domains_for, get_cookie, write_netscape_cookie_tempfile
 from app.extractors.twitter_x import parse_tweet_ref
 from app.models import PlaylistEntryItem, PlaylistInspectResponse
 from app.sanitizer import (
@@ -413,8 +413,9 @@ async def inspect_playlist(
     ytdlp_err: Exception | None = None
     try:
         if cookie_header:
-            host = urlparse(url).hostname or "example.com"
-            cookie_file = write_netscape_cookie_tempfile(cookie_header, host)
+            cookie_file = write_netscape_cookie_tempfile(
+                cookie_header, cookie_domains_for(platform, url)
+            )
 
         info = await asyncio.to_thread(_inspect_sync, url, cookie_file, limit)
     except Exception as exc:

@@ -22,6 +22,12 @@ function detectPlatformFromUrl(rawUrl) {
     if (matchesDomain(host, ["x.com", "twitter.com", "t.co", "vxtwitter.com", "fxtwitter.com"])) {
       return "twitter_x";
     }
+    if (matchesDomain(host, ["bilibili.com", "b23.tv"])) {
+      return "bilibili";
+    }
+    if (matchesDomain(host, ["youtube.com", "youtu.be"])) {
+      return "youtube";
+    }
   } catch (_) {}
   return "universal";
 }

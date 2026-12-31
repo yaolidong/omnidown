@@ -44,3 +44,12 @@ test('consent is scoped to the requested URL and the selected service', async ()
   assert.equal(ext.reads(), 1);
   assert.equal(ext.calls.length, 2);
 });
+test('bilibili and youtube URLs receive their own scoped platform keys', async () => {
+  const ext = extension();
+  const bili = 'https://www.bilibili.com/video/BV1xx411c7mD';
+  const yt = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+  await ext.run(bili, {url: bili, server: ext.backend});
+  await ext.run(yt, {url: yt, server: ext.backend});
+  assert.equal(ext.calls[0].req.cookies.bilibili, 'fixture=sample');
+  assert.equal(ext.calls[1].req.cookies.youtube, 'fixture=sample');
+});

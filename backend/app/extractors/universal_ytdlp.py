@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-from app.cookies import get_cookie, write_netscape_cookie_tempfile
+from app.cookies import cookie_domains_for, get_cookie, write_netscape_cookie_tempfile
 from app.extractors.member_identity import member_id
 from app.models import ChapterItem, ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
 from app.proxy import _extract_token_from_url, register_proxy_token, register_task_media
@@ -405,8 +405,9 @@ async def extract_with_ytdlp(
     cookie_file: str | None = None
     try:
         if cookie_header:
-            host = urlparse(url).hostname or "example.com"
-            cookie_file = write_netscape_cookie_tempfile(cookie_header, host)
+            cookie_file = write_netscape_cookie_tempfile(
+                cookie_header, cookie_domains_for(platform, url)
+            )
 
         raw_info = await asyncio.to_thread(_extract_sync, url, cookie_file)
     except Exception as exc:

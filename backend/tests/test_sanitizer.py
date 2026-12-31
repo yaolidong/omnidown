@@ -49,7 +49,11 @@ def test_detect_platform_variants():
     assert detect_platform("https://x.com/NASA/status/123") == "twitter_x"
     assert detect_platform("https://twitter.com/user/status/456") == "twitter_x"
     assert detect_platform("https://t.co/abc") == "twitter_x"
-    assert detect_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "universal"
+    assert detect_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "youtube"
+    assert detect_platform("https://youtu.be/dQw4w9WgXcQ") == "youtube"
+    assert detect_platform("https://www.bilibili.com/video/BV1xx411c7mD/") == "bilibili"
+    assert detect_platform("https://b23.tv/abc123") == "bilibili"
+    assert detect_platform("https://vimeo.com/123456") == "universal"
 
 
 @pytest.mark.parametrize(

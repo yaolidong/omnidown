@@ -4,8 +4,10 @@ import json
 import os
 import tempfile
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from app.binaries import get_data_dir
 from app.models import PlatformType
@@ -17,8 +19,29 @@ _PLATFORMS: tuple[PlatformType, ...] = (
     "kuaishou",
     "weibo",
     "twitter_x",
+    "bilibili",
+    "youtube",
     "universal",
 )
+
+_CANONICAL_COOKIE_DOMAINS: dict[PlatformType, tuple[str, ...]] = {
+    "douyin": ("douyin.com", "iesdouyin.com"),
+    "xiaohongshu": ("xiaohongshu.com", "rednote.com"),
+    "kuaishou": ("kuaishou.com",),
+    "weibo": ("weibo.com", "weibo.cn"),
+    "twitter_x": ("x.com", "twitter.com"),
+    "bilibili": ("bilibili.com",),
+    "youtube": ("youtube.com",),
+}
+
+
+def cookie_domains_for(platform: PlatformType, url: str = "") -> tuple[str, ...]:
+    """Return canonical cookie domains for a platform so shortlinks still authenticate after redirect."""
+    canonical = _CANONICAL_COOKIE_DOMAINS.get(platform)
+    if canonical:
+        return canonical
+    host = (urlparse(url).hostname or "").strip().lower()
+    return (host or "example.com",)
 
 
 def _cookie_file() -> Path:
@@ -111,11 +134,20 @@ def list_cookie_status() -> dict[str, dict[str, Any]]:
     return status
 
 
-def write_netscape_cookie_tempfile(cookie_header: str, domain: str) -> str:
+def write_netscape_cookie_tempfile(cookie_header: str, domain: str | Iterable[str]) -> str:
     """Convert a Cookie header string into a temporary Netscape cookies.txt file for yt-dlp."""
     fd, path = tempfile.mkstemp(prefix="omnidown_ck_", suffix=".txt")
     lines = ["# Netscape HTTP Cookie File\n"]
-    clean_domain = _clean_cookie_str(domain).replace(" ", "")
+    raw_domains = [domain] if isinstance(domain, str) else list(domain)
+    clean_domains: list[str] = []
+    for raw_dom in raw_domains:
+        cd = _clean_cookie_str(str(raw_dom)).replace(" ", "")
+        if cd:
+            norm = cd if cd.startswith(".") else f".{cd}"
+            if norm not in clean_domains:
+                clean_domains.append(norm)
+    if not clean_domains:
+        clean_domains = [".example.com"]
     for part in _clean_cookie_str(cookie_header).split(";"):
         part = part.strip()
         if "=" not in part:
@@ -125,8 +157,8 @@ def write_netscape_cookie_tempfile(cookie_header: str, domain: str) -> str:
         v = v.strip()
         if not k:
             continue
-        d = clean_domain if clean_domain.startswith(".") else f".{clean_domain}"
-        lines.append(f"{d}\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n")
+        for d in clean_domains:
+            lines.append(f"{d}\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n")
     try:
         os.write(fd, "".join(lines).encode("utf-8"))
         os.close(fd)

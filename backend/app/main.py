@@ -123,7 +123,9 @@ async def health() -> dict[str, Any]:
             {"id": "xiaohongshu", "label": "小红书", "features": ["无水印 MP4", "博主主页", "多图 ZIP", "LivePhoto", "xsec_token"]},
             {"id": "kuaishou", "label": "快手", "features": ["无水印 MP4", "多码率原画", "图集 ZIP", "博主主页"]},
             {"id": "weibo", "label": "微博", "features": ["1080P/4K 视频", "九宫格原图", "LivePhoto", "博主主页追更"]},
-            {"id": "universal", "label": "通用站点 (1000+)", "features": ["YouTube/B站", "片段裁剪/SponsorBlock", "内封字幕", "Aria2加速/UGE"]},
+            {"id": "bilibili", "label": "哔哩哔哩", "features": ["1080P/4K DASH", "分 P 选集", "SponsorBlock", "多编码保留"]},
+            {"id": "youtube", "label": "YouTube", "features": ["4K/8K 多编码", "内封多语字幕", "章节/跳过广告", "音频提取"]},
+            {"id": "universal", "label": "通用站点 (1000+)", "features": ["长尾公开站点", "片段裁剪", "内封字幕", "Aria2加速/UGE"]},
         ],
         "android_apk_ready": apk_ready,
         "browser_extension_ready": ext_ready,
@@ -225,7 +227,11 @@ def _platform_hint(platform: PlatformType, error_msg: str, resolved_url: str = "
     if platform == "weibo":
         return "支持 weibo.com / m.weibo.cn 视频与多图博文；如遇访客限制请导入微博登录 Cookie。"
     if platform == "twitter_x":
-        return "公开视频与动图可直接解析；私密或年龄限制推文可通过浏览器扩展自动携带 X Cookie。"
+        return "公开视频与动图可直接解析；私密或年龄限制推文请登录 X 账号或通过浏览器扩展携带 Cookie。"
+    if platform == "bilibili":
+        return "公开视频可直接解析；1080P+/大会员画质或遇 412 风控时，请导入/登录 B 站账号。"
+    if platform == "youtube":
+        return "请确认服务端已安装 Deno 或 Node 22+；若遇登录/机器人验证，请导入 YouTube 登录态。"
     return "确认链接可公开播放，或安装 OmniDown 浏览器扩展一键带 Cookie 解析 / 点击卡片「UGE 引导嗅探」兜底。"
 
 

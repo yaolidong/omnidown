@@ -17,6 +17,8 @@ PLATFORM_LABELS: dict[PlatformType, str] = {
     "kuaishou": "快手",
     "weibo": "微博",
     "twitter_x": "X / Twitter",
+    "bilibili": "哔哩哔哩",
+    "youtube": "YouTube",
     "universal": "通用站点",
 }
 
@@ -68,6 +70,10 @@ def detect_platform(url: str) -> PlatformType:
         for d in ("x.com", "twitter.com", "t.co", "vxtwitter.com", "fxtwitter.com", "fixvx.com")
     ):
         return "twitter_x"
+    if any(host == d or host.endswith(f".{d}") for d in ("bilibili.com", "b23.tv")):
+        return "bilibili"
+    if any(host == d or host.endswith(f".{d}") for d in ("youtube.com", "youtu.be")):
+        return "youtube"
     return "universal"
 
 

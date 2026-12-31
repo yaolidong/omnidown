@@ -1590,11 +1590,13 @@
         </div>`;
 
       const labels = {
+        twitter_x: "X / Twitter (x.com)",
         douyin: "抖音 (douyin.com)",
         xiaohongshu: "小红书 (xiaohongshu.com)",
+        bilibili: "哔哩哔哩 (bilibili.com)",
         kuaishou: "快手 (kuaishou.com)",
         weibo: "微博 (weibo.com / m.weibo.cn)",
-        twitter_x: "X / Twitter (x.com)",
+        youtube: "YouTube (youtube.com)",
       };
 
       const slotsHtml = Object.entries(labels)

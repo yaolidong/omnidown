@@ -10,6 +10,8 @@ PlatformType = Literal[
     "kuaishou",
     "weibo",
     "twitter_x",
+    "bilibili",
+    "youtube",
     "universal",
 ]
 MediaKind = Literal["video", "gallery", "audio"]

@@ -28,7 +28,7 @@ async def dispatch_extract(
     elif platform == "twitter_x":
         media = await extract_twitter_x(url, cookies=cookies)
     else:
-        media = await extract_with_ytdlp(url, platform="universal", cookies=cookies)
+        media = await extract_with_ytdlp(url, platform=platform, cookies=cookies)
 
     # Use the same source that /archive/mark receives, including resolved fallback links.
     media.archived_outputs = archived_outputs(media.platform, media.source_url)
