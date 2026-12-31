@@ -159,6 +159,21 @@ def test_vx_missing_clip():
         tweet([{'type': 'video', 'url': 'https://video.twimg.com/first.mp4'}], POST + '/video/2')
 
 
+def test_vx_video_index_is_the_media_position(monkeypatch):
+    monkeypatch.setattr(vx, 'register_proxy_token', lambda *a, **kw: 'test_token')
+    items = [
+        {'type': 'image', 'url': 'https://pbs.twimg.com/media/one.jpg'},
+        {'type': 'image', 'url': 'https://pbs.twimg.com/media/two.jpg'},
+        {'type': 'video', 'url': 'https://video.twimg.com/clip.mp4', 'duration_millis': 40000},
+    ]
+    selected = tweet(items, POST + '/video/3')
+    assert len(selected.variants) == 1
+    assert selected.gallery == []
+    assert selected.duration_seconds == 40
+    with pytest.raises((ValueError, RuntimeError)):
+        tweet(items, POST + '/video/2')
+
+
 @pytest.mark.parametrize('kind', ['playlist', 'multi_video'])
 def test_ytdlp_same_format_members(monkeypatch, kind):
     entries = [dict(id=i, url='https://cdn.example/video.mp4?sig=secret', height=720) for i in ('one', 'two')]

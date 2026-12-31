@@ -60,12 +60,14 @@ def build_media_from_vxtwitter(
 
     media_extended = list(data.get("media_extended") or [])
     if clip_idx is not None:
-        video_items = [
-            it for it in media_extended if isinstance(it, dict) and str(it.get("type") or "").lower() in ("video", "gif")
-        ]
-        if clip_idx > len(video_items) or not video_items[clip_idx - 1].get("url"):
+        # X uses /video/N for the Nth media item, which may follow photos.
+        media_items = [it for it in media_extended if isinstance(it, dict)]
+        if clip_idx > len(media_items) or not media_items[clip_idx - 1].get("url"):
             raise ValueError(f"X 视频 #{clip_idx} 不存在")
-        media_extended = [video_items[clip_idx - 1]]
+        chosen = media_items[clip_idx - 1]
+        if str(chosen.get("type") or "").lower() not in ("video", "gif"):
+            raise ValueError(f"X 第 {clip_idx} 项不是视频")
+        media_extended = [chosen]
 
     variants: list[MediaVariant] = []
     gallery: list[GalleryImage] = []

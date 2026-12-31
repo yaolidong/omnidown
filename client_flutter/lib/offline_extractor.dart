@@ -291,13 +291,17 @@ class OfflineExtractor {
     final clip = RegExp(r'/status(?:es)?/\d+/video/(\d+)(?:/|$)')
         .firstMatch(Uri.parse(resolved).path);
     if (clip != null) {
+      // X uses /video/N for the Nth media item, which may follow photos.
       final index = int.tryParse(clip[1]!) ?? 0;
-      final videos = mediaExt.where((m) =>
-          const {'video', 'gif'}.contains(m['type']?.toString().toLowerCase())).toList();
-      if (index < 1 || index > videos.length || videos[index - 1]['url'] == null) {
+      if (index < 1 || index > mediaExt.length || mediaExt[index - 1]['url'] == null) {
         throw Exception('无法确认指定视频，请检查原链接或重新选择');
       }
-      mediaExt = [videos[index - 1]];
+      final chosen = mediaExt[index - 1];
+      final kind = chosen['type']?.toString().toLowerCase() ?? '';
+      if (kind != 'video' && kind != 'gif') {
+        throw Exception('这条链接指向的不是视频');
+      }
+      mediaExt = [chosen];
     }
     if (mediaExt.isEmpty) {
       throw Exception('该推文不包含视频或图片');

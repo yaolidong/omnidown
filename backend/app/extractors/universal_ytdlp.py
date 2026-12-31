@@ -446,8 +446,7 @@ async def extract_with_ytdlp(
             entries = [raw_entries[selected_clip - 1]]
         info = entries[0] if entries else raw_info
     else:
-        if selected_clip and selected_clip > 1:
-            raise ValueError(f"无法确认 X 视频 #{selected_clip}")
+        # yt-dlp already applies /video/N as the media position when noplaylist is set.
         info = raw_info
 
     task_id = uuid.uuid4().hex[:16]

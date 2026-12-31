@@ -42,10 +42,46 @@ void main() {
     expect(DownloadFailure.response(502, {}).expired, isFalse);
   });
   test(
-    'direct extraction honors /video/2 and never substitutes clip one',
+    'direct extraction treats /video/N as the Nth media item',
     () async {
       final items = [
-        {'type': 'image', 'url': 'https://cdn.example/post.jpg'},
+        {'type': 'image', 'url': 'https://cdn.example/one.jpg'},
+        {'type': 'image', 'url': 'https://cdn.example/two.jpg'},
+        {
+          'type': 'video',
+          'url': 'https://cdn.example/clip.mp4',
+          'duration_millis': 40000,
+        },
+      ];
+      await http.runWithClient(
+        () async {
+          const link =
+              'https://x.com/user/status/123/video/3?s=19';
+          final result = await OfflineExtractor.extractBatchOffline(link);
+          expect(result.errors, isEmpty);
+          expect(result.items.single.variants.map((v) => v.downloadUrl), [
+            'https://cdn.example/clip.mp4',
+          ]);
+          expect(result.items.single.durationSeconds, 40);
+          expect(result.items.single.gallery, isEmpty);
+
+          final photo = await OfflineExtractor.extractBatchOffline(
+            'https://x.com/user/status/123/video/2',
+          );
+          expect(photo.items, isEmpty);
+          expect(photo.errors, isNotEmpty);
+        },
+        () => MockClient(
+          (_) async =>
+              http.Response(jsonEncode({'media_extended': items}), 200),
+        ),
+      );
+    },
+  );
+  test(
+    'direct extraction still selects the second video when it is media 2',
+    () async {
+      final items = [
         {
           'type': 'video',
           'url': 'https://cdn.example/one.mp4',
@@ -59,17 +95,13 @@ void main() {
       ];
       await http.runWithClient(
         () async {
-          const link = 'https://x.com/user/status/123/video/2';
-          final result = await OfflineExtractor.extractBatchOffline(link);
+          final result = await OfflineExtractor.extractBatchOffline(
+            'https://x.com/user/status/123/video/2',
+          );
           expect(result.items.single.variants.map((v) => v.downloadUrl), [
             'https://cdn.example/two.mp4',
           ]);
           expect(result.items.single.durationSeconds, 40);
-          expect(result.items.single.gallery, isEmpty);
-          items.removeLast();
-          final missing = await OfflineExtractor.extractBatchOffline(link);
-          expect(missing.items, isEmpty);
-          expect(missing.errors, isNotEmpty);
         },
         () => MockClient(
           (_) async =>

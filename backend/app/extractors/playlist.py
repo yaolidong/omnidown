@@ -140,23 +140,27 @@ async def _inspect_twitter_multi(url: str) -> PlaylistInspectResponse | None:
     if not data:
         return None
 
-    media_ext = [
-        m for m in (data.get("media_extended") or []) if isinstance(m, dict) and m.get("type") in ("video", "gif")
+    media_all = [m for m in (data.get("media_extended") or []) if isinstance(m, dict)]
+    # /video/N is the Nth media item on X, not the Nth video.
+    videos = [
+        (position, m)
+        for position, m in enumerate(media_all, start=1)
+        if str(m.get("type") or "").lower() in ("video", "gif")
     ]
-    if len(media_ext) <= 1:
+    if len(videos) <= 1:
         return None
 
     author = (data.get("user_name") or user or "X User").strip()
     base_title = ((data.get("text") or "").strip().splitlines() or [f"X Post {status_id}"])[0][:70]
     entries = []
-    for idx, m in enumerate(media_ext, start=1):
+    for idx, (position, m) in enumerate(videos, start=1):
         dur = round(float(m["duration_millis"]) / 1000.0, 2) if m.get("duration_millis") else None
         entries.append(
             PlaylistEntryItem(
                 index=idx,
-                id=f"{status_id}_{idx}",
+                id=f"{status_id}_{position}",
                 title=f"[视频 #{idx}] {base_title}",
-                url=f"https://x.com/{user or 'i'}/status/{status_id}/video/{idx}",
+                url=f"https://x.com/{user or 'i'}/status/{status_id}/video/{position}",
                 duration_seconds=dur,
                 thumbnail=m.get("thumbnail_url"),
                 uploader=author,
