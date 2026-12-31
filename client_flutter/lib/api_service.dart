@@ -19,7 +19,8 @@ part 'transfer_io.dart';
 
 class DownloadPausedException implements Exception {
   final int bytesSaved;
-  const DownloadPausedException(this.bytesSaved);
+  final bool resumable;
+  const DownloadPausedException(this.bytesSaved, {this.resumable = true});
 }
 
 class DownloadCanceledException implements Exception {
@@ -45,9 +46,9 @@ class DownloadCancelToken {
     _interrupt?.call();
   }
 
-  void check([int bytes = 0]) {
+  void check([int bytes = 0, bool resumable = true]) {
     if (_canceled) throw const DownloadCanceledException();
-    if (_paused) throw DownloadPausedException(bytes);
+    if (_paused) throw DownloadPausedException(bytes, resumable: resumable);
   }
 
   // Closing a client alone doesn't wake every pending send or stream.
@@ -255,7 +256,13 @@ class OmniDownApiService {
         body: {'text': text, 'quality_preset': preset, 'force_h264': forceH264},
       );
     } on DownloadFailure catch (error) {
-      if (error.status == 408 || error.network) {
+      if (error.status == 408) {
+        throw const DownloadFailure(
+          '服务端解析超时，请稍后重试或检查服务端网络',
+          status: 408,
+        );
+      }
+      if (error.network) {
         return _runOfflineFallback(text);
       }
       rethrow;

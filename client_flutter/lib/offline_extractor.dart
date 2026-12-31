@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,6 +6,23 @@ import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
+
+class _OfflineFailure implements Exception {
+  const _OfflineFailure(
+    this.message, {
+    this.statusCode,
+    this.resolvedUrl,
+    this.htmlHint,
+  });
+
+  final String message;
+  final int? statusCode;
+  final String? resolvedUrl;
+  final String? htmlHint;
+
+  @override
+  String toString() => message;
+}
 
 /// Pure-Dart standalone mobile/offline extractor (Seal-inspired direct engine)
 /// enabling real Android / Xiaomi phones to extract watermark-free video, audio,
@@ -170,6 +188,142 @@ class OfflineExtractor {
     }
   }
 
+  static String _platformCn(String platform) => switch (platform) {
+        'douyin' => '抖音',
+        'xiaohongshu' => '小红书',
+        'kuaishou' => '快手',
+        'weibo' => '微博',
+        'twitter_x' => 'X / Twitter',
+        'bilibili' => '哔哩哔哩',
+        'youtube' => 'YouTube',
+        _ => '站点',
+      };
+
+  static String _stripQueryUrls(String raw) {
+    final cleaned = raw.replaceFirst(RegExp(r'^Exception:\s*'), '').trim();
+    return cleaned.replaceAllMapped(
+      RegExp(r'https?://[^\s]+', caseSensitive: false),
+      (m) {
+        final uri = Uri.tryParse(m.group(0)!);
+        if (uri == null || uri.host.isEmpty) return m.group(0)!;
+        return '${uri.scheme}://${uri.authority}${uri.path}';
+      },
+    );
+  }
+
+  static bool _isXhsNoteMissingToken(String? resolvedUrl) {
+    if (resolvedUrl == null ||
+        resolvedUrl.isEmpty ||
+        resolvedUrl.contains('xsec_token=')) {
+      return false;
+    }
+    final uri = Uri.tryParse(resolvedUrl);
+    if (uri == null) return false;
+    final host = uri.host.toLowerCase();
+    final isXhs = _matchesDomain(
+        host, const ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn', 'rednote.com']);
+    if (!isXhs) return false;
+    final path = uri.path;
+    return path.contains('/explore/') ||
+        path.contains('/discovery/item/') ||
+        path.contains('/item/');
+  }
+
+  static ({String error, String hint}) classifyOfflineFailure(
+    String platform,
+    Object error, {
+    int? statusCode,
+    String? resolvedUrl,
+    String? htmlHint,
+  }) {
+    final effCode =
+        statusCode ?? (error is _OfflineFailure ? error.statusCode : null);
+    final effResolved =
+        resolvedUrl ?? (error is _OfflineFailure ? error.resolvedUrl : null);
+    final effHtml =
+        htmlHint ?? (error is _OfflineFailure ? error.htmlHint : null);
+    final label = _platformCn(platform);
+    final raw = _stripQueryUrls('$error');
+    final low = '$raw ${effHtml ?? ''}'.toLowerCase();
+
+    if (error is TimeoutException ||
+        low.contains('timed out') ||
+        low.contains('timeout') ||
+        low.contains('超时')) {
+      return (
+        error: '$label解析超时',
+        hint: '网络较慢或站点响应超时，请稍后重试。',
+      );
+    }
+
+    if (effCode == 404 ||
+        low.contains('http 404') ||
+        low.contains('not found') ||
+        low.contains('不存在') ||
+        low.contains('已失效') ||
+        low.contains('已删除')) {
+      return (
+        error: '$label作品不存在或链接已失效',
+        hint: '请换一条仍能正常打开的链接后重试。',
+      );
+    }
+
+    if (low.contains('.m3u8') || low.contains('hls') || low.contains('分段')) {
+      return (
+        error: raw,
+        hint: '可在右上角设置中连接电脑或 NAS 端 OmniDown 服务进行流合并下载。',
+      );
+    }
+
+    if (low.contains('滑块') ||
+        low.contains('captcha') ||
+        low.contains('验证码') ||
+        low.contains('触发了验证')) {
+      return (
+        error: '$label触发了验证，暂时无法解析',
+        hint: '请点击「网页登录」完成验证后自动重试，或连接服务端解析。',
+      );
+    }
+
+    if (effCode == 401 ||
+        effCode == 403 ||
+        effCode == 412 ||
+        low.contains('登录') ||
+        low.contains('login') ||
+        low.contains('年龄限制') ||
+        low.contains('412')) {
+      return (
+        error: raw.isNotEmpty && raw.contains(label)
+            ? raw
+            : '$label需要登录后才能解析',
+        hint: '请点击「网页登录」完成登录后自动重试，或连接服务端解析。',
+      );
+    }
+
+    if (platform == 'xiaohongshu' &&
+        (low.contains('分享参数') || _isXhsNoteMissingToken(effResolved))) {
+      return (
+        error: '小红书链接缺少完整分享参数',
+        hint: '请从小红书 App 重新复制带完整参数的分享链接后再试。',
+      );
+    }
+
+    if (error is SocketException ||
+        error is HandshakeException ||
+        error is http.ClientException ||
+        (error is IOException && error is! HttpException)) {
+      return (
+        error: '$label连接失败，请检查网络后重试',
+        hint: '请检查手机网络或代理设置后重试。',
+      );
+    }
+
+    return (
+      error: raw.isNotEmpty ? raw : '$label解析失败',
+      hint: '请确认原链接仍可打开后重试；若该站点需要登录，可点击下方「网页登录」。',
+    );
+  }
+
   static Future<ExtractBatchResult> extractBatchOffline(
     String text, {
     Map<String, String>? cookies,
@@ -209,16 +363,17 @@ class OfflineExtractor {
           errors.add(ExtractErrorItem(
             url: url,
             platform: platform,
-            error: '手机独立直连模式暂不支持该长尾站点（当前支持抖音/小红书/快手/微博/B站/X）',
+            error: '手机独立直连模式暂不支持该站点（当前直连支持 X/抖音/小红书/快手/微博/B站）',
             hint: '如需下载 YouTube 等 1000+ 站点或裁剪转码，可在右上角设置中填写电脑或云服务器 OmniDown 地址。',
           ));
         }
       } catch (e) {
+        final classified = classifyOfflineFailure(platform, e);
         errors.add(ExtractErrorItem(
           url: url,
           platform: platform,
-          error: e is IOException || e is http.ClientException ? '站点连接失败，请稍后重试' : '$e',
-          hint: '若触发平台访客风控，可在右上角设置中填入该平台 Cookie，或连接电脑端 OmniDown 服务。',
+          error: classified.error,
+          hint: classified.hint,
         ));
       }
     }
@@ -574,10 +729,13 @@ class OfflineExtractor {
     };
 
     var awemeId = _extractDouyinAwemeId(url);
-    final (resolved, html, _) = await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    final (resolved, html, initialCode) =
+        await _fetchHtmlFollowRedirects(url, headers: hdrs);
     awemeId ??= _extractDouyinAwemeId(resolved);
 
     Map<String, dynamic>? item;
+    var lastCode = initialCode;
+    var sawCaptcha = html.contains('验证码') || html.toLowerCase().contains('captcha');
     final root0 = _parseDouyinHtmlJson(html);
     if (root0 != null) {
       item = _findDouyinAwemeItem(root0);
@@ -591,6 +749,11 @@ class OfflineExtractor {
         try {
           final (_, shareHtml, code) =
               await _fetchHtmlFollowRedirects(shareUrl, headers: hdrs);
+          lastCode = code;
+          if (shareHtml.contains('验证码') ||
+              shareHtml.toLowerCase().contains('captcha')) {
+            sawCaptcha = true;
+          }
           if (code < 400) {
             final root = _parseDouyinHtmlJson(shareHtml);
             if (root != null) {
@@ -606,7 +769,14 @@ class OfflineExtractor {
     }
 
     if (item == null) {
-      throw Exception('抖音页面触发滑块验证，请在右上角设置中粘贴抖音 Cookie 后重试');
+      throw _OfflineFailure(
+        sawCaptcha
+            ? '抖音页面触发了验证'
+            : (lastCode >= 400 ? 'HTTP $lastCode' : '未能从抖音页面解析到作品内容'),
+        statusCode: lastCode >= 400 ? lastCode : null,
+        resolvedUrl: effectiveResolved,
+        htmlHint: sawCaptcha ? 'captcha' : null,
+      );
     }
 
     final finalId = (item['aweme_id'] ?? awemeId ?? 'dy').toString();
@@ -795,14 +965,34 @@ class OfflineExtractor {
       'Accept-Language': 'zh-CN,zh;q=0.9',
       if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
     };
-    final (resolved, html, _) = await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    final (resolved, html, statusCode) =
+        await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    if (statusCode >= 400) {
+      throw _OfflineFailure(
+        'HTTP $statusCode',
+        statusCode: statusCode,
+        resolvedUrl: resolved,
+      );
+    }
     final state = _extractBalancedJson(html, 'window.__INITIAL_STATE__');
     if (state == null) {
-      throw Exception('未在页面找到小红书数据（请确认复制了含 xsec_token 的最新分享链接）');
+      final lowHtml = html.toLowerCase();
+      final hint = (lowHtml.contains('captcha') || html.contains('验证'))
+          ? 'captcha'
+          : (lowHtml.contains('/login') || html.contains('登录'))
+              ? 'login'
+              : null;
+      throw _OfflineFailure(
+        '未在页面找到小红书数据',
+        resolvedUrl: resolved,
+        htmlHint: hint,
+      );
     }
 
     final note = _findXhsNote(state);
-    if (note == null) throw Exception('未解析到小红书笔记内容');
+    if (note == null) {
+      throw _OfflineFailure('小红书笔记不存在或链接已失效', resolvedUrl: resolved);
+    }
 
     final noteId = (note['noteId'] ?? note['note_id'] ?? 'xhs').toString();
     final rawTitle = (note['title'] ?? '').toString().trim();
@@ -1148,6 +1338,9 @@ class OfflineExtractor {
     String? cookie,
   }) async {
     Object? manifestFailure;
+    Object? lastError;
+    int? lastCode;
+    var sawCaptcha = false;
     for (final ua in const [_desktopUa, _mobileUa]) {
       final hdrs = <String, String>{
         'User-Agent': ua,
@@ -1155,20 +1348,39 @@ class OfflineExtractor {
         if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
       };
       try {
-        final (resolved, html, _) =
+        final (resolved, html, code) =
             await _fetchHtmlFollowRedirects(url, headers: hdrs);
-        final parsed = parseKuaishouHtml(html, url, resolved);
-        if (parsed != null) return parsed;
+        lastCode = code;
+        if (html.contains('滑块') || html.toLowerCase().contains('captcha')) {
+          sawCaptcha = true;
+        }
+        if (code < 400) {
+          final parsed = parseKuaishouHtml(html, url, resolved);
+          if (parsed != null) return parsed;
+        }
       } catch (e) {
         if (e.toString().contains('.m3u8')) {
           manifestFailure = e;
+        } else {
+          lastError = e;
         }
       }
     }
     if (manifestFailure != null) {
       throw manifestFailure;
     }
-    throw Exception('快手页面触发滑块验证，请在右上角设置中填入快手 Cookie 后重试');
+    if (lastError is TimeoutException) {
+      throw lastError;
+    }
+    throw _OfflineFailure(
+      sawCaptcha
+          ? '快手触发了验证，暂时无法解析'
+          : (lastCode != null && lastCode >= 400
+              ? 'HTTP $lastCode'
+              : (lastError != null ? '$lastError' : '未能从快手页面解析到作品内容')),
+      statusCode: (lastCode != null && lastCode >= 400) ? lastCode : null,
+      htmlHint: sawCaptcha ? 'captcha' : null,
+    );
   }
 
   static Future<ExtractedMedia> _extractWeiboOffline(

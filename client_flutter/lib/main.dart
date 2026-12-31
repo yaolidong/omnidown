@@ -996,9 +996,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (completedExport != null) item.pendingExport = null;
         await _recordDelivery(item, api, outputKey);
       }
-    } on DownloadPausedException {
+    } on DownloadPausedException catch (paused) {
       item.isPaused = true;
-      item.statusText = '已暂停，继续时将核对文件';
+      item.statusText = paused.resumable
+          ? '已暂停，继续时将核对文件'
+          : '已暂停（该站点不支持断点续传，恢复将重新下载）';
     } on DownloadCanceledException {
       completedExport = null;
       await _discard(item, api);

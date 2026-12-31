@@ -423,6 +423,7 @@ class _NativeTransfer {
         .toString();
     final old = await partial.inspect(source, token);
     var received = old.size;
+    var resumable = false;
     final client = http.Client();
 
     try {
@@ -497,6 +498,7 @@ class _NativeTransfer {
       final sniffBuffer = <int>[];
       var discardPartial = false;
       final chunks = StreamIterator(response.stream);
+      resumable = digest != null;
       final file = await partial.data.open(
         mode: received > 0 ? FileMode.append : FileMode.write,
       );
@@ -511,7 +513,7 @@ class _NativeTransfer {
           if (total > 0 && received + chunk.length > total) {
             throw const DownloadFailure('响应超出文件长度', status: 416);
           }
-          token.check(received);
+          token.check(received, resumable);
           if (sniffBinary && sniffBuffer.length < 128) {
             final need = 128 - sniffBuffer.length;
             sniffBuffer.addAll(
@@ -545,7 +547,7 @@ class _NativeTransfer {
               '$done$bound · ${OmniDownApiService._fmtBytes(speed)}/s',
             );
           }
-          token.check(received);
+          token.check(received, resumable);
         }
         await file.flush();
       } finally {
@@ -557,7 +559,7 @@ class _NativeTransfer {
           await checkpoint();
         }
       }
-      token.check(received);
+      token.check(received, resumable);
       if (received == 0 ||
           await partial.data.length() != received ||
           (total > 0 && received != total)) {
@@ -565,7 +567,7 @@ class _NativeTransfer {
       }
       return await partial.publish();
     } catch (error) {
-      token.check(received);
+      token.check(received, resumable);
       throw _safeFailure(error);
     } finally {
       client.close();
