@@ -2025,10 +2025,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (_queueFilter == 'all') return _queue;
     return _queue.where((e) {
       final m = e.media;
-      if (m == null) return _queueFilter == 'all';
+      if (_queueFilter == 'failed') {
+        return e.error != null || (m?.isFailed ?? false);
+      }
+      if (m == null) return false;
       if (_queueFilter == 'video') return m.mediaKind == 'video';
       if (_queueFilter == 'gallery') return m.mediaKind == 'gallery';
       if (_queueFilter == 'completed') return m.isCompleted;
+      if (_queueFilter == 'downloading') {
+        return m.isDownloading || m.isQueued;
+      }
+      if (_queueFilter == 'paused') return m.isPaused && !m.isFailed;
       return true;
     }).toList();
   }
@@ -2505,6 +2512,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               ('video', '视频'),
                               ('gallery', '图文'),
                               ('completed', '已完成'),
+                              ('failed', '失败'),
+                              ('downloading', '下载中'),
+                              ('paused', '已暂停'),
                             ],
                             selected: _queueFilter,
                             onChanged: (v) =>
