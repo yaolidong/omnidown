@@ -1,7 +1,7 @@
 name: omnidown_client
 description: "OmniDown — 全平台无水印视频、音频与图文下载器"
 publish_to: 'none'
-version: 3.6.0+38
+version: 3.6.1+39
 
 environment:
   sdk: ^3.14.0

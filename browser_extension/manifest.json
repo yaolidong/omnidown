@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "OmniDown — 一键无水印下载 & Cookie 助手",
   "short_name": "OmniDown",
-  "version": "3.6.0",
-  "description": "一键将抖音、小红书、B站、快手、微博、X 等网页发送至 OmniDown v3.6.0，支持深浅双主题联动、按次授权登录信息与 UGE 媒体流直接嗅探。",
+  "version": "3.6.1",
+  "description": "一键将抖音、小红书、B站、快手、微博、X 等网页发送至 OmniDown v3.6.1，支持深浅双主题联动、按次授权登录信息与 UGE 媒体流直接嗅探。",
   "permissions": [
     "activeTab",
     "cookies",

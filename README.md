@@ -1,8 +1,14 @@
-# OmniDown v3.6.0
+# OmniDown v3.6.1
 
-**OmniDown v3.6.0** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
+**OmniDown v3.6.1** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
 
 ---
+
+## 3.6.1 全面审计加固与跨端可靠性修复
+
+- **后端安全与 SSRF / 代理链路深度加固**　新增 `Host` 头 DNS Rebinding 防护（覆盖回环、Docker 桥接、局域网客户端与严格 `OMNIDOWN_ALLOWED_HOSTS` 白名单，且拦截非法 `Host` 的 `OPTIONS` 预检）；放行 HTTPS 反向代理同主机 `Origin` 并全线开启 `Sec-Fetch-Site: cross-site` 跨站保护；SSRF 阻断非规范 IP（八进制/十六进制/整数）、Unicode 点号、反斜杠、IPv6 过渡/NAT64 地址及 `curl_cffi` 逐跳重定向与 HTTPS 降级；升级 `yt-dlp[default]` 并同时启用 Deno（>=2.3.0）与 Node 22+ JS 运行时；完整支持 HTTP(S) 与 SOCKS5 代理透传至 FFmpeg / FFprobe / aria2c / Playwright，敏感代理凭据在所有报错中自动脱敏。
+- **跨端登录、凭证库与 X/B 站离线提取升级**　手机离线直连 X 认证接口迁移至第一方 GraphQL，修复登录失败被误判为「已删除」的问题；B 站直连补齐 WBI 签名（支持 1080P+/大会员画质），按 Android SDK 版本过滤 AV1（API < 34）并优先 H.264；网页登录自动检测正式登录 Cookie 并跨进程防杀恢复，登出同步清理根域、`Secure` Cookie 与 `WebStorage`；修复设置页切换服务器地址时的密钥串写与读取异常误覆写，macOS Keychain 升级不再因签名变更触发 `-25293` 锁死。
+- **Android 原生合流、桌面端体验与队列可靠性**　重写 Android `NativeMuxer`，保留 B 帧 PTS、视频旋转元数据、音视频交错写入、独立探测基线时间戳与协同取消，防残缺流死循环；HLS 分片下载补齐直播/多音轨校验、4 路并发拉取与在途暂停/取消即时中断；Windows 新增浏览器地址栏 OLE 拖放（支持 `.url`/`.txt` 有界读取）、关闭最小化到托盘、单实例保护与高 DPI 精简模式；macOS / Windows 安装包内置单文件 `Deno` 并修复 macOS 内外顺序签名验证与优雅退出清理。
 
 ## 3.6.0 跨端凭证、代理兼容与独立直连升级
 
