@@ -2,6 +2,7 @@ package com.omnidown.omnidown_client
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
@@ -36,9 +37,12 @@ import android.widget.Toast
  */
 class WebLoginActivity : Activity() {
     companion object {
+        const val EXTRA_PLATFORM = "platform"
         const val EXTRA_TITLE = "title"
         const val EXTRA_LOGIN_URL = "login_url"
         const val EXTRA_COOKIE_DOMAINS = "cookie_domains"
+        const val EXTRA_ROOT_DOMAINS = "root_domains"
+        const val EXTRA_AUTH_COOKIE_NAMES = "auth_cookie_names"
         const val EXTRA_DESKTOP_MODE = "desktop_mode"
         const val RESULT_COOKIE = "cookie"
         const val RESULT_COUNT = "count"
@@ -56,7 +60,10 @@ class WebLoginActivity : Activity() {
     private lateinit var uaToggleBtn: TextView
     private lateinit var progressBar: ProgressBar
     private var desktopMode = false
+    private var platformId: String = ""
     private var cookieDomains: List<String> = emptyList()
+    private var rootDomains: List<String> = emptyList()
+    private var authCookieNames: List<String> = emptyList()
     private var loginUrl: String = ""
 
     private fun dp(value: Int): Int =
@@ -70,9 +77,12 @@ class WebLoginActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        platformId = intent.getStringExtra(EXTRA_PLATFORM) ?: ""
         val title = intent.getStringExtra(EXTRA_TITLE) ?: "站点"
         loginUrl = intent.getStringExtra(EXTRA_LOGIN_URL) ?: ""
         cookieDomains = intent.getStringArrayListExtra(EXTRA_COOKIE_DOMAINS) ?: emptyList()
+        rootDomains = intent.getStringArrayListExtra(EXTRA_ROOT_DOMAINS) ?: emptyList()
+        authCookieNames = intent.getStringArrayListExtra(EXTRA_AUTH_COOKIE_NAMES) ?: emptyList()
         desktopMode = intent.getBooleanExtra(EXTRA_DESKTOP_MODE, false)
 
         if (!loginUrl.startsWith("https://")) {
@@ -233,7 +243,16 @@ class WebLoginActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: ""
-                if (scheme == "http" || scheme == "https") {
+                if (scheme == "https") {
+                    return false
+                }
+                if (scheme == "http") {
+                    // Upgrade cleartext navigation to HTTPS inside the login webview.
+                    val upgraded = uri.buildUpon().scheme("https").build().toString()
+                    view?.loadUrl(upgraded)
+                    return true
+                }
+                if (scheme == "about" || scheme == "javascript" || scheme == "blob" || scheme == "data") {
                     return false
                 }
                 // Block deep-link redirects into native apps (snssdk://, xhsdiscover://, bilibili://, intent://).
@@ -258,27 +277,34 @@ class WebLoginActivity : Activity() {
         root.addView(progressBar)
         root.addView(webView)
 
-        // Respect Android 15+ edge-to-edge status & navigation bar insets.
+        // Respect Android 15+ edge-to-edge status bar, display cutout, navigation bar & IME keyboard insets.
         @Suppress("DEPRECATION")
         window.statusBarColor = barColor
         @Suppress("DEPRECATION")
         window.navigationBarColor = bgColor
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val sys = insets.getInsets(WindowInsets.Type.systemBars())
-                v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
-                window.insetsController?.setSystemBarsAppearance(
-                    if (isDark) 0 else WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                val sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or
+                        WindowInsets.Type.ime()
                 )
+                v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+                val lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(
+                    if (isDark) 0 else lightMask,
+                    lightMask
+                )
+                WindowInsets.CONSUMED
             } else {
                 @Suppress("DEPRECATION")
                 val top = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
                 val bottom = insets.systemWindowInsetBottom
                 v.setPadding(0, top, 0, bottom)
+                insets
             }
-            insets
         }
 
         setContentView(root)
@@ -290,7 +316,22 @@ class WebLoginActivity : Activity() {
         uaToggleBtn.text = if (desktopMode) "桌面版" else "手机版"
         webView.settings.userAgentString = if (desktopMode) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
         val current = webView.url
-        webView.loadUrl(if (!current.isNullOrBlank() && current.startsWith("http")) current else loginUrl)
+        webView.loadUrl(if (!current.isNullOrBlank() && current.startsWith("https://")) current else loginUrl)
+    }
+
+    private fun commitExtractedCookies(merged: String, count: Int) {
+        if (platformId.isNotBlank()) {
+            // Persist immediately into SecureVault so HyperOS/MIUI killing MainActivity cannot drop the login.
+            runCatching {
+                SecureVault(applicationContext).savePendingLogin(platformId, merged, count)
+            }
+        }
+        val out = Intent().apply {
+            putExtra(RESULT_COOKIE, merged)
+            putExtra(RESULT_COUNT, count)
+        }
+        setResult(RESULT_OK, out)
+        finish()
     }
 
     private fun finishWithCookies() {
@@ -298,13 +339,14 @@ class WebLoginActivity : Activity() {
         cm.flush()
 
         val rawList = mutableListOf<String?>()
+        // cookieDomains are ordered lowest -> highest priority; currentUrl is appended last (highest).
         for (domainUrl in cookieDomains) {
             rawList.add(cm.getCookie(domainUrl))
         }
         val currentUrl = webView.url
         if (!currentUrl.isNullOrBlank() && currentUrl.startsWith("https://")) {
             val currentHost = runCatching { Uri.parse(currentUrl).host }.getOrNull()
-            if (CookieMerger.hostMatchesAllowed(currentHost, cookieDomains)) {
+            if (CookieMerger.hostMatchesAllowed(currentHost, cookieDomains, rootDomains)) {
                 rawList.add(cm.getCookie(currentUrl))
             }
         }
@@ -318,12 +360,18 @@ class WebLoginActivity : Activity() {
             ).show()
             return
         }
-        val out = Intent().apply {
-            putExtra(RESULT_COOKIE, merged)
-            putExtra(RESULT_COUNT, count)
+        if (authCookieNames.isNotEmpty() && !CookieMerger.hasAnyAuthCookie(merged, authCookieNames)) {
+            AlertDialog.Builder(this)
+                .setTitle("尚未检测到正式登录态")
+                .setMessage("当前仅读取到访客 Cookie（$count 项），直接保存可能无法解锁受限内容或覆盖原有登录态。请确认您已在下方网页完成登录。")
+                .setPositiveButton("继续登录", null)
+                .setNegativeButton("仍要保存") { _, _ ->
+                    commitExtractedCookies(merged, count)
+                }
+                .show()
+            return
         }
-        setResult(RESULT_OK, out)
-        finish()
+        commitExtractedCookies(merged, count)
     }
 
     @Deprecated("Deprecated in Java")

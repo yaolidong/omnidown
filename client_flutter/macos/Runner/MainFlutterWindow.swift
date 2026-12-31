@@ -82,7 +82,16 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
           result(nil)
           return
         }
-        result(self.keychainRead(account: key))
+        let readRes = self.keychainRead(account: key)
+        if let errStatus = readRes.errorStatus {
+          result(FlutterError(
+            code: "keychain_read_failed",
+            message: "Keychain read failed (OSStatus \(errStatus))",
+            details: Int(errStatus)
+          ))
+        } else {
+          result(readRes.value)
+        }
       case "write":
         guard let key = args?["key"] as? String, !key.isEmpty,
               let value = args?["value"] as? String else {
@@ -172,7 +181,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
     return false
   }
 
-  private func keychainRead(account: String) -> String? {
+  private func keychainRead(account: String) -> (value: String?, errorStatus: OSStatus?) {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: keychainService,
@@ -182,10 +191,13 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
     ]
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
-    guard status == errSecSuccess, let data = item as? Data else {
-      return nil
+    if status == errSecItemNotFound {
+      return (nil, nil)
     }
-    return String(data: data, encoding: .utf8)
+    guard status == errSecSuccess, let data = item as? Data else {
+      return (nil, status)
+    }
+    return (String(data: data, encoding: .utf8), nil)
   }
 
   private func keychainWrite(account: String, value: String) -> Bool {
@@ -195,16 +207,12 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
       kSecAttrService as String: keychainService,
       kSecAttrAccount as String: account,
     ]
-    let attrs: [String: Any] = [kSecValueData as String: data]
-    let updated = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-    if updated == errSecSuccess { return true }
-    if updated == errSecItemNotFound {
-      var insert = query
-      insert[kSecValueData as String] = data
-      insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-      return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
-    }
-    return false
+    // Always delete + add rather than SecItemUpdate so ad-hoc signed app upgrades
+    // replace stale CDHash ACLs instead of locking out the new build with -25293.
+    SecItemDelete(query as CFDictionary)
+    var insert = query
+    insert[kSecValueData as String] = data
+    return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
   }
 
   private func keychainDelete(account: String) -> Bool {

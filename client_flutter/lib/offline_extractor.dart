@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
@@ -32,9 +33,31 @@ class _OfflineFailure implements Exception {
 class OfflineExtractor {
   /// Test hook to simulate Android native MediaMuxer availability on desktop test runners.
   static bool? nativeMuxOverrideForTest;
+  /// Test hook to simulate Android API level (e.g. 33 vs 34 for AV1 MediaMuxer support).
+  static int? androidSdkIntOverrideForTest;
+  static int? _cachedAndroidSdkInt;
+  static const MethodChannel _mediaChannel =
+      MethodChannel('com.omnidown.app/media');
 
   static bool get supportsNativeMux =>
       nativeMuxOverrideForTest ?? (!kIsWeb && Platform.isAndroid);
+
+  static Future<int> _getAndroidSdkInt() async {
+    if (androidSdkIntOverrideForTest != null) {
+      return androidSdkIntOverrideForTest!;
+    }
+    if (nativeMuxOverrideForTest == true) return 34;
+    if (kIsWeb || !Platform.isAndroid) return 0;
+    if (_cachedAndroidSdkInt != null) return _cachedAndroidSdkInt!;
+    try {
+      final sdk = await _mediaChannel.invokeMethod<int>('getAndroidSdkInt');
+      if (sdk != null && sdk > 0) {
+        _cachedAndroidSdkInt = sdk;
+        return sdk;
+      }
+    } catch (_) {}
+    return 33;
+  }
 
   static const _mobileUa =
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) '
@@ -102,13 +125,25 @@ class OfflineExtractor {
   static Map<String, String> pageHeaders(
     Uri origin,
     Uri target,
-    Map<String, String> headers,
-  ) {
-    final trusted =
-        origin.scheme == 'https' &&
-        target.origin == origin.origin &&
-        target.port == 443 &&
-        target.userInfo.isEmpty;
+    Map<String, String> headers, {
+    List<String>? allowedCookieDomains,
+  }) {
+    final host = target.host.toLowerCase();
+    final bool trusted;
+    if (allowedCookieDomains != null) {
+      trusted =
+          target.scheme == 'https' &&
+          target.port == 443 &&
+          target.userInfo.isEmpty &&
+          allowedCookieDomains.isNotEmpty &&
+          _matchesDomain(host, allowedCookieDomains);
+    } else {
+      trusted =
+          origin.scheme == 'https' &&
+          target.origin == origin.origin &&
+          target.port == 443 &&
+          target.userInfo.isEmpty;
+    }
     return {
       for (final entry in headers.entries)
         if (entry.value.isNotEmpty &&
@@ -125,6 +160,7 @@ class OfflineExtractor {
   static Future<http.Response> _platformApi(
     Uri uri, {
     required Map<String, String> headers,
+    bool allowErrorStatus = false,
   }) async {
     final client = http.Client();
     try {
@@ -134,8 +170,11 @@ class OfflineExtractor {
       final response = await client
           .send(request)
           .timeout(const Duration(seconds: 12));
-      if (response.statusCode != 200) {
-        throw HttpException('平台接口返回 HTTP ${response.statusCode}');
+      if (!allowErrorStatus && response.statusCode != 200) {
+        throw _OfflineFailure(
+          '平台接口返回 HTTP ${response.statusCode}',
+          statusCode: response.statusCode,
+        );
       }
       return await http.Response.fromStream(response)
           .timeout(const Duration(seconds: 12));
@@ -148,6 +187,7 @@ class OfflineExtractor {
   _fetchHtmlFollowRedirects(
     String rawUrl, {
     required Map<String, String> headers,
+    List<String>? allowedCookieDomains,
     int maxRedirects = 6,
   }) async {
     final client = HttpClient();
@@ -166,7 +206,12 @@ class OfflineExtractor {
             .getUrl(current)
             .timeout(const Duration(seconds: 12));
         req.followRedirects = false;
-        pageHeaders(origin, current, headers).forEach((k, v) {
+        pageHeaders(
+          origin,
+          current,
+          headers,
+          allowedCookieDomains: allowedCookieDomains,
+        ).forEach((k, v) {
           if (v.isNotEmpty) req.headers.set(k, v);
         });
         final resp = await req.close().timeout(const Duration(seconds: 14));
@@ -263,18 +308,6 @@ class OfflineExtractor {
       );
     }
 
-    if (effCode == 404 ||
-        low.contains('http 404') ||
-        low.contains('not found') ||
-        low.contains('不存在') ||
-        low.contains('已失效') ||
-        low.contains('已删除')) {
-      return (
-        error: '$label作品不存在或链接已失效',
-        hint: '请换一条仍能正常打开的链接后重试。',
-      );
-    }
-
     if (low.contains('.m3u8') || low.contains('hls') || low.contains('分段')) {
       return (
         error: raw,
@@ -282,7 +315,8 @@ class OfflineExtractor {
       );
     }
 
-    if (low.contains('滑块') ||
+    if (effHtml == 'captcha' ||
+        low.contains('滑块') ||
         low.contains('captcha') ||
         low.contains('验证码') ||
         low.contains('触发了验证')) {
@@ -292,26 +326,51 @@ class OfflineExtractor {
       );
     }
 
+    // Check Xiaohongshu missing share token before broad login/deleted heuristics.
+    if (platform == 'xiaohongshu' &&
+        effCode != 404 &&
+        effCode != 401 &&
+        effCode != 403 &&
+        effHtml != 'login' &&
+        (low.contains('分享参数') || _isXhsNoteMissingToken(effResolved))) {
+      return (
+        error: '小红书链接缺少完整分享参数',
+        hint: '请从小红书 App 重新复制带完整参数的分享链接后再试。',
+      );
+    }
+
+    // Check explicit auth/age-restriction markers BEFORE broad "已删除" substring checks,
+    // otherwise messages like "可能受年龄限制、仅登录可见或已删除，请登录 X 后重试" lose login CTA.
     if (effCode == 401 ||
         effCode == 403 ||
         effCode == 412 ||
-        low.contains('登录') ||
-        low.contains('login') ||
+        effHtml == 'login' ||
         low.contains('年龄限制') ||
+        low.contains('仅登录可见') ||
+        low.contains('请登录') ||
+        low.contains('需要登录') ||
+        low.contains('登录态') ||
+        low.contains('login') ||
+        low.contains('nsfw') ||
         low.contains('412')) {
       return (
-        error: raw.isNotEmpty && raw.contains(label)
+        error: raw.isNotEmpty && (raw.contains(label) || raw.contains('登录') || raw.contains('年龄限制'))
             ? raw
             : '$label需要登录后才能解析',
         hint: '请点击「网页登录」完成登录后自动重试，或连接服务端解析。',
       );
     }
 
-    if (platform == 'xiaohongshu' &&
-        (low.contains('分享参数') || _isXhsNoteMissingToken(effResolved))) {
+    if (effCode == 404 ||
+        RegExp(r'(?:http(?:/\d(?:\.\d)?)?\s*|status(?:\s+code)?[:\s]+)\b404\b|\b404\s+not\s+found\b')
+            .hasMatch(low) ||
+        low.contains('not found') ||
+        low.contains('不存在') ||
+        low.contains('已失效') ||
+        low.contains('已删除')) {
       return (
-        error: '小红书链接缺少完整分享参数',
-        hint: '请从小红书 App 重新复制带完整参数的分享链接后再试。',
+        error: '$label作品不存在或链接已失效',
+        hint: '请换一条仍能正常打开的链接后重试。',
       );
     }
 
@@ -455,34 +514,189 @@ class OfflineExtractor {
     };
   }
 
+  static Map<String, dynamic>? _mapTwitterGraphqlData(
+    Map<String, dynamic> root,
+    String fallbackUser,
+  ) {
+    final errors = (root['errors'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map((e) => (e['message'] ?? '').toString().trim())
+        .where((m) =>
+            m.isNotEmpty && m.toLowerCase() != 'dependency: unspecified')
+        .toList();
+
+    final data = root['data'] as Map<String, dynamic>?;
+    var result = (data?['tweetResult'] as Map<String, dynamic>?)?['result']
+        as Map<String, dynamic>?;
+    if (result == null) {
+      if (errors.isNotEmpty) {
+        final msg = errors.join('; ');
+        final low = msg.toLowerCase();
+        if (low.contains('not authorized') ||
+            low.contains('authenticate') ||
+            low.contains('login') ||
+            low.contains('authorization')) {
+          throw _OfflineFailure(
+            'X 登录态已失效或无权查看该推文，请重新网页登录 X',
+            statusCode: 401,
+            htmlHint: 'login',
+          );
+        }
+        throw _OfflineFailure('X GraphQL 接口返回错误：$msg');
+      }
+      return null;
+    }
+
+    final typename = (result['__typename'] ?? '').toString();
+    if (result['tombstone'] is Map) {
+      final cause = ((result['tombstone'] as Map)['text'] as Map?)?['text']
+              ?.toString() ??
+          '';
+      throw _OfflineFailure(
+        cause.isNotEmpty ? 'X 推文不可访问：$cause' : 'X 推文不存在或已被删除',
+        statusCode: cause.toLowerCase().contains('age') ? 403 : 404,
+        htmlHint: cause.toLowerCase().contains('age') ? 'login' : null,
+      );
+    }
+    if (typename == 'TweetUnavailable') {
+      final reason = (result['reason'] ?? '').toString();
+      if (const {'NsfwLoggedOut', 'NsfwViewerHasNoStatedAge', 'Protected'}
+          .contains(reason)) {
+        throw _OfflineFailure(
+          '该 X 推文受年龄限制或仅关注者可见，请检查已登录账号权限后重试',
+          statusCode: 403,
+          htmlHint: 'login',
+        );
+      }
+      throw _OfflineFailure(
+        'X 推文不可用${reason.isNotEmpty ? '（$reason）' : ''}',
+        statusCode: 404,
+      );
+    }
+    if (typename == 'TweetWithVisibilityResults' &&
+        result['tweet'] is Map<String, dynamic>) {
+      result = result['tweet'] as Map<String, dynamic>;
+    }
+
+    final legacy = Map<String, dynamic>.from(
+      (result['legacy'] as Map<String, dynamic>?) ?? const {},
+    );
+    final userLegacy = (((result['core'] as Map?)?['user_results']
+            as Map?)?['result'] as Map?)?['legacy'];
+    if (userLegacy is Map<String, dynamic>) {
+      legacy['user'] = userLegacy;
+    }
+    final direct = _mapTwitterRestStatus(legacy, fallbackUser);
+    if (direct != null) return direct;
+
+    // Fallback to quoted / retweeted status media when outer tweet only wraps media.
+    for (final nested in [
+      ((result['quoted_status_result'] as Map?)?['result'] as Map?),
+      ((legacy['retweeted_status_result'] as Map?)?['result'] as Map?),
+    ]) {
+      if (nested == null) continue;
+      final nTweet = nested['__typename'] == 'TweetWithVisibilityResults' &&
+              nested['tweet'] is Map
+          ? nested['tweet'] as Map
+          : nested;
+      final nLegacy = nTweet['legacy'];
+      if (nLegacy is Map<String, dynamic>) {
+        final copy = Map<String, dynamic>.from(nLegacy);
+        final nUser = (((nTweet['core'] as Map?)?['user_results']
+                as Map?)?['result'] as Map?)?['legacy'];
+        if (nUser is Map<String, dynamic>) copy['user'] = nUser;
+        final mapped = _mapTwitterRestStatus(copy, fallbackUser);
+        if (mapped != null) return mapped;
+      }
+    }
+    return null;
+  }
+
   static Future<Map<String, dynamic>?> _fetchTwitterAuthenticated(
     String statusId,
     String fallbackUser,
     String cookie,
   ) async {
     final ct0 = _cookieParam(cookie, 'ct0');
-    if (ct0 == null) return null;
+    final authToken = _cookieParam(cookie, 'auth_token');
+    if (ct0 == null || authToken == null) {
+      throw const _OfflineFailure(
+        'X 凭证缺少核心登录字段（auth_token / ct0），请点击「网页登录」重新登录 X',
+        statusCode: 401,
+        htmlHint: 'login',
+      );
+    }
     const webBearer =
         'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
-    final uri = Uri.parse(
-      'https://api.x.com/1.1/statuses/show.json?id=$statusId&tweet_mode=extended&include_ext_alt_text=true',
+    const graphqlEndpoint = '2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId';
+    final variables = jsonEncode({
+      'tweetId': statusId,
+      'withCommunity': false,
+      'includePromotedContent': false,
+      'withVoice': false,
+    });
+    final features = jsonEncode({
+      'creator_subscriptions_tweet_preview_api_enabled': true,
+      'tweetypie_unmention_optimization_enabled': true,
+      'responsive_web_edit_tweet_api_enabled': true,
+      'graphql_is_translatable_rweb_tweet_is_translatable_enabled': true,
+      'view_counts_everywhere_api_enabled': true,
+      'longform_notetweets_consumption_enabled': true,
+      'responsive_web_twitter_article_tweet_consumption_enabled': false,
+      'tweet_awards_web_tipping_enabled': false,
+      'freedom_of_speech_not_reach_fetch_enabled': true,
+      'standardized_nudges_misinfo': true,
+      'tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled': true,
+      'longform_notetweets_rich_text_read_enabled': true,
+      'longform_notetweets_inline_media_enabled': true,
+      'responsive_web_graphql_exclude_directive_enabled': true,
+      'verified_phone_label_enabled': false,
+      'responsive_web_media_download_video_enabled': false,
+      'responsive_web_graphql_skip_user_profile_image_extensions_enabled': false,
+      'responsive_web_graphql_timeline_navigation_enabled': true,
+      'responsive_web_enhance_cards_enabled': false,
+    });
+    final fieldToggles = jsonEncode({'withArticleRichContentState': false});
+    final uri = Uri.https(
+      'x.com',
+      '/i/api/graphql/$graphqlEndpoint',
+      {
+        'variables': variables,
+        'features': features,
+        'fieldToggles': fieldToggles,
+      },
     );
     final resp = await _platformApi(
       uri,
+      allowErrorStatus: true,
       headers: {
         'User-Agent': _desktopUa,
-        'Accept': 'application/json',
+        'Accept': '*/*',
         'Authorization': 'Bearer $webBearer',
         'x-csrf-token': ct0,
         'x-twitter-auth-type': 'OAuth2Session',
+        'x-twitter-client-language': 'en',
         'x-twitter-active-user': 'yes',
         'Referer': 'https://x.com/',
         'Cookie': cookie.trim(),
       },
     );
+    if (resp.statusCode == 401 || resp.statusCode == 403) {
+      throw _OfflineFailure(
+        'X 登录态已失效或被风控拦截（HTTP ${resp.statusCode}），请重新网页登录 X',
+        statusCode: resp.statusCode,
+        htmlHint: 'login',
+      );
+    }
+    if (resp.statusCode >= 400) {
+      throw _OfflineFailure(
+        'X 官方接口返回 HTTP ${resp.statusCode}，请重试或连接服务端解析',
+        statusCode: resp.statusCode,
+      );
+    }
     final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
     if (decoded is! Map<String, dynamic>) return null;
-    return _mapTwitterRestStatus(decoded, fallbackUser);
+    return _mapTwitterGraphqlData(decoded, fallbackUser);
   }
 
   static Future<ExtractedMedia> _extractTwitterOffline(
@@ -496,6 +710,7 @@ class OfflineExtractor {
       final (fin, _, _) = await _fetchHtmlFollowRedirects(
         url,
         headers: const {'User-Agent': _mobileUa},
+        allowedCookieDomains: const [],
       );
       resolved = fin;
       m = statusRe.firstMatch(resolved);
@@ -559,7 +774,8 @@ class OfflineExtractor {
       } catch (_) {}
     }
 
-    // Authenticated first-party X fallback: NEVER send user cookies to vxtwitter/fxtwitter.
+    // Authenticated first-party X GraphQL fallback: NEVER send user cookies to vxtwitter/fxtwitter.
+    Object? authedError;
     if ((data == null || (data['media_extended'] as List<dynamic>? ?? []).isEmpty) &&
         cookie != null &&
         cookie.trim().isNotEmpty) {
@@ -568,12 +784,21 @@ class OfflineExtractor {
         if (authed != null) {
           data = authed;
         }
-      } catch (_) {}
+      } catch (e) {
+        authedError = e;
+      }
     }
 
     if (data == null) {
+      if (authedError != null) {
+        throw authedError;
+      }
       if (sawPublicHttpBlock) {
-        throw Exception('该 X 推文可能受年龄限制、仅登录可见或已删除，请登录 X 后重试');
+        throw const _OfflineFailure(
+          '该 X 推文可能受年龄限制、仅登录可见或已删除，请登录 X 后重试',
+          statusCode: 403,
+          htmlHint: 'login',
+        );
       }
       throw Exception('X 接口连接失败，请检查手机网络能否访问 vxtwitter/fxtwitter');
     }
@@ -736,12 +961,16 @@ class OfflineExtractor {
     };
 
     var awemeId = _extractDouyinAwemeId(url);
-    final (resolved, html, initialCode) =
-        await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    final (resolved, html, initialCode) = await _fetchHtmlFollowRedirects(
+      url,
+      headers: hdrs,
+      allowedCookieDomains: const ['douyin.com', 'iesdouyin.com'],
+    );
     awemeId ??= _extractDouyinAwemeId(resolved);
 
     Map<String, dynamic>? item;
     var lastCode = initialCode;
+    Object? lastError;
     var sawCaptcha = html.contains('验证码') || html.toLowerCase().contains('captcha');
     final root0 = _parseDouyinHtmlJson(html);
     if (root0 != null) {
@@ -754,9 +983,13 @@ class OfflineExtractor {
       for (final kind in const ['video', 'note']) {
         final shareUrl = 'https://www.iesdouyin.com/share/$kind/$awemeId/';
         try {
-          final (_, shareHtml, code) =
-              await _fetchHtmlFollowRedirects(shareUrl, headers: hdrs);
+          final (_, shareHtml, code) = await _fetchHtmlFollowRedirects(
+            shareUrl,
+            headers: hdrs,
+            allowedCookieDomains: const ['douyin.com', 'iesdouyin.com'],
+          );
           lastCode = code;
+          lastError = null;
           if (shareHtml.contains('验证码') ||
               shareHtml.toLowerCase().contains('captcha')) {
             sawCaptcha = true;
@@ -771,11 +1004,16 @@ class OfflineExtractor {
               }
             }
           }
-        } catch (_) {}
+        } catch (e) {
+          lastError = e;
+        }
       }
     }
 
     if (item == null) {
+      if (!sawCaptcha && lastCode < 400 && lastError != null) {
+        throw lastError;
+      }
       throw _OfflineFailure(
         sawCaptcha
             ? '抖音页面触发了验证'
@@ -972,8 +1210,11 @@ class OfflineExtractor {
       'Accept-Language': 'zh-CN,zh;q=0.9',
       if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
     };
-    final (resolved, html, statusCode) =
-        await _fetchHtmlFollowRedirects(url, headers: hdrs);
+    final (resolved, html, statusCode) = await _fetchHtmlFollowRedirects(
+      url,
+      headers: hdrs,
+      allowedCookieDomains: const ['xiaohongshu.com', 'rednote.com'],
+    );
     if (statusCode >= 400) {
       throw _OfflineFailure(
         'HTTP $statusCode',
@@ -984,9 +1225,15 @@ class OfflineExtractor {
     final state = _extractBalancedJson(html, 'window.__INITIAL_STATE__');
     if (state == null) {
       final lowHtml = html.toLowerCase();
-      final hint = (lowHtml.contains('captcha') || html.contains('验证'))
+      final resolvedPath = (Uri.tryParse(resolved)?.path ?? '').toLowerCase();
+      final isCaptcha = lowHtml.contains('captcha') || html.contains('验证');
+      final isLoginGate = resolvedPath.contains('/login') ||
+          html.contains('登录探索更多') ||
+          html.contains('登录后查看') ||
+          html.contains('请先登录');
+      final hint = isCaptcha
           ? 'captcha'
-          : (lowHtml.contains('/login') || html.contains('登录'))
+          : (isLoginGate && !_isXhsNoteMissingToken(resolved))
               ? 'login'
               : null;
       throw _OfflineFailure(
@@ -1380,9 +1627,13 @@ class OfflineExtractor {
         if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
       };
       try {
-        final (resolved, html, code) =
-            await _fetchHtmlFollowRedirects(url, headers: hdrs);
+        final (resolved, html, code) = await _fetchHtmlFollowRedirects(
+          url,
+          headers: hdrs,
+          allowedCookieDomains: const ['kuaishou.com'],
+        );
         lastCode = code;
+        lastError = null;
         if (html.contains('滑块') || html.toLowerCase().contains('captcha')) {
           sawCaptcha = true;
         }
@@ -1429,6 +1680,7 @@ class OfflineExtractor {
           'User-Agent': _mobileUa,
           if (cookie != null && cookie.trim().isNotEmpty) 'Cookie': cookie.trim(),
         },
+        allowedCookieDomains: const ['weibo.com', 'weibo.cn'],
       );
       resolved = fin;
       idMatch = idRe.firstMatch(resolved);
@@ -1544,6 +1796,87 @@ class OfflineExtractor {
     );
   }
 
+  static const List<int> _wbiMixinTab = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+  ];
+  static String? _cachedWbiMixinKey;
+  static DateTime? _cachedWbiAt;
+
+  static String _wbiStem(String url) {
+    final seg = url.split('/').last;
+    final dot = seg.lastIndexOf('.');
+    return dot > 0 ? seg.substring(0, dot) : seg;
+  }
+
+  static String computeWbiMixinKey(String imgUrl, String subUrl) {
+    final raw = '${_wbiStem(imgUrl)}${_wbiStem(subUrl)}';
+    final buf = StringBuffer();
+    for (final idx in _wbiMixinTab) {
+      if (idx < raw.length) {
+        buf.write(raw[idx]);
+        if (buf.length >= 32) break;
+      }
+    }
+    return buf.toString();
+  }
+
+  static Map<String, String> signBilibiliWbiParams(
+    Map<String, String> params,
+    String mixinKey, {
+    int? wtsOverride,
+  }) {
+    final wts = (wtsOverride ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000))
+        .toString();
+    final filtered = <String, String>{
+      ...params,
+      'wts': wts,
+    };
+    final keys = filtered.keys.toList()..sort();
+    final cleanRe = RegExp(r"[!'()*]");
+    final query = keys.map((k) {
+      final v = filtered[k]!.replaceAll(cleanRe, '');
+      return '${Uri.encodeQueryComponent(k)}=${Uri.encodeQueryComponent(v)}';
+    }).join('&');
+    final wRid = md5.convert(utf8.encode('$query$mixinKey')).toString();
+    return {...filtered, 'w_rid': wRid};
+  }
+
+  static Future<String?> _fetchBilibiliWbiKey(Map<String, String> hdrs) async {
+    final now = DateTime.now();
+    if (_cachedWbiMixinKey != null &&
+        _cachedWbiAt != null &&
+        now.difference(_cachedWbiAt!) < const Duration(minutes: 15)) {
+      return _cachedWbiMixinKey;
+    }
+    try {
+      final resp = await _platformApi(
+        Uri.parse('https://api.bilibili.com/x/web-interface/nav'),
+        headers: hdrs,
+        allowErrorStatus: true,
+      );
+      if (resp.statusCode != 200) return null;
+      final body = jsonDecode(utf8.decode(resp.bodyBytes));
+      final data = body is Map ? body['data'] : null;
+      final wbi = data is Map ? data['wbi_img'] : null;
+      if (wbi is Map) {
+        final imgUrl = (wbi['img_url'] ?? '').toString();
+        final subUrl = (wbi['sub_url'] ?? '').toString();
+        if (imgUrl.isNotEmpty && subUrl.isNotEmpty) {
+          final key = computeWbiMixinKey(imgUrl, subUrl);
+          if (key.length == 32) {
+            _cachedWbiMixinKey = key;
+            _cachedWbiAt = now;
+            return key;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   static Future<ExtractedMedia> _extractBilibiliOffline(
     String url, {
     String? cookie,
@@ -1555,6 +1888,7 @@ class OfflineExtractor {
       final (fin, _, _) = await _fetchHtmlFollowRedirects(
         url,
         headers: const {'User-Agent': _mobileUa},
+        allowedCookieDomains: const ['bilibili.com'],
       );
       resolved = fin;
       bvMatch = bvRe.firstMatch(Uri.parse(resolved).path);
@@ -1583,6 +1917,14 @@ class OfflineExtractor {
     final viewJson = jsonDecode(utf8.decode(viewResp.bodyBytes)) as Map<String, dynamic>;
     final vData = viewJson['data'] as Map<String, dynamic>?;
     if (vData == null) {
+      final code = viewJson['code'];
+      if (code == -412 || code == -101) {
+        throw _OfflineFailure(
+          'B站接口返回 $code（${viewJson['message'] ?? '需要登录或风控拦截'}），请登录 B 站后重试',
+          statusCode: code == -412 ? 412 : 401,
+          htmlHint: 'login',
+        );
+      }
       throw Exception('B站视频信息获取失败: ${viewJson['message'] ?? viewResp.statusCode}');
     }
 
@@ -1600,10 +1942,22 @@ class OfflineExtractor {
     final duration = page['duration'] ?? (pages.length <= 1 ? vData['duration'] : null);
     final dur = duration is num ? duration.toDouble() : null;
     final base = 'https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=80';
-    Future<Map?> play(String options) async {
-      final response = await _platformApi(Uri.parse('$base&$options'), headers: hdrs);
+    int? lastBiliCode;
+    String? lastBiliMessage;
+    Future<Map?> playUri(Uri uri) async {
+      final response = await _platformApi(uri, headers: hdrs, allowErrorStatus: true);
+      if (response.statusCode != 200) {
+        lastBiliCode = response.statusCode;
+        return null;
+      }
       final body = jsonDecode(utf8.decode(response.bodyBytes));
-      if (body is! Map || (body['code'] ?? 0) != 0) return null;
+      if (body is! Map) return null;
+      final code = body['code'] is int ? body['code'] as int : 0;
+      if (code != 0) {
+        lastBiliCode = code;
+        lastBiliMessage = body['message']?.toString();
+        return null;
+      }
       final data = body['data'];
       if (data is! Map || '${data['cid'] ?? cid}' != '$cid' ||
           (data['bvid'] ?? bvid) != bvid) {
@@ -1611,6 +1965,8 @@ class OfflineExtractor {
       }
       return data;
     }
+
+    Future<Map?> play(String options) => playUri(Uri.parse('$base&$options'));
 
     final initial = await play('platform=html5&high_quality=1');
     final originalLength = initial?['timelength'];
@@ -1671,10 +2027,37 @@ class OfflineExtractor {
       return raw.isNotEmpty ? raw : 'MP4';
     }
 
+    int codecMuxPriority(String fam) => switch (fam) {
+          'H.264' => 0,
+          'HEVC' => 1,
+          'AV1' => 2,
+          _ => 3,
+        };
+
     final dashVariants = <MediaVariant>[];
     if (supportsNativeMux) {
       try {
-        final dashData = await play('fnval=16&fourk=1&otype=json');
+        final sdkInt = await _getAndroidSdkInt();
+        final allowAv1 = sdkInt >= 34;
+        Map? dashData;
+        final wbiKey = await _fetchBilibiliWbiKey(hdrs);
+        if (wbiKey != null) {
+          final signed = signBilibiliWbiParams({
+            'bvid': bvid,
+            'cid': '$cid',
+            'qn': '127',
+            'fnval': '4048',
+            'fnver': '0',
+            'fourk': '1',
+          }, wbiKey);
+          dashData = await playUri(
+            Uri.https('api.bilibili.com', '/x/player/wbi/playurl', signed),
+          );
+        }
+        dashData ??= await playUri(
+          Uri.parse('https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=127&fnval=4048&fnver=0&fourk=1&otype=json'),
+        );
+        dashData ??= await play('fnval=16&fourk=1&otype=json');
         final dash = dashData?['dash'];
         if (dash is Map) {
           final audios = (dash['audio'] as List? ?? const [])
@@ -1696,6 +2079,8 @@ class OfflineExtractor {
               if (!vUrl.startsWith('http')) continue;
               final h = v['height'] is int ? v['height'] as int : 0;
               final fam = codecFamily((v['codecs'] ?? '').toString());
+              // Android MediaMuxer only supports AV1 (video/av01) starting on Android 14 (API 34).
+              if (fam == 'AV1' && !allowAv1) continue;
               final key = '${h}_$fam';
               final prev = bestByKey[key];
               final bw = (v['bandwidth'] as num?) ?? 0;
@@ -1709,6 +2094,9 @@ class OfflineExtractor {
                 final hCmp = ((b['height'] as int?) ?? 0)
                     .compareTo((a['height'] as int?) ?? 0);
                 if (hCmp != 0) return hCmp;
+                final pCmp = codecMuxPriority(codecFamily((a['codecs'] ?? '').toString()))
+                    .compareTo(codecMuxPriority(codecFamily((b['codecs'] ?? '').toString())));
+                if (pCmp != 0) return pCmp;
                 return ((b['bandwidth'] as num?) ?? 0)
                     .compareTo((a['bandwidth'] as num?) ?? 0);
               });
@@ -1769,6 +2157,13 @@ class OfflineExtractor {
       );
     }
     if (allVariants.isEmpty) {
+      if (lastBiliCode == -101 || lastBiliCode == -412 || lastBiliCode == -10403) {
+        throw _OfflineFailure(
+          'B站接口返回 $lastBiliCode（${lastBiliMessage ?? '需要登录或大会员权限'}），请登录 B 站后重试',
+          statusCode: lastBiliCode == -412 ? 412 : 401,
+          htmlHint: 'login',
+        );
+      }
       throw Exception('B站第 $pageParam P 为分段或无法确认完整 MP4，请连接服务端下载');
     }
     final part = page['part']?.toString().trim() ?? '';

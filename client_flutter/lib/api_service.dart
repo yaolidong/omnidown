@@ -117,6 +117,13 @@ class OmniDownApiService {
 
   bool get isStandaloneMode => _cleanBase().isEmpty;
 
+  bool get isLocalSidecarUrl {
+    final uri = Uri.tryParse(_cleanBase());
+    if (uri == null) return false;
+    final h = uri.host.toLowerCase();
+    return h == '127.0.0.1' || h == 'localhost' || h == '::1';
+  }
+
   String resolveUrl(String pathOrUrl) {
     final base = _cleanBase();
     final uri = Uri.tryParse(pathOrUrl);
@@ -174,13 +181,33 @@ class OmniDownApiService {
           .send(request)
           .then((response) async {
             if (response.statusCode < 200 || response.statusCode >= 300) {
-              unawaited(
-                response.stream.listen(null, onError: (Object _) {}).cancel(),
-              );
-              throw DownloadFailure.response(
+              String? serverDetail;
+              try {
+                final errBytes = await response.stream
+                    .toBytes()
+                    .timeout(const Duration(seconds: 3));
+                if (errBytes.isNotEmpty && errBytes.length <= 4096) {
+                  final parsed = jsonDecode(utf8.decode(errBytes, allowMalformed: true));
+                  if (parsed is Map && parsed['detail'] is String) {
+                    final d = (parsed['detail'] as String).trim();
+                    if (d.isNotEmpty && d.length <= 240) serverDetail = d;
+                  }
+                }
+              } catch (_) {}
+              final baseErr = DownloadFailure.response(
                 response.statusCode,
                 response.headers,
               );
+              if (serverDetail != null &&
+                  response.statusCode != 401 &&
+                  response.statusCode != 429) {
+                throw DownloadFailure(
+                  serverDetail,
+                  status: baseErr.status,
+                  retryAfter: baseErr.retryAfter,
+                );
+              }
+              throw baseErr;
             }
             final bytes = await response.stream.toBytes();
             if (bytes.isEmpty) return <String, dynamic>{};
@@ -236,6 +263,7 @@ class OmniDownApiService {
     String text, {
     String preset = 'best',
     bool forceH264 = false,
+    Map<String, String>? scopedCookies,
   }) async {
     if (isStandaloneMode) {
       return _runOfflineFallback(text);
@@ -254,7 +282,13 @@ class OmniDownApiService {
         'extract',
         method: 'POST',
         seconds: 45,
-        body: {'text': text, 'quality_preset': preset, 'force_h264': forceH264},
+        body: {
+          'text': text,
+          'quality_preset': preset,
+          'force_h264': forceH264,
+          if (scopedCookies != null && scopedCookies.isNotEmpty)
+            'cookies': scopedCookies,
+        },
       );
     } on DownloadFailure catch (error) {
       if (error.status == 408) {

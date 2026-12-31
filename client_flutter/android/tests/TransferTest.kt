@@ -25,8 +25,12 @@ private fun vaultAndCookieTests() {
     check(count == 4)
     check(CookieMerger.hostMatchesAllowed("api.x.com", listOf("https://x.com", "https://twitter.com")))
     check(CookieMerger.hostMatchesAllowed("www.bilibili.com", listOf("https://www.bilibili.com")))
+    check(CookieMerger.hostMatchesAllowed("passport.bilibili.com", emptyList(), listOf("bilibili.com")))
+    check(!CookieMerger.hostMatchesAllowed("evil-bilibili.com", emptyList(), listOf("bilibili.com")))
     check(!CookieMerger.hostMatchesAllowed("evil-x.com", listOf("https://x.com")))
     check(!CookieMerger.hostMatchesAllowed("accounts.google.com", listOf("https://www.youtube.com")))
+    check(!CookieMerger.hasAnyAuthCookie("guest_id=1; ct0=abc", listOf("auth_token")))
+    check(CookieMerger.hasAnyAuthCookie("guest_id=1; auth_token=tok; ct0=abc", listOf("auth_token")))
 }
 
 private fun fails(block: () -> Unit) = check(runCatching(block).isFailure)

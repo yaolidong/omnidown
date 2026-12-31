@@ -252,6 +252,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (!mounted) return;
     final savedApiKey = await _vault.loadApiKeyForServer(_api.baseUrl);
     final savedLocalCookies = await _vault.loadLocalCookies();
+    final pendingLogin = await _vault.consumePendingWebLogin();
+    if (pendingLogin != null && pendingLogin.platform != null) {
+      savedLocalCookies[pendingLogin.platform!] = pendingLogin.cookie;
+      await _vault.saveLocalCookies(savedLocalCookies);
+    }
     if (mounted &&
         ((savedApiKey != null && savedApiKey.isNotEmpty) ||
             savedLocalCookies.isNotEmpty)) {
@@ -263,6 +268,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _api.localCookies = savedLocalCookies;
         }
       });
+      if (pendingLogin != null && pendingLogin.platform != null) {
+        final spec = CredentialVault.platformById(pendingLogin.platform!);
+        _showSnack('已恢复 ${spec?.label ?? pendingLogin.platform} 登录凭证');
+      }
     }
     if (!mounted) return;
     _setupAndroidShareChannel();
@@ -429,11 +438,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _runExtract([String? overrideText, bool explicit = false]) async {
+  Future<bool> _runExtract(
+    [
+    String? overrideText,
+    bool explicit = false,
+    bool clearInput = true,
+    Map<String, String>? scopedCookies,
+  ]) async {
     final text = (overrideText ?? _inputCtrl.text).trim();
     if (text.isEmpty) {
       _showSnack('请粘贴视频链接或分享口令', isError: true);
-      return;
+      return false;
     }
 
     setState(() {
@@ -445,11 +460,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     try {
       final api = _api;
       final requestedH264 = _forceH264;
-      final result = await api.extract(text, preset: _preset, forceH264: requestedH264);
-      if (!mounted) return;
+      final result = await api.extract(
+        text,
+        preset: _preset,
+        forceH264: requestedH264,
+        scopedCookies: scopedCookies,
+      );
+      if (!mounted) return false;
       if (api != _api) {
         _showSnack('服务设置已更改，请重新解析');
-        return;
+        return false;
       }
       setState(() {
         for (final err in result.errors) {
@@ -468,8 +488,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await _persistHistory();
 
       if (result.items.isNotEmpty) {
-        _inputCtrl.clear();
-        if (!mounted || api != _api) return;
+        if (clearInput) _inputCtrl.clear();
+        if (!mounted || api != _api) return true;
         final blocked = result.usedOfflineEngine && (requestedH264 || _forceH264);
         _showSnack(blocked
             ? '服务端不可用，直连不支持 H.264 转码。请恢复连接后重新解析，或关闭 H.264 保存原片'
@@ -489,8 +509,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       } else if (result.errors.isNotEmpty) {
         _showSnack('常规解析受限，可点击卡片上的「UGE 深度嗅探」', isError: true);
       }
+      return true;
     } catch (e) {
       _showSnack('解析请求出错: $e', isError: true);
+      return false;
     } finally {
       if (mounted) {
         setState(() {
@@ -1300,18 +1322,52 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (res == null || res.cookie.isEmpty) return false;
       final updated = Map<String, String>.from(_api.localCookies)
         ..[spec.id] = res.cookie;
-      await _vault.saveLocalCookies(updated);
+      final vaultSaved = await _vault.saveLocalCookies(updated);
       if (mounted) {
         setState(() {
           _api.localCookies = updated;
         });
       }
-      _showSnack('已登录 ${spec.label}（${res.count} 项凭证，已加密保存）');
+
+      var syncedServer = false;
+      String? syncError;
+      if (!_api.isStandaloneMode) {
+        try {
+          await _api.saveServerCookie(spec.id, res.cookie);
+          syncedServer = true;
+        } catch (e) {
+          syncError = '$e';
+        }
+      }
+
+      if (!vaultSaved) {
+        _showSnack(
+          '已登录 ${spec.label}，但系统安全存储写入失败（凭证仅本次会话有效）',
+          isError: true,
+        );
+      } else if (!_api.isStandaloneMode && syncedServer) {
+        _showSnack('已登录 ${spec.label}（${res.count} 项凭证，已加密保存并同步服务端）');
+      } else if (!_api.isStandaloneMode && syncError != null) {
+        _showSnack(
+          '已登录 ${spec.label}（已存本机；同步服务端失败：$syncError）',
+          isError: true,
+        );
+      } else {
+        _showSnack('已登录 ${spec.label}（${res.count} 项凭证，已加密保存）');
+      }
+
       if (retryUrl != null && mounted) {
-        if (errorEntry != null) {
+        final ok = await _runExtract(
+          retryUrl,
+          false,
+          false,
+          (!_api.isStandaloneMode && !syncedServer)
+              ? {spec.id: res.cookie}
+              : null,
+        );
+        if (ok && errorEntry != null && mounted) {
           setState(() => _queue.remove(errorEntry));
         }
-        await _runExtract(retryUrl);
       }
       return true;
     } catch (e) {
@@ -1332,12 +1388,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     };
     var clearAllLocalCookies = false;
     var showManualPaste = false;
-    var syncManualToServer = false;
-    serverCtrl.addListener(() {
-      if (serverCtrl.text.trim() != _api.baseUrl && apiKeyCtrl.text == _api.apiKey) {
-        apiKeyCtrl.clear();
-      }
-    });
+    var syncManualToServer = !_api.isStandaloneMode;
+    var apiKeyDirty = false;
+    var explicitClearKey = false;
+    var settingKeyProgrammatically = false;
+    var lookupSeq = 0;
+    var pickingDir = false;
     var orgPlatform = _organizeByPlatform;
     var conc = _maxConcurrency;
     var updatingKernel = false;
@@ -1364,16 +1420,76 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return n;
     }
 
-    if (!mounted) return;
+    void Function(void Function())? sheetSetState;
+    var sheetClosed = false;
+
+    void onApiKeyChanged() {
+      if (settingKeyProgrammatically) return;
+      apiKeyDirty = true;
+      explicitClearKey = apiKeyCtrl.text.trim().isEmpty;
+    }
+
+    void onServerUrlChanged() {
+      final candidate = serverCtrl.text.trim().replaceFirst(RegExp(r'/+$'), '');
+      final seq = ++lookupSeq;
+      apiKeyDirty = false;
+      explicitClearKey = false;
+      sheetSetState?.call(() {
+        syncManualToServer = candidate.isNotEmpty;
+      });
+      if (candidate.isEmpty) {
+        settingKeyProgrammatically = true;
+        apiKeyCtrl.clear();
+        settingKeyProgrammatically = false;
+        return;
+      }
+      unawaited(_vault.loadApiKeyForServer(candidate).then((saved) {
+        if (sheetClosed || seq != lookupSeq || apiKeyDirty) return;
+        settingKeyProgrammatically = true;
+        apiKeyCtrl.text = saved ?? '';
+        settingKeyProgrammatically = false;
+        sheetSetState?.call(() {});
+      }));
+    }
+
+    apiKeyCtrl.addListener(onApiKeyChanged);
+    serverCtrl.addListener(onServerUrlChanged);
+
+    void disposeControllers() {
+      if (sheetClosed) return;
+      sheetClosed = true;
+      serverCtrl.removeListener(onServerUrlChanged);
+      apiKeyCtrl.removeListener(onApiKeyChanged);
+      apiKeyCtrl.clear();
+      for (final ctrl in manualCookieCtrls.values) {
+        ctrl.clear();
+        ctrl.dispose();
+      }
+      serverCtrl.dispose();
+      apiKeyCtrl.dispose();
+      saveDirCtrl.dispose();
+      tplCtrl.dispose();
+    }
+
+    if (!mounted) {
+      disposeControllers();
+      return;
+    }
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            final cookieCount = configuredCookieCount();
-            return Padding(
+        return _SheetLifecycle(
+          onDispose: disposeControllers,
+          child: StatefulBuilder(
+            builder: (ctx, setSheetState) {
+              sheetSetState = setSheetState;
+              final cookieCount = configuredCookieCount();
+              final pendingServerText = serverCtrl.text.trim();
+              final supportsNativeFolderPicker =
+                  !kIsWeb && (Platform.isMacOS || Platform.isWindows);
+              return Padding(
               padding: EdgeInsets.only(
                 left: 20,
                 right: 20,
@@ -1458,31 +1574,43 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 ? '留空自动导出到系统相册，指定目录则只保存到该目录'
                                 : '留空默认保存至系统 Downloads/OmniDown',
                           ),
-                          if (_isDesktop) ...[
+                          if (supportsNativeFolderPicker) ...[
                             const SizedBox(height: 8),
                             Align(
                               alignment: Alignment.centerRight,
                               child: OmniMicroPillButton(
                                 palette: p,
                                 icon: Icons.folder_open_rounded,
-                                label: '选择文件夹',
-                                onTap: () async {
-                                  try {
-                                    final picked = await _desktopChannel
-                                        .invokeMethod<String>(
-                                      'pickDirectory',
-                                      saveDirCtrl.text.trim().isEmpty
-                                          ? null
-                                          : saveDirCtrl.text.trim(),
-                                    );
-                                    if (picked != null &&
-                                        picked.trim().isNotEmpty) {
-                                      setSheetState(() {
-                                        saveDirCtrl.text = picked.trim();
-                                      });
-                                    }
-                                  } catch (_) {}
-                                },
+                                label: pickingDir ? '选择中…' : '选择文件夹',
+                                onTap: pickingDir
+                                    ? null
+                                    : () async {
+                                        setSheetState(() => pickingDir = true);
+                                        try {
+                                          final picked = await _desktopChannel
+                                              .invokeMethod<String>(
+                                            'pickDirectory',
+                                            saveDirCtrl.text.trim().isEmpty
+                                                ? null
+                                                : saveDirCtrl.text.trim(),
+                                          );
+                                          if (!ctx.mounted) return;
+                                          if (picked != null &&
+                                              picked.trim().isNotEmpty) {
+                                            setSheetState(() {
+                                              saveDirCtrl.text = picked.trim();
+                                            });
+                                          }
+                                        } catch (e) {
+                                          _showSnack('打开目录选择器失败：$e',
+                                              isError: true);
+                                        } finally {
+                                          if (ctx.mounted) {
+                                            setSheetState(
+                                                () => pickingDir = false);
+                                          }
+                                        }
+                                      },
                               ),
                             ),
                           ],
@@ -1564,8 +1692,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   palette: p,
                                   controller: apiKeyCtrl,
                                   obscureText: true,
-                                  label: '访问密钥（仅本次运行）',
-                                  hint: '更换服务需重新输入',
+                                  label: '访问密钥（按服务地址加密保存）',
+                                  hint: '切换服务自动回填；留空并保存可移除当前密钥',
                                 ),
                               ),
                               if (!_api.isStandaloneMode) ...[
@@ -1591,8 +1719,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                             } catch (e) {
                                               _showSnack('$e', isError: true);
                                             } finally {
-                                              setSheetState(() =>
-                                                  updatingKernel = false);
+                                              if (ctx.mounted) {
+                                                setSheetState(() =>
+                                                    updatingKernel = false);
+                                              }
                                             }
                                           },
                                   ),
@@ -1678,8 +1808,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 children: [
                                   Text(
                                     CredentialVault.supportsNativeWebLogin
-                                        ? '公开视频无需登录；遇年龄限制或风控时点「网页登录」即可自动提取并加密保存，不会自动上传到服务端。'
-                                        : '凭证通过系统安全存储加密保存；桌面端可直接从本机浏览器一键导入到服务端。',
+                                        ? '公开视频无需登录；遇年龄限制或风控时点「网页登录」自动提取并加密保存，连服务端时自动同步生效。'
+                                        : '凭证通过系统安全存储加密保存；桌面端可直接从本机浏览器一键导入，或手动粘贴并同步至服务端。',
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       color: p.textSecondary,
@@ -1714,7 +1844,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               final r = await _api
                                                   .importLocalBrowserCookies(
                                                       bid);
-                                              if (r['cookies'] is Map) {
+                                              if (r['cookies'] is Map &&
+                                                  ctx.mounted) {
                                                 setSheetState(() {
                                                   cookieStatus =
                                                       Map<String, dynamic>.from(
@@ -1740,13 +1871,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                       final hasServer =
                                           cookieStatus[spec.id]?['configured'] ==
                                               true;
-                                      final statusLabel = hasLocal && hasServer
-                                          ? '本机+服务端'
-                                          : hasLocal
-                                              ? '本机已登录'
-                                              : hasServer
-                                                  ? '服务端已配'
-                                                  : '未登录';
+                                      final serverMode = !_api.isStandaloneMode;
+                                      final String statusLabel;
+                                      final Color statusColor;
+                                      if (serverMode) {
+                                        if (hasServer && hasLocal) {
+                                          statusLabel = '服务端+本机已生效';
+                                          statusColor = p.emerald;
+                                        } else if (hasServer) {
+                                          statusLabel = '服务端已生效';
+                                          statusColor = p.emerald;
+                                        } else if (hasLocal) {
+                                          statusLabel = '仅本机（未同步服务端）';
+                                          statusColor = const Color(0xFFD97706);
+                                        } else {
+                                          statusLabel = '未登录';
+                                          statusColor = p.textMuted;
+                                        }
+                                      } else if (!spec.supportsStandalone) {
+                                        statusLabel = '仅服务端模式可用';
+                                        statusColor = p.textMuted;
+                                      } else if (hasLocal) {
+                                        statusLabel = '本机已登录';
+                                        statusColor = p.emerald;
+                                      } else {
+                                        statusLabel = '未登录';
+                                        statusColor = p.textMuted;
+                                      }
+                                      final allowWebLogin = CredentialVault
+                                              .supportsNativeWebLogin &&
+                                          spec.supportsStandalone;
                                       return Container(
                                         margin: const EdgeInsets.only(bottom: 7),
                                         padding: const EdgeInsets.symmetric(
@@ -1778,17 +1932,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                     '${spec.domainHint} · $statusLabel',
                                                     style: TextStyle(
                                                       fontSize: 11,
-                                                      color: (hasLocal ||
-                                                              hasServer)
-                                                          ? p.emerald
-                                                          : p.textMuted,
+                                                      color: statusColor,
                                                     ),
                                                   ),
                                                 ],
                                               ),
                                             ),
-                                            if (CredentialVault
-                                                .supportsNativeWebLogin) ...[
+                                            if (allowWebLogin) ...[
                                               OmniMicroPillButton(
                                                 palette: p,
                                                 icon: Icons.login_rounded,
@@ -1797,15 +1947,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                   final ok =
                                                       await _performNativeWebLogin(
                                                           spec);
-                                                  if (ok) {
-                                                    setSheetState(() {});
+                                                  if (ok && ctx.mounted) {
+                                                    if (!_api.isStandaloneMode) {
+                                                      try {
+                                                        final st = await _api
+                                                            .fetchCookieStatus();
+                                                        if (st['cookies'] is Map) {
+                                                          cookieStatus = Map<
+                                                                  String,
+                                                                  dynamic>.from(
+                                                              st['cookies']
+                                                                  as Map);
+                                                        }
+                                                      } catch (_) {}
+                                                    }
+                                                    if (ctx.mounted) {
+                                                      setSheetState(() {});
+                                                    }
                                                   }
                                                 },
                                               ),
                                               const SizedBox(width: 4),
                                             ],
-                                            if (!_api.isStandaloneMode &&
-                                                hasLocal) ...[
+                                            if (serverMode && hasLocal) ...[
                                               OmniMicroPillButton(
                                                 palette: p,
                                                 icon: Icons
@@ -1822,7 +1986,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                     final res = await _api
                                                         .saveServerCookie(
                                                             spec.id, ck);
-                                                    if (res['cookies'] is Map) {
+                                                    if (res['cookies'] is Map &&
+                                                        ctx.mounted) {
                                                       setSheetState(() {
                                                         cookieStatus =
                                                             Map<String,
@@ -1864,8 +2029,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                       });
                                                     }
                                                   }
-                                                  if (hasServer &&
-                                                      !_api.isStandaloneMode) {
+                                                  String? serverErr;
+                                                  if (hasServer && serverMode) {
                                                     try {
                                                       final res = await _api
                                                           .deleteServerCookie(
@@ -1878,11 +2043,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                                 res['cookies']
                                                                     as Map);
                                                       }
-                                                    } catch (_) {}
+                                                    } catch (e) {
+                                                      serverErr = '$e';
+                                                    }
                                                   }
-                                                  setSheetState(() {});
-                                                  _showSnack(
-                                                      '已清除 ${spec.label} 凭证');
+                                                  if (ctx.mounted) {
+                                                    setSheetState(() {});
+                                                  }
+                                                  if (serverErr != null) {
+                                                    _showSnack(
+                                                      '本机凭证已清除，但服务端删除失败：$serverErr',
+                                                      isError: true,
+                                                    );
+                                                  } else {
+                                                    _showSnack(
+                                                        '已清除 ${spec.label} 凭证');
+                                                  }
                                                 },
                                                 child: Padding(
                                                   padding:
@@ -1942,7 +2118,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     ),
                                   ),
                                   if (showManualPaste) ...[
-                                    if (!_api.isStandaloneMode)
+                                    if (pendingServerText.isNotEmpty)
                                       SwitchListTile.adaptive(
                                         contentPadding: EdgeInsets.zero,
                                         dense: true,
@@ -1999,9 +2175,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _showSnack('服务地址只能包含 HTTP(S) 地址和路径，不要加入密钥或查询参数',isError:true);
                             return;
                           }
-                          final newKey = apiKeyCtrl.text.trim().isEmpty
+                          String? newKey = apiKeyCtrl.text.trim().isEmpty
                               ? null
                               : apiKeyCtrl.text.trim();
+                          // Switching servers without manually editing the key must NOT wipe
+                          // an existing saved API key for the target origin.
+                          if (newUrl.isNotEmpty &&
+                              newUrl != _api.baseUrl &&
+                              !apiKeyDirty &&
+                              newKey == null) {
+                            newKey = await _vault.loadApiKeyForServer(newUrl);
+                          }
                           final newDir = saveDirCtrl.text.trim().isEmpty
                               ? null
                               : saveDirCtrl.text.trim();
@@ -2021,8 +2205,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               newlyPasted[spec.id] = val;
                             }
                           }
-                          await _vault.saveApiKeyForServer(newUrl, newKey);
-                          await _vault.saveLocalCookies(updatedCookies);
+                          var keySavedOk = true;
+                          if (newUrl.isNotEmpty &&
+                              (apiKeyDirty || explicitClearKey || newKey != null)) {
+                            keySavedOk = await _vault.saveApiKeyForServer(newUrl, newKey);
+                          }
+                          final cookiesSavedOk =
+                              await _vault.saveLocalCookies(updatedCookies);
+                          if (clearAllLocalCookies) {
+                            await _vault.clearAllNativeWebCookies();
+                          }
 
                           setState(() {
                             _previews.clear();
@@ -2043,6 +2235,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _maxConcurrency = conc;
                           });
                           await _savePrefs();
+
+                          if (!_api.isStandaloneMode && _api.isLocalSidecarUrl) {
+                            await _sidecar.ensureLocalBackendIfNeeded(_api.baseUrl);
+                          }
+
+                          final syncFailures = <String>[];
                           if (syncManualToServer &&
                               !_api.isStandaloneMode &&
                               newlyPasted.isNotEmpty) {
@@ -2050,12 +2248,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               try {
                                 await _api.saveServerCookie(
                                     entry.key, entry.value);
-                              } catch (_) {}
+                              } catch (e) {
+                                final lbl = CredentialVault.platformById(entry.key)
+                                        ?.label ??
+                                    entry.key;
+                                syncFailures.add('$lbl($e)');
+                              }
                             }
                           }
                           _pumpWaitQueue();
 
                           if (ctx.mounted) Navigator.pop(ctx);
+                          if (!keySavedOk || !cookiesSavedOk) {
+                            _showSnack(
+                              '系统安全存储写入失败，凭证仅本次会话有效，请检查系统钥匙串/密钥库权限',
+                              isError: true,
+                            );
+                          } else if (syncFailures.isNotEmpty) {
+                            _showSnack(
+                              '本机已保存，但同步服务端失败：${syncFailures.join("、")}',
+                              isError: true,
+                            );
+                          }
                           await _refreshHealth();
                         },
                         child: const Text(
@@ -2069,7 +2283,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
               ),
             );
-          },
+            },
+          ),
         );
       },
     );
@@ -3937,4 +4152,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 }
+
+class _SheetLifecycle extends StatefulWidget {
+  const _SheetLifecycle({required this.onDispose, required this.child});
+
+  final VoidCallback onDispose;
+  final Widget child;
+
+  @override
+  State<_SheetLifecycle> createState() => _SheetLifecycleState();
+}
+
+class _SheetLifecycleState extends State<_SheetLifecycle> {
+  @override
+  void dispose() {
+    widget.onDispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 

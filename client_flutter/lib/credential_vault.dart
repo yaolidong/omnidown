@@ -11,22 +11,36 @@ class AuthPlatformSpec {
     required this.domainHint,
     required this.loginUrl,
     required this.cookieDomains,
+    required this.rootDomains,
+    required this.authCookieNames,
     this.defaultDesktopUa = false,
+    this.supportsStandalone = true,
   });
 
   final String id;
   final String label;
   final String domainHint;
   final String loginUrl;
+  /// Ordered from lowest to highest precedence (primary login domain LAST).
   final List<String> cookieDomains;
+  /// Canonical root domains for cookie scoping & logout expiration.
+  final List<String> rootDomains;
+  /// Any of these cookie names indicates an authenticated (non-guest) session.
+  final List<String> authCookieNames;
   final bool defaultDesktopUa;
+  final bool supportsStandalone;
 }
 
 class WebLoginResult {
-  const WebLoginResult({required this.cookie, required this.count});
+  const WebLoginResult({
+    required this.cookie,
+    required this.count,
+    this.platform,
+  });
 
   final String cookie;
   final int count;
+  final String? platform;
 }
 
 /// OS-backed encrypted credential store (Android Keystore AES-GCM, macOS Keychain, Windows DPAPI)
@@ -48,8 +62,15 @@ class CredentialVault {
       label: 'X / Twitter',
       domainHint: 'x.com',
       loginUrl: 'https://x.com/i/flow/login',
-      cookieDomains: ['https://x.com', 'https://twitter.com', 'https://api.x.com'],
+      cookieDomains: [
+        'https://twitter.com',
+        'https://api.x.com',
+        'https://x.com',
+      ],
+      rootDomains: ['x.com', 'twitter.com'],
+      authCookieNames: ['auth_token'],
       defaultDesktopUa: false,
+      supportsStandalone: true,
     ),
     AuthPlatformSpec(
       id: 'douyin',
@@ -57,11 +78,19 @@ class CredentialVault {
       domainHint: 'douyin.com',
       loginUrl: 'https://www.douyin.com/',
       cookieDomains: [
-        'https://www.douyin.com',
-        'https://www.iesdouyin.com',
         'https://m.douyin.com',
+        'https://www.iesdouyin.com',
+        'https://www.douyin.com',
+      ],
+      rootDomains: ['douyin.com', 'iesdouyin.com'],
+      authCookieNames: [
+        'sessionid',
+        'sessionid_ss',
+        'passport_auth_status',
+        'uid_tt',
       ],
       defaultDesktopUa: true,
+      supportsStandalone: true,
     ),
     AuthPlatformSpec(
       id: 'xiaohongshu',
@@ -69,11 +98,14 @@ class CredentialVault {
       domainHint: 'xiaohongshu.com',
       loginUrl: 'https://www.xiaohongshu.com/explore',
       cookieDomains: [
-        'https://www.xiaohongshu.com',
-        'https://m.xiaohongshu.com',
         'https://app.xhs.cn',
+        'https://m.xiaohongshu.com',
+        'https://www.xiaohongshu.com',
       ],
+      rootDomains: ['xiaohongshu.com', 'rednote.com', 'xhs.cn'],
+      authCookieNames: ['web_session'],
       defaultDesktopUa: true,
+      supportsStandalone: true,
     ),
     AuthPlatformSpec(
       id: 'bilibili',
@@ -81,35 +113,60 @@ class CredentialVault {
       domainHint: 'bilibili.com',
       loginUrl: 'https://passport.bilibili.com/login',
       cookieDomains: [
-        'https://www.bilibili.com',
-        'https://m.bilibili.com',
         'https://api.bilibili.com',
+        'https://m.bilibili.com',
+        'https://www.bilibili.com',
       ],
+      rootDomains: ['bilibili.com'],
+      authCookieNames: ['SESSDATA'],
       defaultDesktopUa: false,
+      supportsStandalone: true,
     ),
     AuthPlatformSpec(
       id: 'kuaishou',
       label: '快手',
       domainHint: 'kuaishou.com',
       loginUrl: 'https://www.kuaishou.com/',
-      cookieDomains: ['https://www.kuaishou.com', 'https://m.kuaishou.com'],
+      cookieDomains: [
+        'https://m.kuaishou.com',
+        'https://www.kuaishou.com',
+      ],
+      rootDomains: ['kuaishou.com'],
+      authCookieNames: [
+        'passToken',
+        'kuaishou.server.web_st',
+        'userId',
+      ],
       defaultDesktopUa: true,
+      supportsStandalone: true,
     ),
     AuthPlatformSpec(
       id: 'weibo',
       label: '微博',
       domainHint: 'weibo.cn',
       loginUrl: 'https://passport.weibo.cn/signin/login',
-      cookieDomains: ['https://m.weibo.cn', 'https://weibo.com'],
+      cookieDomains: [
+        'https://weibo.com',
+        'https://m.weibo.cn',
+      ],
+      rootDomains: ['weibo.cn', 'weibo.com'],
+      authCookieNames: ['SUB', 'SUBP'],
       defaultDesktopUa: false,
+      supportsStandalone: true,
     ),
     AuthPlatformSpec(
       id: 'youtube',
       label: 'YouTube',
       domainHint: 'youtube.com',
       loginUrl: 'https://m.youtube.com/',
-      cookieDomains: ['https://www.youtube.com', 'https://m.youtube.com'],
+      cookieDomains: [
+        'https://www.youtube.com',
+        'https://m.youtube.com',
+      ],
+      rootDomains: ['youtube.com'],
+      authCookieNames: ['SAPISID', '__Secure-3PSID', 'LOGIN_INFO'],
       defaultDesktopUa: false,
+      supportsStandalone: false,
     ),
   ];
 
@@ -158,6 +215,20 @@ class CredentialVault {
     return merged.entries.map((e) => '${e.key}=${e.value}').join('; ');
   }
 
+  static bool hasAnyAuthCookie(String cookieHeader, List<String> requiredNames) {
+    if (requiredNames.isEmpty) return cookieHeader.trim().isNotEmpty;
+    final wanted = requiredNames.toSet();
+    for (final part in cleanCookieValue(cookieHeader).split(';')) {
+      final item = part.trim();
+      final eq = item.indexOf('=');
+      if (eq <= 0) continue;
+      final name = item.substring(0, eq).trim();
+      final value = item.substring(eq + 1).trim();
+      if (value.isNotEmpty && wanted.contains(name)) return true;
+    }
+    return false;
+  }
+
   static bool looksLikeLoginError(String error, String? hint) {
     final combined = '$error ${hint ?? ''}'.toLowerCase();
     return combined.contains('登录') ||
@@ -184,28 +255,31 @@ class CredentialVault {
     }
   }
 
-  Future<void> _writeRaw(String key, String value) async {
-    if (kIsWeb) return;
+  Future<bool> _writeRaw(String key, String value) async {
+    if (kIsWeb) return false;
     try {
-      await _vaultChannel.invokeMethod<bool>('write', {
+      final ok = await _vaultChannel.invokeMethod<bool>('write', {
         'key': key,
         'value': value,
       });
+      return ok == true;
     } on MissingPluginException {
-      // Headless unit test without mock handler.
+      // Headless unit test without a native vault mock handler.
+      return !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
     } on PlatformException {
-      // Ignore vault write failure rather than falling back to plaintext storage.
+      return false;
     }
   }
 
-  Future<void> _deleteRaw(String key) async {
-    if (kIsWeb) return;
+  Future<bool> _deleteRaw(String key) async {
+    if (kIsWeb) return false;
     try {
-      await _vaultChannel.invokeMethod<bool>('delete', {'key': key});
+      final ok = await _vaultChannel.invokeMethod<bool>('delete', {'key': key});
+      return ok == true;
     } on MissingPluginException {
-      // Ignore.
+      return !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
     } on PlatformException {
-      // Ignore.
+      return false;
     }
   }
 
@@ -235,9 +309,9 @@ class CredentialVault {
     return (key != null && key.isNotEmpty) ? key : null;
   }
 
-  Future<void> saveApiKeyForServer(String serverUrl, String? apiKey) async {
+  Future<bool> saveApiKeyForServer(String serverUrl, String? apiKey) async {
     final origin = _originOf(serverUrl);
-    if (origin == null) return;
+    if (origin == null) return true;
     final map = await _loadApiKeyMap();
     final cleaned = apiKey?.trim() ?? '';
     if (cleaned.isEmpty) {
@@ -246,10 +320,9 @@ class CredentialVault {
       map[origin] = cleaned;
     }
     if (map.isEmpty) {
-      await _deleteRaw(_apiKeyMapKey);
-    } else {
-      await _writeRaw(_apiKeyMapKey, jsonEncode(map));
+      return _deleteRaw(_apiKeyMapKey);
     }
+    return _writeRaw(_apiKeyMapKey, jsonEncode(map));
   }
 
   Future<Map<String, String>> loadLocalCookies() async {
@@ -271,7 +344,7 @@ class CredentialVault {
     }
   }
 
-  Future<void> saveLocalCookies(Map<String, String> cookies) async {
+  Future<bool> saveLocalCookies(Map<String, String> cookies) async {
     final filtered = <String, String>{};
     for (final entry in cookies.entries) {
       if (!allowedPlatformIds.contains(entry.key)) continue;
@@ -279,10 +352,9 @@ class CredentialVault {
       if (cleaned.isNotEmpty) filtered[entry.key] = cleaned;
     }
     if (filtered.isEmpty) {
-      await _deleteRaw(_localCookiesKey);
-    } else {
-      await _writeRaw(_localCookiesKey, jsonEncode(filtered));
+      return _deleteRaw(_localCookiesKey);
     }
+    return _writeRaw(_localCookiesKey, jsonEncode(filtered));
   }
 
   Future<WebLoginResult?> openNativeWebLogin(AuthPlatformSpec spec) async {
@@ -294,6 +366,8 @@ class CredentialVault {
         'title': spec.label,
         'loginUrl': spec.loginUrl,
         'cookieDomains': spec.cookieDomains,
+        'rootDomains': spec.rootDomains,
+        'authCookieNames': spec.authCookieNames,
         'desktopMode': spec.defaultDesktopUa,
       },
     );
@@ -303,7 +377,31 @@ class CredentialVault {
     final count = (res['count'] is int)
         ? res['count'] as int
         : cookie.split(';').where((e) => e.contains('=')).length;
-    return WebLoginResult(cookie: cookie, count: count);
+    return WebLoginResult(cookie: cookie, count: count, platform: spec.id);
+  }
+
+  /// Recovers a login result persisted by WebLoginActivity in case Android killed
+  /// MainActivity while the in-app WebView was open (common on HyperOS/MIUI).
+  Future<WebLoginResult?> consumePendingWebLogin() async {
+    if (!supportsNativeWebLogin) return null;
+    try {
+      final res = await _authChannel
+          .invokeMapMethod<String, dynamic>('consumePendingWebLogin');
+      if (res == null) return null;
+      final platform = (res['platform'] ?? '').toString();
+      final cookie = cleanCookieValue((res['cookie'] ?? '').toString());
+      if (!allowedPlatformIds.contains(platform) || cookie.isEmpty) {
+        return null;
+      }
+      final count = (res['count'] is int)
+          ? res['count'] as int
+          : cookie.split(';').where((e) => e.contains('=')).length;
+      return WebLoginResult(cookie: cookie, count: count, platform: platform);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
   }
 
   Future<void> clearNativeWebCookies(AuthPlatformSpec spec) async {
@@ -311,7 +409,20 @@ class CredentialVault {
     try {
       await _authChannel.invokeMethod<bool>('clearWebCookies', {
         'cookieDomains': spec.cookieDomains,
+        'rootDomains': spec.rootDomains,
+        'loginUrl': spec.loginUrl,
       });
+    } on MissingPluginException {
+      // Ignore.
+    } on PlatformException {
+      // Ignore.
+    }
+  }
+
+  Future<void> clearAllNativeWebCookies() async {
+    if (!supportsNativeWebLogin) return;
+    try {
+      await _authChannel.invokeMethod<bool>('clearAllWebCookies');
     } on MissingPluginException {
       // Ignore.
     } on PlatformException {

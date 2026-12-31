@@ -46,6 +46,10 @@ internal object VaultCipher {
 }
 
 internal object CookieMerger {
+    /**
+     * Merges cookies in ascending priority order (later headers override earlier ones).
+     * Callers must place secondary domains first and the primary login domain / currentUrl last.
+     */
     fun merge(rawHeaders: List<String?>): Pair<String, Int> {
         val map = LinkedHashMap<String, String>()
         for (raw in rawHeaders) {
@@ -65,9 +69,36 @@ internal object CookieMerger {
         return header to map.size
     }
 
-    fun hostMatchesAllowed(currentHost: String?, allowedDomains: List<String>): Boolean {
+    fun hasAnyAuthCookie(cookieHeader: String, requiredNames: List<String>): Boolean {
+        if (requiredNames.isEmpty()) return cookieHeader.isNotBlank()
+        val wanted = requiredNames.toSet()
+        for (part in cookieHeader.split(';')) {
+            val item = part.trim()
+            val eq = item.indexOf('=')
+            if (eq <= 0) continue
+            val name = item.substring(0, eq).trim()
+            val value = item.substring(eq + 1).trim()
+            if (value.isNotEmpty() && name in wanted) return true
+        }
+        return false
+    }
+
+    fun hostMatchesAllowed(
+        currentHost: String?,
+        allowedDomains: List<String>,
+        explicitRoots: List<String> = emptyList()
+    ): Boolean {
         val host = currentHost?.trim()?.lowercase()?.trimEnd('.') ?: return false
         if (host.isEmpty()) return false
+        if (explicitRoots.isNotEmpty()) {
+            for (rawRoot in explicitRoots) {
+                val root = rawRoot.trim().lowercase().trimStart('.').trimEnd('.')
+                if (root.isNotEmpty() && root.contains('.') && (host == root || host.endsWith(".$root"))) {
+                    return true
+                }
+            }
+            return false
+        }
         for (raw in allowedDomains) {
             val dom = raw.trim().lowercase()
                 .removePrefix("https://")
@@ -79,7 +110,8 @@ internal object CookieMerger {
                 .removePrefix("api.")
                 .removePrefix("app.")
                 .trimStart('.')
-            if (dom.isNotEmpty() && (host == dom || host.endsWith(".$dom"))) {
+                .trimEnd('.')
+            if (dom.isNotEmpty() && dom.contains('.') && (host == dom || host.endsWith(".$dom"))) {
                 return true
             }
         }

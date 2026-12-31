@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:omnidown_client/api_service.dart';
+import 'package:omnidown_client/credential_vault.dart';
 import 'package:omnidown_client/offline_extractor.dart';
 
 void main() {
@@ -62,6 +63,15 @@ void main() {
     );
     expect(xhs404.error, anyOf(contains('不存在'), contains('失效')));
     expect(xhs404.error, isNot(contains('分享参数')));
+
+    // Regression C7: X age-restricted/login error text containing "已删除" MUST still
+    // classify as login-required so the WebView login CTA stays visible.
+    final xNsfw = OfflineExtractor.classifyOfflineFailure(
+      'twitter_x',
+      Exception('该 X 推文可能受年龄限制、仅登录可见或已删除，请登录 X 后重试'),
+    );
+    expect(CredentialVault.looksLikeLoginError(xNsfw.error, xNsfw.hint), isTrue);
+    expect(xNsfw.hint, contains('网页登录'));
   });
 
   test('DownloadPausedException reports whether the CDN supports verified resume', () async {
