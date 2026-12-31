@@ -5,6 +5,7 @@
 #include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
+#include <shellapi.h>
 
 #include <memory>
 
@@ -23,10 +24,17 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void SetupTrayIcon(HWND hwnd);
+  void RemoveTrayIcon();
+  void ShowTrayContextMenu(HWND hwnd);
+  void HandleDropFiles(HDROP hdrop);
+
   flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> desktop_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> vault_channel_;
+  NOTIFYICONDATAW tray_data_{};
+  bool tray_installed_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

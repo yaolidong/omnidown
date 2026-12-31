@@ -1042,6 +1042,80 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  void _pauseAllActive() {
+    final active = _queue
+        .map((e) => e.media)
+        .whereType<ExtractedMedia>()
+        .where((m) => m.isDownloading || m.isQueued)
+        .toList();
+    for (final m in active) {
+      _pauseItem(m);
+    }
+    if (active.isNotEmpty) {
+      _showSnack('已暂停 ${active.length} 个任务');
+    }
+  }
+
+  void _startAllPending() {
+    var started = 0;
+    for (final entry in List<_QueueEntry>.from(_queue)) {
+      final m = entry.media;
+      if (m == null ||
+          m.isCompleted ||
+          m.isDownloading ||
+          m.isQueued ||
+          m.isFailed ||
+          !m.matchesService(_api.baseUrl)) {
+        continue;
+      }
+      if (m.isPaused && m.activeDownloadUrl != null && m.activeSuffix != null) {
+        _resumeItem(m);
+        started++;
+      } else if (!m.isPaused && !m.hasPendingWork) {
+        _downloadDefault(m);
+        started++;
+      }
+    }
+    if (started > 0) {
+      _showSnack('已加入下载队列 $started 项');
+    }
+  }
+
+  Future<void> _retryAllFailed() async {
+    final failedEntries = _queue
+        .where((e) => e.error != null || (e.media?.isFailed ?? false))
+        .toList();
+    if (failedEntries.isEmpty) return;
+    final errorUrls = <String>[];
+    var mediaRetried = 0;
+    for (final entry in failedEntries) {
+      if (entry.error != null) {
+        final u = entry.error!.url;
+        if (!errorUrls.contains(u)) errorUrls.add(u);
+      } else if (entry.media != null) {
+        final m = entry.media!;
+        if (m.activeDownloadUrl != null &&
+            m.activeSuffix != null &&
+            m.matchesService(_api.baseUrl)) {
+          _resumeItem(m);
+          mediaRetried++;
+        } else if (m.matchesService(_api.baseUrl)) {
+          _downloadDefault(m);
+          mediaRetried++;
+        }
+      }
+    }
+    if (errorUrls.isNotEmpty) {
+      setState(() {
+        _queue.removeWhere(
+            (e) => e.error != null && errorUrls.contains(e.error!.url));
+      });
+      await _runExtract(errorUrls.join('\n'));
+    } else if (mediaRetried > 0) {
+      _showSnack('正在重试 $mediaRetried 个失败任务');
+    }
+  }
+
   void _pauseItem(ExtractedMedia item) {
     if (item.isQueued) {
       _waitQueue.remove(item);
@@ -1384,6 +1458,34 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 ? '留空自动导出到系统相册，指定目录则只保存到该目录'
                                 : '留空默认保存至系统 Downloads/OmniDown',
                           ),
+                          if (_isDesktop) ...[
+                            const SizedBox(height: 8),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: OmniMicroPillButton(
+                                palette: p,
+                                icon: Icons.folder_open_rounded,
+                                label: '选择文件夹',
+                                onTap: () async {
+                                  try {
+                                    final picked = await _desktopChannel
+                                        .invokeMethod<String>(
+                                      'pickDirectory',
+                                      saveDirCtrl.text.trim().isEmpty
+                                          ? null
+                                          : saveDirCtrl.text.trim(),
+                                    );
+                                    if (picked != null &&
+                                        picked.trim().isNotEmpty) {
+                                      setSheetState(() {
+                                        saveDirCtrl.text = picked.trim();
+                                      });
+                                    }
+                                  } catch (_) {}
+                                },
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: 12),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2735,25 +2837,102 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           ),
                           const Spacer(),
                           if (_queue.isNotEmpty)
-                            InkWell(
-                              borderRadius: BorderRadius.circular(6),
-                              onTap: () {
-                                setState(() => _queue.removeWhere(
-                                    (entry) => entry.media?.canClearHistory == true));
-                                _persistHistory();
-                              },
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 6, vertical: 3),
-                                child: Text(
-                                  '清空已完成',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: p.textMuted,
+                            Builder(builder: (context) {
+                              final hasFailed = _queue.any((e) =>
+                                  e.error != null || (e.media?.isFailed ?? false));
+                              final hasActive = _queue.any((e) =>
+                                  (e.media?.isDownloading ?? false) ||
+                                  (e.media?.isQueued ?? false));
+                              final hasPending = _queue.any((e) {
+                                final m = e.media;
+                                return m != null &&
+                                    !m.isCompleted &&
+                                    !m.isDownloading &&
+                                    !m.isQueued &&
+                                    !m.isFailed &&
+                                    m.matchesService(_api.baseUrl);
+                              });
+                              return Wrap(
+                                spacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  if (hasFailed)
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: _isExtracting
+                                          ? null
+                                          : _retryAllFailed,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 3),
+                                        child: Text(
+                                          '重试失败',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.danger,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  if (hasActive)
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: _pauseAllActive,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 3),
+                                        child: Text(
+                                          '全部暂停',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.accent,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  if (hasPending)
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(6),
+                                      onTap: _startAllPending,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 3),
+                                        child: Text(
+                                          '全部开始',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: p.emerald,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(6),
+                                    onTap: () {
+                                      setState(() => _queue.removeWhere(
+                                          (entry) =>
+                                              entry.media?.canClearHistory ==
+                                              true));
+                                      _persistHistory();
+                                    },
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 6, vertical: 3),
+                                      child: Text(
+                                        '清空已完成',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: p.textMuted,
+                                        ),
+                                      ),
+                                    ),
                                   ),
-                                ),
-                              ),
-                            ),
+                                ],
+                              );
+                            }),
                         ],
                       ),
                       if (_queue.isNotEmpty) ...[

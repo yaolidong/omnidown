@@ -41,6 +41,24 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
         frame.size = targetSize
         self.setFrame(frame, display: true, animate: true)
         result(true)
+      case "pickDirectory":
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        panel.title = "选择 OmniDown 默认保存目录"
+        if let initial = call.arguments as? String, !initial.isEmpty {
+          panel.directoryURL = URL(fileURLWithPath: initial, isDirectory: true)
+        }
+        panel.beginSheetModal(for: self) { response in
+          if response == .OK, let url = panel.url {
+            result(url.path)
+          } else {
+            result(nil)
+          }
+        }
       default:
         result(FlutterMethodNotImplemented)
       }
