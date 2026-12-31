@@ -129,17 +129,24 @@ class MainActivity : FlutterActivity() {
                         result.error("invalid_mux_args", "Missing mux path", null)
                         return@setMethodCallHandler
                     }
-                    Thread {
-                        val outcome = runCatching {
-                            NativeMuxer.muxAudioVideo(videoPath, audioPath, outputPath, opId)
-                            true
-                        }
-                        runOnUiThread {
-                            if (mediaChannel == null) return@runOnUiThread
-                            outcome.onSuccess { result.success(it) }
-                                .onFailure { result.error("mux_failed", it.message ?: it.toString(), null) }
-                        }
-                    }.start()
+                    // Pre-register opId synchronously on UI thread so cancelMux can never race ahead of worker startup.
+                    NativeMuxer.prepareOp(opId)
+                    try {
+                        Thread {
+                            val outcome = runCatching {
+                                NativeMuxer.muxAudioVideo(videoPath, audioPath, outputPath, opId)
+                                true
+                            }
+                            runOnUiThread {
+                                if (mediaChannel == null) return@runOnUiThread
+                                outcome.onSuccess { result.success(it) }
+                                    .onFailure { result.error("mux_failed", it.message ?: it.toString(), null) }
+                            }
+                        }.start()
+                    } catch (e: Throwable) {
+                        NativeMuxer.clearOp(opId)
+                        result.error("mux_failed", e.message ?: e.toString(), null)
+                    }
                 }
                 "remuxStreamToMp4" -> {
                     val inputPath = call.argument<String>("inputPath")
@@ -149,17 +156,23 @@ class MainActivity : FlutterActivity() {
                         result.error("invalid_mux_args", "Missing remux path", null)
                         return@setMethodCallHandler
                     }
-                    Thread {
-                        val outcome = runCatching {
-                            NativeMuxer.remuxStreamToMp4(inputPath, outputPath, opId)
-                            true
-                        }
-                        runOnUiThread {
-                            if (mediaChannel == null) return@runOnUiThread
-                            outcome.onSuccess { result.success(it) }
-                                .onFailure { result.error("remux_failed", it.message ?: it.toString(), null) }
-                        }
-                    }.start()
+                    NativeMuxer.prepareOp(opId)
+                    try {
+                        Thread {
+                            val outcome = runCatching {
+                                NativeMuxer.remuxStreamToMp4(inputPath, outputPath, opId)
+                                true
+                            }
+                            runOnUiThread {
+                                if (mediaChannel == null) return@runOnUiThread
+                                outcome.onSuccess { result.success(it) }
+                                    .onFailure { result.error("remux_failed", it.message ?: it.toString(), null) }
+                            }
+                        }.start()
+                    } catch (e: Throwable) {
+                        NativeMuxer.clearOp(opId)
+                        result.error("remux_failed", e.message ?: e.toString(), null)
+                    }
                 }
                 "requestNotificationPermission" -> {
                     if (Build.VERSION.SDK_INT >= 33) {
@@ -330,12 +343,15 @@ class MainActivity : FlutterActivity() {
                     "clearAllWebCookies" -> {
                         try {
                             val cm = CookieManager.getInstance()
-                            cm.removeAllCookies {
-                                cm.flush()
-                            }
-                            cm.flush()
                             runCatching { WebStorage.getInstance().deleteAllData() }
-                            result.success(true)
+                            cm.removeAllCookies {
+                                runCatching { cm.flush() }
+                                runOnUiThread {
+                                    if (authChannel != null) {
+                                        result.success(true)
+                                    }
+                                }
+                            }
                         } catch (e: Exception) {
                             result.error("clear_all_cookies_failed", e.message, null)
                         }

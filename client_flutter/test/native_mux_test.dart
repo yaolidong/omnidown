@@ -390,4 +390,25 @@ void main() {
 
     expect(calls, containsAll(['muxAudioVideo', 'remuxStreamToMp4']));
   });
+
+  test('DownloadCancelToken notifies all concurrent interrupt listeners and honors removeInterrupt', () {
+    final token = DownloadCancelToken();
+    final fired = <int>[];
+    void cb1() => fired.add(1);
+    void cb2() => fired.add(2);
+    void cb3() => fired.add(3);
+    token.addInterrupt(cb1);
+    token.addInterrupt(cb2);
+    token.addInterrupt(cb3);
+    token.removeInterrupt(cb2);
+
+    token.pause();
+    expect(fired, [1, 3]);
+    expect(token.isPaused, isTrue);
+
+    // Late listener registered after pause fires immediately.
+    var lateFired = false;
+    token.addInterrupt(() => lateFired = true);
+    expect(lateFired, isTrue);
+  });
 }

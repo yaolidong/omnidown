@@ -300,4 +300,99 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('已登录 1 项'), findsOneWidget);
   });
+
+  test('CredentialVault refuses read-modify-write overwrite when vault read throws PlatformException', () async {
+    var wrote = false;
+    var deleted = false;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(vaultChannel, (call) async {
+      if (call.method == 'read') {
+        throw PlatformException(code: 'keychain_read_failed', message: 'Keychain locked');
+      }
+      if (call.method == 'write') {
+        wrote = true;
+        return true;
+      }
+      if (call.method == 'delete') {
+        deleted = true;
+        return true;
+      }
+      return null;
+    });
+    const vault = CredentialVault();
+    expect(await vault.loadApiKeyForServer('http://192.168.3.7:8080'), isNull);
+    expect(await vault.saveApiKeyForServer('http://192.168.3.7:8080', 'new-key'), isFalse);
+    expect(wrote, isFalse);
+    expect(deleted, isFalse);
+  });
+
+  test('X offline extractor surfaces authenticated 401 error even when fxtwitter returns 200 with empty media', () async {
+    await http.runWithClient(
+      () async {
+        final result = await OfflineExtractor.extractBatchOffline(
+          'https://x.com/user/status/1122334455',
+          cookies: const {'twitter_x': 'auth_token=expired_tok; ct0=csrf_exp'},
+        );
+        expect(result.items, isEmpty);
+        expect(result.errors, hasLength(1));
+        expect(result.errors.single.error, contains('登录态已失效'));
+        expect(result.errors.single.error, isNot(contains('不包含视频或图片')));
+      },
+      () => MockClient((req) async {
+        if (req.url.host == 'api.vxtwitter.com') {
+          return http.Response('{"error":"NSFW"}', 404);
+        }
+        if (req.url.host == 'api.fxtwitter.com') {
+          return http.Response(
+            jsonEncode({
+              'code': 200,
+              'tweet': {
+                'text': 'NSFW post hidden without auth',
+                'author': {'name': 'Demo', 'screen_name': 'demo'},
+                'media': {'all': []},
+              },
+            }),
+            200,
+          );
+        }
+        if (req.url.host == 'x.com' && req.url.path.contains('/i/api/graphql/')) {
+          return http.Response('{"errors":[{"code":32}]}', 401);
+        }
+        return http.Response('not found', 404);
+      }),
+    );
+  });
+
+  testWidgets('Switching from server A to server B in Settings never leaks keyA onto server B', (tester) async {
+    const vault = CredentialVault();
+    await vault.saveApiKeyForServer('http://10.0.0.1:8080', 'secret-A');
+    await vault.saveApiKeyForServer('http://10.0.0.2:8080', 'secret-B');
+
+    SharedPreferences.setMockInitialValues({
+      'omnidown_server_url': 'http://10.0.0.1:8080',
+    });
+    await tester.pumpWidget(const OmniDownApp());
+    await tester.pump();
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('偏好与引擎设置'));
+    await tester.pumpAndSettle();
+
+    final serverInput = find.descendant(
+      of: find.ancestor(
+        of: find.textContaining('远端服务端地址'),
+        matching: find.byType(Column),
+      ).first,
+      matching: find.byType(EditableText),
+    ).first;
+    await tester.enterText(serverInput, 'http://10.0.0.2:8080');
+    // Tap Save immediately before settling async lookups to verify zero race.
+    final saveBtn = find.text('保存偏好设置');
+    await tester.ensureVisible(saveBtn);
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(await vault.loadApiKeyForServer('http://10.0.0.1:8080'), 'secret-A');
+    expect(await vault.loadApiKeyForServer('http://10.0.0.2:8080'), 'secret-B');
+  });
 }

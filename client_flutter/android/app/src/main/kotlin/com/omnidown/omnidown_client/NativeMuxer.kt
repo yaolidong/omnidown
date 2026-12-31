@@ -25,17 +25,24 @@ internal object NativeMuxer {
     private const val MAX_BUFFER_BYTES = 16 * 1024 * 1024
     private val activeOps = ConcurrentHashMap<String, AtomicBoolean>()
 
+    fun prepareOp(opId: String?) {
+        if (!opId.isNullOrBlank()) {
+            activeOps.putIfAbsent(opId, AtomicBoolean(false))
+        }
+    }
+
+    fun clearOp(opId: String?) {
+        unregisterOp(opId)
+    }
+
     fun cancel(opId: String?) {
         if (opId.isNullOrBlank()) return
         activeOps[opId]?.set(true)
     }
 
     private fun registerOp(opId: String?): AtomicBoolean {
-        val flag = AtomicBoolean(false)
-        if (!opId.isNullOrBlank()) {
-            activeOps[opId] = flag
-        }
-        return flag
+        if (opId.isNullOrBlank()) return AtomicBoolean(false)
+        return activeOps.computeIfAbsent(opId) { AtomicBoolean(false) }
     }
 
     private fun unregisterOp(opId: String?) {
@@ -101,12 +108,14 @@ internal object NativeMuxer {
             val info = MediaCodec.BufferInfo()
             var lastVideoExactPts = Long.MIN_VALUE
             var lastAudioPts = -1L
+            var videoDone = false
+            var audioDone = false
 
             // Write video & audio samples interleaved in timestamp order for smooth streaming playback.
             while (true) {
                 checkCancelled(cancelFlag)
-                val hasVideo = videoExtractor.sampleTrackIndex >= 0
-                val hasAudio = audioExtractor.sampleTrackIndex >= 0
+                val hasVideo = !videoDone && videoExtractor.sampleTrackIndex >= 0
+                val hasAudio = !audioDone && audioExtractor.sampleTrackIndex >= 0
                 if (!hasVideo && !hasAudio) break
 
                 val pickVideo = when {
@@ -119,7 +128,7 @@ internal object NativeMuxer {
                     val (buf, read) = readSampleSafe(videoExtractor, vBuf)
                     vBuf = buf
                     if (read < 0) {
-                        videoExtractor.advance()
+                        if (!videoExtractor.advance()) videoDone = true
                         continue
                     }
                     val pts = MuxTiming.normalizeVideoPts(
@@ -133,12 +142,12 @@ internal object NativeMuxer {
                     info.presentationTimeUs = pts
                     info.flags = mapFlags(videoExtractor.sampleFlags)
                     muxer.writeSampleData(outVideoTrack, vBuf, info)
-                    videoExtractor.advance()
+                    if (!videoExtractor.advance()) videoDone = true
                 } else {
                     val (buf, read) = readSampleSafe(audioExtractor, aBuf)
                     aBuf = buf
                     if (read < 0) {
-                        audioExtractor.advance()
+                        if (!audioExtractor.advance()) audioDone = true
                         continue
                     }
                     val pts = MuxTiming.normalizeAudioPts(
@@ -152,7 +161,7 @@ internal object NativeMuxer {
                     info.presentationTimeUs = pts
                     info.flags = mapFlags(audioExtractor.sampleFlags)
                     muxer.writeSampleData(outAudioTrack, aBuf, info)
-                    audioExtractor.advance()
+                    if (!audioExtractor.advance()) audioDone = true
                 }
             }
 
@@ -211,8 +220,13 @@ internal object NativeMuxer {
             muxer.start()
             started = true
 
-            val firstPts = if (extractor.sampleTrackIndex >= 0) extractor.sampleTime else 0L
-            val baseOffsetUs = MuxTiming.computeBaseOffsetUs(listOf(firstPts))
+            // Probe initial PTS across all selected tracks (including early B-frames and
+            // earlier audio packets) using an independent extractor so the primary extractor
+            // never needs an unreliable seekTo(0) on MPEG-TS streams.
+            val baseOffsetUs = probeInitialBaseOffsetUs(
+                inFile.absolutePath,
+                trackMap.keys
+            )
 
             var buffer = ByteBuffer.allocateDirect(INITIAL_BUFFER_BYTES)
             val info = MediaCodec.BufferInfo()
@@ -225,7 +239,7 @@ internal object NativeMuxer {
                 if (trackIndex < 0) break
                 val outTrack = trackMap[trackIndex]
                 if (outTrack == null) {
-                    extractor.advance()
+                    if (!extractor.advance()) break
                     continue
                 }
                 val (nextBuf, read) = readSampleSafe(extractor, buffer)
@@ -255,7 +269,7 @@ internal object NativeMuxer {
                 info.presentationTimeUs = pts
                 info.flags = mapFlags(extractor.sampleFlags)
                 muxer.writeSampleData(outTrack, buffer, info)
-                extractor.advance()
+                if (!extractor.advance()) break
             }
 
             muxer.stop()
@@ -271,6 +285,37 @@ internal object NativeMuxer {
             runCatching { if (started) muxer?.stop() }
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun probeInitialBaseOffsetUs(path: String, selectedTracks: Set<Int>): Long {
+        val probe = MediaExtractor()
+        return try {
+            probe.setDataSource(path)
+            for (t in selectedTracks) {
+                probe.selectTrack(t)
+            }
+            val ptsList = mutableListOf<Long>()
+            val seenTracks = HashSet<Int>()
+            var scanned = 0
+            while (scanned < 32 && (seenTracks.size < selectedTracks.size || scanned < 8)) {
+                val ti = probe.sampleTrackIndex
+                if (ti < 0) break
+                if (selectedTracks.contains(ti)) {
+                    val st = probe.sampleTime
+                    if (st >= 0L) {
+                        ptsList.add(st)
+                        seenTracks.add(ti)
+                    }
+                }
+                scanned++
+                if (!probe.advance()) break
+            }
+            MuxTiming.computeBaseOffsetUs(ptsList)
+        } catch (_: Exception) {
+            0L
+        } finally {
+            runCatching { probe.release() }
         }
     }
 

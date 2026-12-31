@@ -33,37 +33,39 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   // Initialize OLE (required for COM IDropTarget browser URL drag-and-drop and
-  // IFileOpenDialog folder picker).
+  // IFileOpenDialog folder picker). Keep FlutterWindow inside an inner scope so
+  // RevokeDragDrop/Release always run before OleUninitialize().
   ::OleInitialize(nullptr);
+  int exit_code = EXIT_SUCCESS;
+  {
+    flutter::DartProject project(L"data");
 
-  flutter::DartProject project(L"data");
+    std::vector<std::string> command_line_arguments =
+        GetCommandLineArguments();
 
-  std::vector<std::string> command_line_arguments =
-      GetCommandLineArguments();
+    project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
+    FlutterWindow window(project);
+    Win32Window::Point origin(10, 10);
+    Win32Window::Size size(1280, 720);
+    if (!window.Create(L"OmniDown", origin, size)) {
+      exit_code = EXIT_FAILURE;
+    } else {
+      // Hiding to tray intercepts WM_CLOSE without destroying the window;
+      // real quit destroys the window and triggers Win32Window's WM_DESTROY -> PostQuitMessage.
+      window.SetQuitOnClose(true);
 
-  FlutterWindow window(project);
-  Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
-  if (!window.Create(L"OmniDown", origin, size)) {
-    ::OleUninitialize();
-    if (single_mutex != nullptr) {
-      ::CloseHandle(single_mutex);
+      ::MSG msg;
+      while (::GetMessage(&msg, nullptr, 0, 0)) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessage(&msg);
+      }
     }
-    return EXIT_FAILURE;
-  }
-  window.SetQuitOnClose(false);
-
-  ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0)) {
-    ::TranslateMessage(&msg);
-    ::DispatchMessage(&msg);
   }
 
   ::OleUninitialize();
   if (single_mutex != nullptr) {
     ::CloseHandle(single_mutex);
   }
-  return EXIT_SUCCESS;
+  return exit_code;
 }

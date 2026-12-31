@@ -159,21 +159,18 @@ class UrlDropTarget final : public IDropTarget {
     }
     std::string dropped = ExtractString(data_obj, inet_url_w_fmt_);
     if (dropped.empty()) {
-      dropped = ExtractString(data_obj, CF_UNICODETEXT);
-    }
-    if (dropped.empty()) {
       FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
       STGMEDIUM stg{};
       if (SUCCEEDED(data_obj->GetData(&fmt, &stg))) {
         if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal != nullptr) {
-          HDROP hdrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
-          if (hdrop != nullptr) {
-            dropped = CollectUrlsFromHdrop(hdrop);
-            GlobalUnlock(stg.hGlobal);
-          }
+          // DragQueryFileW expects the HGLOBAL handle itself cast to HDROP (not GlobalLock'd pointer).
+          dropped = CollectUrlsFromHdrop(reinterpret_cast<HDROP>(stg.hGlobal));
         }
         ReleaseStgMedium(&stg);
       }
+    }
+    if (dropped.empty()) {
+      dropped = ExtractString(data_obj, CF_UNICODETEXT);
     }
     if (!dropped.empty()) {
       owner_->OnOleDroppedText(dropped);
@@ -600,13 +597,19 @@ void FlutterWindow::OnDestroy() {
   }
 
   Win32Window::OnDestroy();
-  PostQuitMessage(0);
 }
 
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // Intercept close-to-tray BEFORE Flutter's WindowsLifecycleManager sees WM_CLOSE,
+  // otherwise HandleTopLevelWindowProc triggers Dart's onExitRequested and kills the sidecar.
+  if (message == WM_CLOSE && !allow_quit_ && tray_installed_) {
+    ShowWindow(hwnd, SW_HIDE);
+    return 0;
+  }
+
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
@@ -625,15 +628,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
-      break;
-    case WM_CLOSE:
-      if (!allow_quit_ && tray_installed_) {
-        ShowWindow(hwnd, SW_HIDE);
-        return 0;
-      }
-      if (desktop_channel_) {
-        desktop_channel_->InvokeMethod("onAppWillTerminate", nullptr);
-      }
       break;
     case WM_DROPFILES:
       HandleDropFiles(reinterpret_cast<HDROP>(wparam));
@@ -660,12 +654,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           ShowWindow(hwnd, SW_HIDE);
           return 0;
         case kMenuQuit:
+          // Route real quit through WM_CLOSE so Flutter's AppLifecycleListener.onExitRequested
+          // runs graceful sidecar shutdown & history persistence before WM_DESTROY exits.
           allow_quit_ = true;
-          if (desktop_channel_) {
-            desktop_channel_->InvokeMethod("onAppWillTerminate", nullptr);
-          }
           RemoveTrayIcon();
-          DestroyWindow(hwnd);
+          PostMessage(hwnd, WM_CLOSE, 0, 0);
           return 0;
         default:
           break;

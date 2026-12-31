@@ -87,17 +87,29 @@ class OmniDownSidecarManager {
     return candidates;
   }
 
-  /// Ensures a local backend is running if `baseUrl` points to localhost/127.0.0.1.
+  static String _cleanHost(String host) => host.trim().toLowerCase();
+
+  int? _runningPort;
+
+  /// Ensures a local backend is running if `baseUrl` points to localhost/127.0.0.1/::1.
   Future<bool> ensureLocalBackendIfNeeded(String baseUrl) async {
     if (!isDesktop || Platform.environment.containsKey('FLUTTER_TEST')) {
       return false;
     }
     final uri = Uri.tryParse(baseUrl);
     if (uri == null) return false;
-    if (uri.host != '127.0.0.1' && uri.host != 'localhost') return false;
+    final host = _cleanHost(uri.host);
+    if (host != '127.0.0.1' && host != 'localhost' && host != '::1') {
+      return false;
+    }
+
+    final port = uri.hasPort ? uri.port : 8080;
+    if (_startedByUs && _process != null && _runningPort != null && _runningPort != port) {
+      await stopGracefully();
+    }
 
     if (await _isBackendAlive(baseUrl)) {
-      if (_startedByUs && _process != null) {
+      if (_startedByUs && _process != null && _runningPort == port) {
         return true;
       }
       // Guard against fast-restart race: an old sidecar's parent-watchdog can exit
@@ -108,7 +120,6 @@ class OmniDownSidecarManager {
       }
     }
 
-    final port = uri.hasPort ? uri.port : 8080;
     for (final cmd in _candidateCommands(port)) {
       Process? proc;
       try {
@@ -137,6 +148,7 @@ class OmniDownSidecarManager {
           if (await _isBackendAlive(baseUrl)) {
             _process = proc;
             _startedByUs = true;
+            _runningPort = port;
             return true;
           }
         }
@@ -194,6 +206,7 @@ class OmniDownSidecarManager {
     } finally {
       _process = null;
       _startedByUs = false;
+      _runningPort = null;
       _stopping = false;
     }
   }
@@ -204,6 +217,7 @@ class OmniDownSidecarManager {
     final childPid = proc.pid;
     _process = null;
     _startedByUs = false;
+    _runningPort = null;
     try {
       if (Platform.isWindows) {
         Process.runSync('taskkill', ['/F', '/T', '/PID', '$childPid']);

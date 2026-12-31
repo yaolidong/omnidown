@@ -58,8 +58,10 @@ class WebLoginActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var hostLabel: TextView
     private lateinit var uaToggleBtn: TextView
+    private lateinit var doneBtn: TextView
     private lateinit var progressBar: ProgressBar
     private var desktopMode = false
+    private var committing = false
     private var platformId: String = ""
     private var cookieDomains: List<String> = emptyList()
     private var rootDomains: List<String> = emptyList()
@@ -169,7 +171,7 @@ class WebLoginActivity : Activity() {
             setOnClickListener { toggleUserAgent() }
         }
 
-        val doneBtn = TextView(this).apply {
+        doneBtn = TextView(this).apply {
             text = "完成并提取"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -247,9 +249,11 @@ class WebLoginActivity : Activity() {
                     return false
                 }
                 if (scheme == "http") {
-                    // Upgrade cleartext navigation to HTTPS inside the login webview.
-                    val upgraded = uri.buildUpon().scheme("https").build().toString()
-                    view?.loadUrl(upgraded)
+                    // Upgrade cleartext top-level navigations to HTTPS; block cleartext subframes cleanly.
+                    if (request.isForMainFrame) {
+                        val upgraded = uri.buildUpon().scheme("https").build().toString()
+                        view?.loadUrl(upgraded)
+                    }
                     return true
                 }
                 if (scheme == "about" || scheme == "javascript" || scheme == "blob" || scheme == "data") {
@@ -320,18 +324,29 @@ class WebLoginActivity : Activity() {
     }
 
     private fun commitExtractedCookies(merged: String, count: Int) {
-        if (platformId.isNotBlank()) {
-            // Persist immediately into SecureVault so HyperOS/MIUI killing MainActivity cannot drop the login.
-            runCatching {
-                SecureVault(applicationContext).savePendingLogin(platformId, merged, count)
+        if (committing) return
+        committing = true
+        doneBtn.isEnabled = false
+        doneBtn.alpha = 0.6f
+        val appCtx = applicationContext
+        val pid = platformId
+        Thread {
+            if (pid.isNotBlank()) {
+                // Persist immediately into SecureVault off the main thread so HyperOS/MIUI
+                // killing MainActivity cannot drop the login without blocking UI rendering.
+                runCatching {
+                    SecureVault(appCtx).savePendingLogin(pid, merged, count)
+                }
             }
-        }
-        val out = Intent().apply {
-            putExtra(RESULT_COOKIE, merged)
-            putExtra(RESULT_COUNT, count)
-        }
-        setResult(RESULT_OK, out)
-        finish()
+            runOnUiThread {
+                val out = Intent().apply {
+                    putExtra(RESULT_COOKIE, merged)
+                    putExtra(RESULT_COUNT, count)
+                }
+                setResult(RESULT_OK, out)
+                finish()
+            }
+        }.start()
     }
 
     private fun finishWithCookies() {

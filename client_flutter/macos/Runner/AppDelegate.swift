@@ -18,7 +18,8 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationWillTerminate(_ notification: Notification) {
-    // Notify Flutter synchronously to stop the sidecar and persist queue before exit.
+    // Best-effort notice to Flutter before process exit (graceful shutdown is
+    // coordinated by AppLifecycleListener.onExitRequested on Flutter macOS).
     MainFlutterWindow.notifyWillTerminate()
     super.applicationWillTerminate(notification)
   }

@@ -196,12 +196,14 @@ class OfflineExtractor {
     try {
       final origin = Uri.parse(rawUrl);
       var current = origin;
+      var prevScheme = origin.scheme;
       for (var hop = 0; hop <= maxRedirects; hop++) {
         if (!const {'http', 'https'}.contains(current.scheme) ||
             current.userInfo.isNotEmpty ||
-            (origin.scheme == 'https' && current.scheme != 'https')) {
+            (prevScheme == 'https' && current.scheme != 'https')) {
           throw const HttpException('页面重定向地址不可用');
         }
+        prevScheme = current.scheme;
         final req = await client
             .getUrl(current)
             .timeout(const Duration(seconds: 12));
@@ -789,10 +791,13 @@ class OfflineExtractor {
       }
     }
 
+    final currentMedia =
+        (data?['media_extended'] as List<dynamic>? ?? const []);
+    if (authedError != null && currentMedia.isEmpty) {
+      throw authedError;
+    }
+
     if (data == null) {
-      if (authedError != null) {
-        throw authedError;
-      }
       if (sawPublicHttpBlock) {
         throw const _OfflineFailure(
           '该 X 推文可能受年龄限制、仅登录可见或已删除，请登录 X 后重试',

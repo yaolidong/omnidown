@@ -272,9 +272,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final savedApiKey = await _vault.loadApiKeyForServer(_api.baseUrl);
     final savedLocalCookies = await _vault.loadLocalCookies();
     final pendingLogin = await _vault.consumePendingWebLogin();
+    var pendingVaultSaved = true;
     if (pendingLogin != null && pendingLogin.platform != null) {
       savedLocalCookies[pendingLogin.platform!] = pendingLogin.cookie;
-      await _vault.saveLocalCookies(savedLocalCookies);
+      pendingVaultSaved = await _vault.saveLocalCookies(savedLocalCookies);
     }
     if (mounted &&
         ((savedApiKey != null && savedApiKey.isNotEmpty) ||
@@ -287,9 +288,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _api.localCookies = savedLocalCookies;
         }
       });
-      if (pendingLogin != null && pendingLogin.platform != null) {
-        final spec = CredentialVault.platformById(pendingLogin.platform!);
-        _showSnack('已恢复 ${spec?.label ?? pendingLogin.platform} 登录凭证');
+    }
+    if (mounted && pendingLogin != null && pendingLogin.platform != null) {
+      final spec = CredentialVault.platformById(pendingLogin.platform!);
+      final label = spec?.label ?? pendingLogin.platform!;
+      var syncedServer = false;
+      String? syncError;
+      if (!_api.isStandaloneMode) {
+        try {
+          await _api.saveServerCookie(
+              pendingLogin.platform!, pendingLogin.cookie);
+          syncedServer = true;
+        } catch (e) {
+          syncError = '$e';
+        }
+      }
+      if (!pendingVaultSaved) {
+        _showSnack('已恢复 $label 登录凭证，但系统安全存储写入失败（仅本次会话有效）', isError: true);
+      } else if (!_api.isStandaloneMode && syncedServer) {
+        _showSnack('已恢复 $label 登录凭证并同步服务端');
+      } else if (!_api.isStandaloneMode && syncError != null) {
+        _showSnack('已恢复 $label 登录凭证（已存本机；同步服务端失败：$syncError）', isError: true);
+      } else {
+        _showSnack('已恢复 $label 登录凭证');
       }
     }
     if (!mounted) return;
@@ -1484,31 +1505,43 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     void Function(void Function())? sheetSetState;
     var sheetClosed = false;
+    var lastServerCandidate = _api.baseUrl;
+    var lastApiKeyText = apiKeyCtrl.text;
 
     void onApiKeyChanged() {
       if (settingKeyProgrammatically) return;
+      final current = apiKeyCtrl.text;
+      if (current == lastApiKeyText) return;
+      lastApiKeyText = current;
       apiKeyDirty = true;
-      explicitClearKey = apiKeyCtrl.text.trim().isEmpty;
+      explicitClearKey = current.trim().isEmpty;
     }
 
     void onServerUrlChanged() {
       final candidate = serverCtrl.text.trim().replaceFirst(RegExp(r'/+$'), '');
+      if (candidate == lastServerCandidate) return;
+      lastServerCandidate = candidate;
       final seq = ++lookupSeq;
       apiKeyDirty = false;
       explicitClearKey = false;
+      // Clear the previous server's key synchronously before the async vault lookup
+      // so clicking Save immediately can never write server A's key under server B.
+      settingKeyProgrammatically = true;
+      apiKeyCtrl.clear();
+      lastApiKeyText = '';
+      settingKeyProgrammatically = false;
       sheetSetState?.call(() {
         syncManualToServer = candidate.isNotEmpty;
       });
       if (candidate.isEmpty) {
-        settingKeyProgrammatically = true;
-        apiKeyCtrl.clear();
-        settingKeyProgrammatically = false;
         return;
       }
       unawaited(_vault.loadApiKeyForServer(candidate).then((saved) {
         if (sheetClosed || seq != lookupSeq || apiKeyDirty) return;
+        final value = saved ?? '';
         settingKeyProgrammatically = true;
-        apiKeyCtrl.text = saved ?? '';
+        apiKeyCtrl.text = value;
+        lastApiKeyText = value;
         settingKeyProgrammatically = false;
         sheetSetState?.call(() {});
       }));
@@ -2073,12 +2106,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                 borderRadius:
                                                     BorderRadius.circular(8),
                                                 onTap: () async {
+                                                  var localVaultSaved = true;
                                                   if (hasLocal) {
                                                     final updated =
                                                         Map<String, String>.from(
                                                             _api.localCookies)
                                                           ..remove(spec.id);
-                                                    await _vault
+                                                    localVaultSaved = await _vault
                                                         .saveLocalCookies(
                                                             updated);
                                                     await _vault
@@ -2112,7 +2146,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                   if (ctx.mounted) {
                                                     setSheetState(() {});
                                                   }
-                                                  if (serverErr != null) {
+                                                  if (!localVaultSaved &&
+                                                      serverErr != null) {
+                                                    _showSnack(
+                                                      '系统安全存储更新失败，且服务端删除失败：$serverErr',
+                                                      isError: true,
+                                                    );
+                                                  } else if (!localVaultSaved) {
+                                                    _showSnack(
+                                                      '系统安全存储更新失败，${spec.label} 凭证仅本次会话已清除，重启后可能恢复',
+                                                      isError: true,
+                                                    );
+                                                  } else if (serverErr != null) {
                                                     _showSnack(
                                                       '本机凭证已清除，但服务端删除失败：$serverErr',
                                                       isError: true,
@@ -2237,16 +2282,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _showSnack('服务地址只能包含 HTTP(S) 地址和路径，不要加入密钥或查询参数',isError:true);
                             return;
                           }
-                          String? newKey = apiKeyCtrl.text.trim().isEmpty
-                              ? null
-                              : apiKeyCtrl.text.trim();
-                          // Switching servers without manually editing the key must NOT wipe
-                          // an existing saved API key for the target origin.
-                          if (newUrl.isNotEmpty &&
-                              newUrl != _api.baseUrl &&
-                              !apiKeyDirty &&
-                              newKey == null) {
+                          String? newKey;
+                          if (newUrl.isEmpty) {
+                            newKey = null;
+                          } else if (apiKeyDirty || explicitClearKey) {
+                            newKey = apiKeyCtrl.text.trim().isEmpty
+                                ? null
+                                : apiKeyCtrl.text.trim();
+                          } else if (newUrl != _api.baseUrl) {
+                            // Always load the target origin's own saved key when the user did
+                            // not edit the API key field (prevents cross-origin key overwrite).
                             newKey = await _vault.loadApiKeyForServer(newUrl);
+                          } else {
+                            newKey = _api.apiKey;
                           }
                           final newDir = saveDirCtrl.text.trim().isEmpty
                               ? null
@@ -2269,7 +2317,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           }
                           var keySavedOk = true;
                           if (newUrl.isNotEmpty &&
-                              (apiKeyDirty || explicitClearKey || newKey != null)) {
+                              (apiKeyDirty || explicitClearKey)) {
                             keySavedOk = await _vault.saveApiKeyForServer(newUrl, newKey);
                           }
                           final cookiesSavedOk =
@@ -3698,6 +3746,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               final spec = CredentialVault.platformById(err.platform);
               final needsAuth = spec != null &&
                   CredentialVault.looksLikeLoginError(err.error, err.hint);
+              final canNativeWebLogin = spec != null &&
+                  CredentialVault.supportsNativeWebLogin &&
+                  spec.supportsStandalone;
               final showUge = !_api.isStandaloneMode;
               if (!needsAuth && !showUge) return const SizedBox.shrink();
               return Padding(
@@ -3709,16 +3760,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     if (needsAuth)
                       OmniMicroPillButton(
                         palette: p,
-                        icon: CredentialVault.supportsNativeWebLogin
+                        icon: canNativeWebLogin
                             ? Icons.login_rounded
                             : Icons.verified_user_outlined,
-                        label: CredentialVault.supportsNativeWebLogin
+                        label: canNativeWebLogin
                             ? '网页登录 ${spec.label} 并重试'
                             : '管理 ${spec.label} 凭证',
                         onTap: _isExtracting
                             ? null
                             : () {
-                                if (CredentialVault.supportsNativeWebLogin) {
+                                if (canNativeWebLogin) {
                                   _performNativeWebLogin(
                                     spec,
                                     retryUrl: err.url,

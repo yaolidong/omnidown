@@ -35,16 +35,36 @@ class DownloadCancelToken {
   bool get isPaused => _paused;
   bool get isCanceled => _canceled;
 
-  void Function()? _interrupt;
+  final Set<void Function()> _interrupts = <void Function()>{};
+
+  void addInterrupt(void Function() cb) {
+    if (_paused || _canceled) {
+      cb();
+      return;
+    }
+    _interrupts.add(cb);
+  }
+
+  void removeInterrupt(void Function() cb) {
+    _interrupts.remove(cb);
+  }
+
+  void _fireInterrupts() {
+    for (final cb in List<void Function()>.from(_interrupts)) {
+      try {
+        cb();
+      } catch (_) {}
+    }
+  }
 
   void pause() {
     _paused = true;
-    _interrupt?.call();
+    _fireInterrupts();
   }
 
   void cancel() {
     _canceled = true;
-    _interrupt?.call();
+    _fireInterrupts();
   }
 
   void check([int bytes = 0, bool resumable = true]) {
@@ -53,9 +73,10 @@ class DownloadCancelToken {
   }
 
   // Closing a client alone doesn't wake every pending send or stream.
+  // Supports multiple concurrent waiters (e.g. parallel HLS segment fetches).
   Future<T> _wait<T>(Future<T> work) async {
     final stopped = Completer<T>();
-    _interrupt = () {
+    void onStop() {
       if (!stopped.isCompleted) {
         stopped.completeError(
           _canceled
@@ -63,12 +84,13 @@ class DownloadCancelToken {
               : const DownloadPausedException(0),
         );
       }
-    };
+    }
+    _interrupts.add(onStop);
     try {
-      if (_paused || _canceled) _interrupt!();
+      if (_paused || _canceled) onStop();
       return await Future.any([work, stopped.future]);
     } finally {
-      _interrupt = null;
+      _interrupts.remove(onStop);
     }
   }
 
@@ -183,10 +205,20 @@ class OmniDownApiService {
             if (response.statusCode < 200 || response.statusCode >= 300) {
               String? serverDetail;
               try {
-                final errBytes = await response.stream
-                    .toBytes()
-                    .timeout(const Duration(seconds: 3));
-                if (errBytes.isNotEmpty && errBytes.length <= 4096) {
+                final buf = BytesBuilder(copy: false);
+                final sub = StreamIterator(response.stream);
+                try {
+                  while (buf.length < 4096 &&
+                      await sub.moveNext().timeout(const Duration(seconds: 3))) {
+                    final chunk = sub.current;
+                    final take = math.min(chunk.length, 4096 - buf.length);
+                    buf.add(take == chunk.length ? chunk : chunk.sublist(0, take));
+                  }
+                } finally {
+                  unawaited(sub.cancel());
+                }
+                final errBytes = buf.takeBytes();
+                if (errBytes.isNotEmpty) {
                   final parsed = jsonDecode(utf8.decode(errBytes, allowMalformed: true));
                   if (parsed is Map && parsed['detail'] is String) {
                     final d = (parsed['detail'] as String).trim();

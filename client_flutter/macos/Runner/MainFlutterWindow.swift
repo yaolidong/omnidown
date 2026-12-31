@@ -174,16 +174,23 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
     return .copy
   }
 
+  private func readBoundedFileData(_ fileUrl: URL, maxBytes: Int) -> Data? {
+    guard let handle = try? FileHandle(forReadingFrom: fileUrl) else { return nil }
+    defer { try? handle.close() }
+    return handle.readData(ofLength: maxBytes)
+  }
+
   private func extractUrlFromDroppedFile(_ fileUrl: URL) -> String? {
     let ext = fileUrl.pathExtension.lowercased()
     if ext == "webloc" {
-      if let data = try? Data(contentsOf: fileUrl),
+      if let data = readBoundedFileData(fileUrl, maxBytes: 65536),
          let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
          let raw = plist["URL"] as? String, !raw.isEmpty {
         return raw
       }
     } else if ext == "url" || ext == "txt" {
-      if let content = try? String(contentsOf: fileUrl, encoding: .utf8) {
+      if let data = readBoundedFileData(fileUrl, maxBytes: 8192),
+         let content = String(data: data, encoding: .utf8) {
         if ext == "url" {
           for line in content.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -209,6 +216,8 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
         self.desktopChannel?.invokeMethod("onDroppedText", arguments: extracted.joined(separator: "\n"))
         return true
       }
+      // Do not fall through to pasteboard `.string` with raw local file paths for unsupported files.
+      return false
     }
     if let urlStr = pb.string(forType: .URL), !urlStr.isEmpty {
       self.desktopChannel?.invokeMethod("onDroppedText", arguments: urlStr)

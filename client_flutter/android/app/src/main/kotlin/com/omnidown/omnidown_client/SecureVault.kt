@@ -27,9 +27,8 @@ internal class SecureVault(private val context: Context) {
         private const val DIR_NAME = "omnidown_vault"
         private const val PENDING_LOGIN_KEY = "omnidown_pending_web_login_v1"
         private val SAFE_KEY_RE = Regex("^[a-zA-Z0-9._-]{1,80}$")
+        private val lock = Any()
     }
-
-    private val lock = Any()
 
     private fun vaultDir(): File {
         val dir = File(context.noBackupFilesDir, DIR_NAME)

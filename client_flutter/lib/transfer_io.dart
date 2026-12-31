@@ -705,18 +705,21 @@ bool _looksLikeValidHlsSegment(List<int> bytes, {required bool isFmp4}) {
 Future<void> cleanupOrphanMuxTemps(Directory dir) async {
   try {
     if (!await dir.exists()) return;
+    final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
     final muxTempRe = RegExp(
-      r'(\.mux_[va]_|^\.omnidown-.*\.part$|\.mux_[0-9a-f]{32}\.mp4$|\.hls_[0-9a-f]{32}\.(?:ts|mp4)$|\.remux_[0-9a-f]{32}\.mp4$)',
+      r'(\.mux_[va]_|.*\.mux_[0-9a-f]{32}\.mp4$|.*\.hls_[0-9a-f]{32}\.(?:ts|mp4)$|.*\.remux_[0-9a-f]{32}\.mp4$)',
     );
-    await for (final entity in dir.list(followLinks: false)) {
+    await for (final entity in dir.list(recursive: true, followLinks: false)) {
       if (entity is! File) continue;
       final name = paths.basename(entity.path);
       if (name.startsWith('.omnidown-')) continue; // Keep resumable .part checkpoints!
-      if (muxTempRe.hasMatch(name)) {
-        try {
+      if (!muxTempRe.hasMatch(name)) continue;
+      try {
+        final stat = await entity.stat();
+        if (stat.modified.isBefore(cutoff)) {
           await entity.delete();
-        } catch (_) {}
-      }
+        }
+      } catch (_) {}
     }
   } catch (_) {}
 }
@@ -816,6 +819,12 @@ Future<String> _downloadAndRemuxHls(
   _Progress onProgress,
 ) async {
   final client = http.Client();
+  void closeClientOnStop() {
+    try {
+      client.close();
+    } catch (_) {}
+  }
+  token.addInterrupt(closeClientOnStop);
   final nonce = _requestId();
   File? rawJoined;
   final outTmp = File('${partial.target.path}.remux_$nonce.mp4');
@@ -926,7 +935,7 @@ Future<String> _downloadAndRemuxHls(
               onProgress(pct, '拉取分片 $completedCount/${allParts.length}');
               return res.$2;
             }),
-        ]);
+        ], eagerError: true);
         for (var j = 0; j < batch.length; j++) {
           final segBytes = batch[j];
           if (batchStart == 0 && j == 0 && segBytes.length >= 4) {
@@ -981,6 +990,7 @@ Future<String> _downloadAndRemuxHls(
   } on PlatformException catch (e) {
     throw DownloadFailure('本机 HLS 封装失败：${e.message ?? e.code}');
   } finally {
+    token.removeInterrupt(closeClientOnStop);
     client.close();
     if (rawJoined != null && await rawJoined.exists()) {
       try {

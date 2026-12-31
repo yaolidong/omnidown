@@ -43,6 +43,14 @@ class WebLoginResult {
   final String? platform;
 }
 
+class _VaultReadException implements Exception {
+  const _VaultReadException(this.message);
+  final String message;
+
+  @override
+  String toString() => 'VaultReadException: $message';
+}
+
 /// OS-backed encrypted credential store (Android Keystore AES-GCM, macOS Keychain, Windows DPAPI)
 /// and native mobile WebView login bridge (captures HttpOnly cookies safely).
 class CredentialVault {
@@ -250,8 +258,8 @@ class CredentialVault {
       return await _vaultChannel.invokeMethod<String>('read', {'key': key});
     } on MissingPluginException {
       return null;
-    } on PlatformException {
-      return null;
+    } on PlatformException catch (e) {
+      throw _VaultReadException(e.message ?? e.code);
     }
   }
 
@@ -304,15 +312,25 @@ class CredentialVault {
   Future<String?> loadApiKeyForServer(String serverUrl) async {
     final origin = _originOf(serverUrl);
     if (origin == null) return null;
-    final map = await _loadApiKeyMap();
-    final key = map[origin];
-    return (key != null && key.isNotEmpty) ? key : null;
+    try {
+      final map = await _loadApiKeyMap();
+      final key = map[origin];
+      return (key != null && key.isNotEmpty) ? key : null;
+    } on _VaultReadException {
+      return null;
+    }
   }
 
   Future<bool> saveApiKeyForServer(String serverUrl, String? apiKey) async {
     final origin = _originOf(serverUrl);
     if (origin == null) return true;
-    final map = await _loadApiKeyMap();
+    final Map<String, String> map;
+    try {
+      map = await _loadApiKeyMap();
+    } on _VaultReadException {
+      // Never overwrite the entire multi-origin map on a transient vault read error.
+      return false;
+    }
     final cleaned = apiKey?.trim() ?? '';
     if (cleaned.isEmpty) {
       map.remove(origin);
@@ -326,7 +344,12 @@ class CredentialVault {
   }
 
   Future<Map<String, String>> loadLocalCookies() async {
-    final raw = await _readRaw(_localCookiesKey);
+    final String? raw;
+    try {
+      raw = await _readRaw(_localCookiesKey);
+    } on _VaultReadException {
+      return <String, String>{};
+    }
     if (raw == null || raw.isEmpty) return <String, String>{};
     try {
       final decoded = jsonDecode(raw);
