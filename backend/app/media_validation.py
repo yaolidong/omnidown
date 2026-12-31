@@ -13,6 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from app.binaries import resolve_ffmpeg, resolve_ffprobe
+from app.sanitizer import subprocess_proxy_env
 
 
 _IMAGE_FORMATS = {'.jpg': 'JPEG', '.png': 'PNG', '.gif': 'GIF', '.webp': 'WEBP', '.avif': 'AVIF'}
@@ -114,7 +115,10 @@ async def terminate_process(proc: asyncio.subprocess.Process) -> None:
 
 async def run_with_progress(cmd: list[str], total_us: int, job) -> None:
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=subprocess_proxy_env(),
     )
     assert proc.stdout and proc.stderr
 

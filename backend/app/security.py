@@ -35,6 +35,47 @@ _HOST_SENSITIVE_PATHS = {
     "/api/v1/system/update-ytdlp",
 }
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+ALLOWED_ORIGIN_REGEX = (
+    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    r"|^(chrome|moz|safari-web)-extension://[a-zA-Z0-9_-]+$"
+)
+_ALLOWED_ORIGIN_RE = re.compile(ALLOWED_ORIGIN_REGEX, re.IGNORECASE)
+_MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+
+
+def get_allowed_cors_origins() -> list[str]:
+    raw = os.environ.get("OMNIDOWN_CORS_ORIGINS", "")
+    extras = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    base = ["http://localhost:8080", "http://127.0.0.1:8080"]
+    out: list[str] = []
+    for origin in base + extras:
+        if origin not in out:
+            out.append(origin)
+    return out
+
+
+def is_origin_allowed(request: Request) -> bool:
+    """Reject cross-site requests from untrusted web pages while allowing same-origin, localhost, and extensions."""
+    raw_origin = (request.headers.get("origin") or "").strip()
+    if not raw_origin:
+        return True
+    if raw_origin.lower() == "null":
+        return False
+    origin = raw_origin.rstrip("/")
+    if _ALLOWED_ORIGIN_RE.fullmatch(origin):
+        return True
+    if origin in get_allowed_cors_origins():
+        return True
+    host = (request.headers.get("host") or "").strip()
+    if host:
+        scheme = request.url.scheme or "http"
+        if _trust_proxy_headers():
+            xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+            if xfp in ("http", "https"):
+                scheme = xfp
+        if origin.lower() == f"{scheme}://{host}".lower():
+            return True
+    return False
 _HEAVY_API_PREFIXES = (
     "/api/v1/extract",
     "/api/v1/playlist/inspect",
@@ -148,6 +189,18 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if not path.startswith("/api/v1/") or request.method == "OPTIONS":
             return await call_next(request)
+
+        # 0. Block cross-site requests from arbitrary websites (defends localhost & LAN services)
+        if request.headers.get("origin") and (
+            request.method in _MUTATING_METHODS
+            or path in _HOST_SENSITIVE_PATHS
+            or path.startswith("/api/v1/settings/")
+        ):
+            if not is_origin_allowed(request):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "拒绝来自未授权来源的跨站请求"},
+                )
 
         # 1. Optional API Key Gate (protects public VPS / NAS deployments)
         expected_key = get_configured_api_key()

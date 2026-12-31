@@ -12,7 +12,13 @@ import yt_dlp
 from app.cookies import get_cookie, write_netscape_cookie_tempfile
 from app.extractors.twitter_x import parse_tweet_ref
 from app.models import PlaylistEntryItem, PlaylistInspectResponse
-from app.sanitizer import detect_platform, validate_public_url
+from app.sanitizer import (
+    build_safe_async_client,
+    detect_platform,
+    get_outbound_proxy,
+    playwright_proxy_config,
+    validate_public_url,
+)
 from app.storage import is_archived
 
 _PROFILE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -84,6 +90,9 @@ def _inspect_sync(url: str, cookie_file: str | None, limit: int) -> dict[str, An
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
+    proxy = get_outbound_proxy()
+    if proxy:
+        opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if not info:
@@ -100,7 +109,7 @@ async def _inspect_twitter_multi(url: str) -> PlaylistInspectResponse | None:
         "Accept": "application/json",
     }
     data: dict[str, Any] | None = None
-    async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+    async with build_safe_async_client(timeout=10.0) as client:
         try:
             resp = await client.get(
                 f"https://api.vxtwitter.com/{user or 'Twitter'}/status/{status_id}",
@@ -193,7 +202,7 @@ async def _inspect_weibo_user_profile(url: str, cookie_str: str | None, limit: i
         hdrs["Cookie"] = cookie_str
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+        async with build_safe_async_client(timeout=12.0) as client:
             idx_resp = await client.get(
                 f"https://m.weibo.cn/api/container/getIndex?type=uid&value={uid}",
                 headers=hdrs,
@@ -282,7 +291,11 @@ async def _scrape_cn_profile_links_playwright(
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     )
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        pw_proxy = playwright_proxy_config()
+        launch_kw: dict[str, Any] = {"headless": True, "args": ["--no-sandbox"]}
+        if pw_proxy:
+            launch_kw["proxy"] = pw_proxy
+        browser = await p.chromium.launch(**launch_kw)
         try:
             context = await browser.new_context(user_agent=ua, viewport={"width": 1366, "height": 900})
             if cookie_str:

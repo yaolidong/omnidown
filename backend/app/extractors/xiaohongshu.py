@@ -14,7 +14,13 @@ from app.cookies import get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    PLATFORM_LABELS,
+    get_outbound_proxy,
+    playwright_proxy_config,
+    sanitize_filename,
+    validate_public_url,
+)
 
 _DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -329,7 +335,11 @@ async def _tier2_playwright(target_url: str, source_url: str, cookie: str | None
         return None
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        pw_proxy = playwright_proxy_config()
+        launch_kw: dict[str, Any] = {"headless": True, "args": ["--no-sandbox"]}
+        if pw_proxy:
+            launch_kw["proxy"] = pw_proxy
+        browser = await p.chromium.launch(**launch_kw)
         try:
             context = await browser.new_context(
                 user_agent=_DESKTOP_UA,
@@ -388,7 +398,11 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
     # Try mobile headers first (avoids /login redirect on overseas rednote.com), then desktop.
     for headers in (mobile_headers, desktop_headers):
         try:
-            async with AsyncSession(impersonate="chrome") as session:
+            proxy = get_outbound_proxy()
+            session_kw: dict[str, Any] = {"impersonate": "chrome"}
+            if proxy:
+                session_kw["proxy"] = proxy
+            async with AsyncSession(**session_kw) as session:
                 resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
                 resolved_url = str(resp.url)
                 validate_public_url(resolved_url)

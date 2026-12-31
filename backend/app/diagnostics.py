@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from app.binaries import resolve_aria2c, resolve_ffmpeg, resolve_ffprobe
+from app.sanitizer import get_outbound_proxy, is_fake_ip_allowed
 
 
 def _dns_status() -> str:
@@ -66,4 +67,6 @@ async def diagnostics() -> dict:
         "ffprobe_available": bool(resolve_ffprobe()),
         "aria2_available": bool(resolve_aria2c()),
         "js_runtime_available": runtime is True,
+        "proxy_configured": bool(get_outbound_proxy()),
+        "fake_ip_allowed": is_fake_ip_allowed(),
     }

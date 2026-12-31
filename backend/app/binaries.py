@@ -6,6 +6,32 @@ import sys
 from pathlib import Path
 
 
+def ensure_runtime_path() -> str:
+    """Ensure standard macOS/Unix tool directories are on PATH (e.g. Finder-launched DMG)."""
+    current = os.environ.get("PATH", "")
+    parts = [p for p in current.split(os.pathsep) if p]
+    if sys.platform == "darwin":
+        extras = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            str(Path.home() / ".deno" / "bin"),
+            str(Path.home() / ".local" / "bin"),
+        ]
+    elif os.name != "nt":
+        extras = [
+            str(Path.home() / ".deno" / "bin"),
+            str(Path.home() / ".local" / "bin"),
+        ]
+    else:
+        extras = [str(Path.home() / ".deno" / "bin")]
+    for candidate in extras:
+        if candidate not in parts:
+            parts.append(candidate)
+    updated = os.pathsep.join(parts)
+    os.environ["PATH"] = updated
+    return updated
+
+
 def get_data_dir() -> Path:
     """Resolve writable OmniDown data directory (supports frozen Sidecar & Docker)."""
     env_dir = os.environ.get("OMNIDOWN_DATA_DIR", "").strip()

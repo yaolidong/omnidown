@@ -49,7 +49,12 @@ from app.models import (
     TranscodeJobCreateRequest,
     TranscodeJobStatus,
 )
-from app.sanitizer import build_safe_async_client, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    build_safe_async_client,
+    sanitize_filename,
+    subprocess_proxy_env,
+    validate_public_url,
+)
 from app.sponsorblock import compute_keep_intervals
 from app.subtitles import retime_srt
 from app.storage import (
@@ -565,7 +570,7 @@ async def _probe_streams_info(input_url_or_path: str, headers: dict[str, str]) -
         cmd.append(input_url_or_path)
         try:
             proc = await asyncio.to_thread(
-                lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=subprocess_proxy_env())
             )
             if proc.returncode == 0 and proc.stdout:
                 data = json.loads(proc.stdout)
@@ -590,7 +595,7 @@ async def _probe_streams_info(input_url_or_path: str, headers: dict[str, str]) -
         cmd_ff += ["-i", input_url_or_path]
         try:
             proc = await asyncio.to_thread(
-                lambda: subprocess.run(cmd_ff, capture_output=True, text=True, timeout=15)
+                lambda: subprocess.run(cmd_ff, capture_output=True, text=True, timeout=15, env=subprocess_proxy_env())
             )
             stderr = proc.stderr or ""
             vm = re.search(r"Video:\s*([a-zA-Z0-9_]+)", stderr)
@@ -652,13 +657,14 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
     else:
         cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_path]
 
-    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=240)
+    env = subprocess_proxy_env()
+    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=240, env=env)
     if proc.returncode and not need_reencode:
         error = classify_processing_error(proc.stderr or "")
         if error.code == "expired":
             raise error
         fallback = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
-        proc = await asyncio.to_thread(subprocess.run, fallback, capture_output=True, text=True, timeout=240)
+        proc = await asyncio.to_thread(subprocess.run, fallback, capture_output=True, text=True, timeout=240, env=env)
     if proc.returncode or not os.path.exists(out_path):
         raise classify_processing_error(proc.stderr or "")
     await verify_media_output(
@@ -971,8 +977,9 @@ async def _build_audio_file(
         start_sec=start_sec,
         end_sec=end_sec,
     )
+    env = subprocess_proxy_env()
     proc = await asyncio.to_thread(
-        lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
     )
     if proc.returncode != 0 and cover_path:
         cmd_nocover = _build_audio_ffmpeg_cmd(
@@ -988,7 +995,7 @@ async def _build_audio_file(
             end_sec=end_sec,
         )
         proc = await asyncio.to_thread(
-            lambda: subprocess.run(cmd_nocover, capture_output=True, text=True, timeout=180)
+            lambda: subprocess.run(cmd_nocover, capture_output=True, text=True, timeout=180, env=env)
         )
 
     if proc.returncode != 0 or not os.path.exists(out_path):
@@ -1112,7 +1119,9 @@ async def convert_video_to_gif(
         fps=fps,
     )
 
-    proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=180)
+    proc = await asyncio.to_thread(
+        subprocess.run, cmd, capture_output=True, text=True, timeout=180, env=subprocess_proxy_env()
+    )
     if proc.returncode or not os.path.exists(out_path):
         raise classify_processing_error(proc.stderr or "")
     await verify_media_output(out_path, "gif")

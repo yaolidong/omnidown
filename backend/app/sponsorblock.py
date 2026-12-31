@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 from app.models import SponsorSegment
+from app.sanitizer import build_safe_async_client
 
 _YT_SHORT_RE = re.compile(r"/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})")
 _BILI_BV_RE = re.compile(r"/(BV[0-9A-Za-z]{10})")
@@ -73,7 +74,7 @@ async def fetch_sponsor_segments(url: str) -> list[SponsorSegment]:
         "categories": '["sponsor","selfpromo","intro","outro"]',
     }
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=3.2) as client:
+        async with build_safe_async_client(timeout=3.2) as client:
             resp = await client.get(api_base, params=params)
             if resp.status_code != 200:
                 return []

@@ -14,7 +14,12 @@ from app.cookies import get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    PLATFORM_LABELS,
+    build_safe_async_client,
+    sanitize_filename,
+    validate_public_url,
+)
 from app.storage import is_archived
 
 _DESKTOP_UA = (
@@ -372,7 +377,7 @@ async def extract_kuaishou(url: str, cookies: dict[str, str] | None = None) -> E
         if cookie_str:
             hdrs["Cookie"] = cookie_str
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=14.0) as client:
+            async with build_safe_async_client(timeout=14.0) as client:
                 resp = await client.get(resolved_url, headers=hdrs)
                 resolved_url = str(resp.url)
                 validate_public_url(resolved_url)

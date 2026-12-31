@@ -37,7 +37,15 @@ class OmniDownSidecarManager {
     // 1. Bundled sidecar binary alongside executable (Windows / Linux / macOS Contents/MacOS)
     final sibling = File('${exeDir.path}${Platform.pathSeparator}$binName');
     if (sibling.existsSync()) {
-      candidates.add([sibling.path, '--host', '127.0.0.1', '--port', '$port']);
+      candidates.add([
+        sibling.path,
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '$port',
+        '--parent-pid',
+        '$pid',
+      ]);
     }
 
     // 2. macOS Contents/Resources/sidecar/omnidown-server
@@ -45,7 +53,15 @@ class OmniDownSidecarManager {
       final resBin = File(
           '${exeDir.parent.path}${Platform.pathSeparator}Resources${Platform.pathSeparator}$binName');
       if (resBin.existsSync()) {
-        candidates.add([resBin.path, '--host', '127.0.0.1', '--port', '$port']);
+        candidates.add([
+          resBin.path,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '$port',
+          '--parent-pid',
+          '$pid',
+        ]);
       }
     }
 
@@ -54,8 +70,16 @@ class OmniDownSidecarManager {
       final devScript = File(
           '${Directory.current.parent.path}${Platform.pathSeparator}backend${Platform.pathSeparator}sidecar_entry.py');
       if (devScript.existsSync()) {
-        candidates.add(
-            [py, devScript.path, '--host', '127.0.0.1', '--port', '$port']);
+        candidates.add([
+          py,
+          devScript.path,
+          '--host',
+          '127.0.0.1',
+          '--port',
+          '$port',
+          '--parent-pid',
+          '$pid',
+        ]);
       }
     }
 

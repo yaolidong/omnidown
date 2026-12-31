@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from app.binaries import resolve_aria2c
-from app.sanitizer import build_safe_async_client, validate_public_url
+from app.sanitizer import build_safe_async_client, get_outbound_proxy, validate_public_url
 from app.media_validation import MediaError, terminate_process
 
 # Only these headers may survive a restart or be given to tools that follow
@@ -83,6 +83,11 @@ async def aria2_prefetch_file(
     if not aria2_bin:
         return None
 
+    proxy = get_outbound_proxy()
+    if proxy and urlsplit(proxy).scheme.lower() not in ("http", "https"):
+        # aria2c does not natively support SOCKS5 proxies; let httpx/ffmpeg handle it instead.
+        return None
+
     conns = max(1, min(connections, 16))
     cmd = [
         aria2_bin,
@@ -102,6 +107,8 @@ async def aria2_prefetch_file(
         "-o",
         filename,
     ]
+    if proxy:
+        cmd.append(f"--all-proxy={proxy}")
     for k, v in headers.items():
         if k.lower() == "host":
             continue

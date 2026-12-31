@@ -11,7 +11,13 @@ from urllib.parse import urlparse
 from app.cookies import get_cookie
 from app.models import ExtractedMedia, MediaVariant, UgeImportRequest
 from app.proxy import register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, detect_platform, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    PLATFORM_LABELS,
+    detect_platform,
+    playwright_proxy_config,
+    sanitize_filename,
+    validate_public_url,
+)
 
 _DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -205,7 +211,11 @@ async def sniff_webpage_media(
             )
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, channel="chromium", args=["--no-sandbox"])
+        pw_proxy = playwright_proxy_config()
+        launch_kw: dict[str, Any] = {"headless": True, "channel": "chromium", "args": ["--no-sandbox"]}
+        if pw_proxy:
+            launch_kw["proxy"] = pw_proxy
+        browser = await p.chromium.launch(**launch_kw)
         try:
             context = await browser.new_context(
                 user_agent=ua,

@@ -12,7 +12,12 @@ from app.extractors.member_identity import member_id
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    PLATFORM_LABELS,
+    build_safe_async_client,
+    sanitize_filename,
+    validate_public_url,
+)
 
 _STATUS_RE = re.compile(r"/(?:([^/?#]+)/)?status(?:es)?/(\d+)")
 _VIDEO_INDEX_RE = re.compile(r"/status(?:es)?/\d+/video/(\d+)")
@@ -194,7 +199,7 @@ def build_media_from_vxtwitter(
 
 async def _fetch_vxtwitter(user: str | None, status_id: str, source_url: str, resolved_url: str) -> ExtractedMedia | None:
     api_headers = {"User-Agent": "OmniDown/1.0 (+https://github.com/yaolidong/omnidown)", "Accept": "application/json"}
-    async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+    async with build_safe_async_client(timeout=12.0) as client:
         api_url = f"https://api.vxtwitter.com/{user or 'Twitter'}/status/{status_id}"
         try:
             resp = await client.get(api_url, headers=api_headers)
@@ -250,7 +255,7 @@ async def extract_twitter_x(url: str, cookies: dict[str, str] | None = None) -> 
 
     # Expand t.co short links
     if not status_id:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+        async with build_safe_async_client(timeout=10.0) as client:
             resp = await client.head(url, headers={"User-Agent": _UA})
             resolved_url = str(resp.url)
             validate_public_url(resolved_url)

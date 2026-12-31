@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
 from urllib.parse import urlparse
@@ -70,13 +71,80 @@ def detect_platform(url: str) -> PlatformType:
     return "universal"
 
 
-def _is_forbidden_ip(ip_str: str) -> bool:
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_ALLOWED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+
+
+def is_fake_ip_allowed() -> bool:
+    """Return True when Fake-IP (198.18.0.0/15) DNS answers from local TUN proxies are permitted."""
+    return os.environ.get("OMNIDOWN_ALLOW_FAKE_IP", "").strip().lower() in ("1", "true", "yes")
+
+
+def get_outbound_proxy() -> str | None:
+    """Return configured outbound proxy URL (OMNIDOWN_HTTP_PROXY > standard env), or None."""
+    for key in (
+        "OMNIDOWN_HTTP_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        raw = os.environ.get(key, "").strip()
+        if not raw or "\r" in raw or "\n" in raw:
+            continue
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() in _ALLOWED_PROXY_SCHEMES and parsed.hostname:
+            return raw
+    return None
+
+
+def playwright_proxy_config() -> dict[str, str] | None:
+    """Build Playwright chromium.launch(proxy=...) dict without embedding creds in server."""
+    proxy = get_outbound_proxy()
+    if not proxy:
+        return None
+    parsed = urlparse(proxy)
+    scheme = parsed.scheme.lower()
+    if scheme == "socks5h":
+        scheme = "socks5"
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port_part = f":{parsed.port}" if parsed.port else ""
+    cfg: dict[str, str] = {"server": f"{scheme}://{host}{port_part}"}
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.password:
+        cfg["password"] = parsed.password
+    return cfg
+
+
+def subprocess_proxy_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return subprocess environment propagating explicit OMNIDOWN_HTTP_PROXY when set."""
+    env = dict(os.environ if base is None else base)
+    explicit = os.environ.get("OMNIDOWN_HTTP_PROXY", "").strip()
+    if explicit and "\r" not in explicit and "\n" not in explicit:
+        parsed = urlparse(explicit)
+        if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+            env["http_proxy"] = explicit
+            env["https_proxy"] = explicit
+            env["HTTP_PROXY"] = explicit
+            env["HTTPS_PROXY"] = explicit
+    return env
+
+
+def _is_forbidden_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+        return False
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -92,7 +160,7 @@ from typing import Any
 import httpx
 
 _DNS_CACHE_LOCK = threading.Lock()
-_DNS_OK_CACHE: dict[tuple[str, int], float] = {}
+_DNS_OK_CACHE: dict[tuple[str, int, bool, bool], float] = {}
 _DNS_CACHE_TTL = 120.0
 
 
@@ -112,7 +180,7 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     ):
         raise ValueError("Localhost or internal URLs are not permitted")
 
-    # Literal IP check (skip cleanly if host_lower is a domain name)
+    # Literal IP check (always strict: never allow literal private/reserved/Fake-IP addresses)
     literal_ip = None
     try:
         literal_ip = ipaddress.ip_address(host_lower)
@@ -120,13 +188,15 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
         literal_ip = None
 
     if literal_ip is not None:
-        if _is_forbidden_ip(host_lower):
+        if _is_forbidden_ip(host_lower, allow_fake_ip=False):
             raise ValueError(f"Private or reserved IP is not permitted: {host_lower}")
         return url
 
     if resolve_dns:
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-        cache_key = (host_lower, port)
+        has_proxy = bool(get_outbound_proxy())
+        allow_fake = is_fake_ip_allowed() or has_proxy
+        cache_key = (host_lower, port, allow_fake, has_proxy)
         now = time.monotonic()
         with _DNS_CACHE_LOCK:
             exp = _DNS_OK_CACHE.get(cache_key)
@@ -136,12 +206,16 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
         try:
             infos = socket.getaddrinfo(host_lower, port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
+            if has_proxy:
+                return url
             raise ValueError(f"Unable to resolve host: {host_lower}") from exc
         if not infos:
+            if has_proxy:
+                return url
             raise ValueError(f"Host resolved to no addresses: {host_lower}")
         for info in infos:
             sockaddr = info[4]
-            if sockaddr and _is_forbidden_ip(sockaddr[0]):
+            if sockaddr and _is_forbidden_ip(sockaddr[0], allow_fake_ip=allow_fake):
                 raise ValueError(f"Host resolves to private/reserved IP: {sockaddr[0]}")
 
         with _DNS_CACHE_LOCK:
@@ -157,12 +231,16 @@ async def _ssrf_request_event_hook(request: httpx.Request) -> None:
 
 
 def build_safe_async_client(**kwargs: Any) -> httpx.AsyncClient:
-    """Create an httpx.AsyncClient with redirect-hop SSRF protection pre-installed."""
+    """Create an httpx.AsyncClient with redirect-hop SSRF protection and proxy pre-installed."""
     hooks = dict(kwargs.pop("event_hooks", None) or {})
     req_hooks = list(hooks.get("request") or [])
     req_hooks.insert(0, _ssrf_request_event_hook)
     hooks["request"] = req_hooks
     kwargs.setdefault("follow_redirects", True)
+    if "transport" not in kwargs and "mounts" not in kwargs and "proxy" not in kwargs:
+        proxy = get_outbound_proxy()
+        if proxy:
+            kwargs["proxy"] = proxy
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
 
 

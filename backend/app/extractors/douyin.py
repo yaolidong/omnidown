@@ -16,7 +16,13 @@ from app.cookies import get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    PLATFORM_LABELS,
+    get_outbound_proxy,
+    playwright_proxy_config,
+    sanitize_filename,
+    validate_public_url,
+)
 
 _MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
@@ -320,7 +326,11 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
     captured_aweme: dict[str, Any] = {}
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        pw_proxy = playwright_proxy_config()
+        launch_kw: dict[str, Any] = {"headless": True, "args": ["--no-sandbox"]}
+        if pw_proxy:
+            launch_kw["proxy"] = pw_proxy
+        browser = await p.chromium.launch(**launch_kw)
         try:
             context = await browser.new_context(
                 user_agent=_MOBILE_UA,
@@ -393,7 +403,11 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
     # Tier 1: Follow short-link & inspect iesdouyin share HTML
     profile_error: ValueError | None = None
     try:
-        async with AsyncSession(impersonate="chrome") as session:
+        proxy = get_outbound_proxy()
+        session_kw: dict[str, Any] = {"impersonate": "chrome"}
+        if proxy:
+            session_kw["proxy"] = proxy
+        async with AsyncSession(**session_kw) as session:
             resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
             resolved_url = str(resp.url)
             validate_public_url(resolved_url)

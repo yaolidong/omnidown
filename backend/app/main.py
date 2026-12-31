@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.binaries import (
+    ensure_runtime_path,
     get_data_dir,
     get_hot_plugins_dir,
     prepend_hot_plugin_path,
@@ -21,6 +22,7 @@ from app.binaries import (
     resolve_ffprobe,
 )
 
+ensure_runtime_path()
 prepend_hot_plugin_path()
 
 from app.diagnostics import diagnostics
@@ -46,7 +48,9 @@ from app.models import (
 from app.proxy import router as proxy_router
 from app.sanitizer import detect_platform, extract_urls_from_text, validate_public_url
 from app.security import (
+    ALLOWED_ORIGIN_REGEX,
     OmniDownSecurityMiddleware,
+    get_allowed_cors_origins,
     get_rate_limit_per_min,
     is_auth_required,
     issue_ticket,
@@ -85,9 +89,10 @@ app = FastAPI(
 app.add_middleware(OmniDownSecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_cors_origins(),
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -205,7 +210,7 @@ def _platform_hint(platform: PlatformType, error_msg: str, resolved_url: str = "
 
     low = error_msg.lower()
     if "resolves to private/reserved" in low:
-        return "域名解析到保留地址，请检查服务端 DNS 或代理环境。"
+        return "域名解析到保留地址（常见于代理 Fake-IP 模式），可在服务端设置 OMNIDOWN_ALLOW_FAKE_IP=1 或 OMNIDOWN_HTTP_PROXY。"
     _error, classified = classify_extract_error(platform, error_msg, resolved_url)
     if classified:
         return classified

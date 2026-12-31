@@ -14,7 +14,7 @@ from app.cookies import get_cookie, write_netscape_cookie_tempfile
 from app.extractors.member_identity import member_id
 from app.models import ChapterItem, ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
 from app.proxy import _extract_token_from_url, register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.sanitizer import PLATFORM_LABELS, get_outbound_proxy, sanitize_filename, validate_public_url
 from app.storage import is_archived
 
 _LANG_LABELS: dict[str, str] = {
@@ -363,6 +363,9 @@ def _extract_sync(url: str, cookie_file: str | None) -> dict[str, Any]:
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
+    proxy = get_outbound_proxy()
+    if proxy:
+        opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if not info:

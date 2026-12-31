@@ -14,7 +14,12 @@ from app.cookies import get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import _extract_token_from_url, register_proxy_token, register_task_media
-from app.sanitizer import PLATFORM_LABELS, sanitize_filename, validate_public_url
+from app.sanitizer import (
+    PLATFORM_LABELS,
+    build_safe_async_client,
+    sanitize_filename,
+    validate_public_url,
+)
 from app.storage import is_archived
 
 _MOBILE_UA = (
@@ -288,7 +293,7 @@ async def _fetch_weibo_tv_component(fid: str, source_url: str, cookie_str: str |
         headers["Cookie"] = cookie_str
     form_data = {"data": json.dumps({"Component_Play_Playinfo": {"oid": fid}})}
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+        async with build_safe_async_client(timeout=12.0) as client:
             resp = await client.post(api_url, headers=headers, data=form_data)
             if resp.status_code != 200:
                 return None
@@ -380,7 +385,7 @@ async def extract_weibo(url: str, cookies: dict[str, str] | None = None) -> Extr
     status_id, fid = extract_weibo_refs(url)
 
     if not status_id and not fid:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+        async with build_safe_async_client(timeout=10.0) as client:
             resp = await client.get(url, headers={"User-Agent": _MOBILE_UA})
             resolved_url = str(resp.url)
             validate_public_url(resolved_url)
@@ -396,7 +401,7 @@ async def extract_weibo(url: str, cookies: dict[str, str] | None = None) -> Extr
         if cookie_str:
             hdrs["Cookie"] = cookie_str
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=12.0) as client:
+            async with build_safe_async_client(timeout=12.0) as client:
                 resp = await client.get(f"https://m.weibo.cn/statuses/show?id={status_id}", headers=hdrs)
                 if resp.status_code == 200:
                     parsed = parse_weibo_mobile_status(resp.json(), url, resolved_url)
