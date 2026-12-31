@@ -71,9 +71,24 @@ def test_diagnostics_reports_js_runtime_without_paths(monkeypatch):
 def test_js_runtime_accepts_deno_or_node_22(monkeypatch):
     from app import diagnostics
 
+    monkeypatch.setattr(diagnostics, "resolve_deno", lambda: "/opt/deno")
     monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "/opt/deno" if name == "deno" else None)
+    monkeypatch.setattr(
+        diagnostics.subprocess,
+        "run",
+        lambda *args, **kwargs: type("R", (), {"stdout": "deno 2.3.1\n", "returncode": 0})(),
+    )
     assert diagnostics.js_runtime_available() is True
 
+    # Broken/non-executable deno binary (non-zero returncode) must NOT be reported as available.
+    monkeypatch.setattr(
+        diagnostics.subprocess,
+        "run",
+        lambda *args, **kwargs: type("R", (), {"stdout": "", "returncode": 1})(),
+    )
+    assert diagnostics.js_runtime_available() is False
+
+    monkeypatch.setattr(diagnostics, "resolve_deno", lambda: None)
     monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
     monkeypatch.setattr(
         diagnostics.subprocess,

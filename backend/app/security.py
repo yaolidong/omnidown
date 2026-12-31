@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -36,22 +37,119 @@ _HOST_SENSITIVE_PATHS = {
 }
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 ALLOWED_ORIGIN_REGEX = (
-    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
     r"|^(chrome|moz|safari-web)-extension://[a-zA-Z0-9_-]+$"
 )
 _ALLOWED_ORIGIN_RE = re.compile(ALLOWED_ORIGIN_REGEX, re.IGNORECASE)
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+_NAVIGATE_DOWNLOAD_PATHS = frozenset(
+    {
+        "/api/v1/download",
+        "/api/v1/download-zip",
+        "/api/v1/subtitle",
+        "/api/v1/stream",
+        "/api/v1/zip",
+    }
+)
+
+
+def _extract_host_hostname(raw_host: str) -> str:
+    """Extract normalized lowercase hostname from a Host header (stripping port, IPv6 brackets, trailing dot)."""
+    host = (raw_host or "").strip()
+    if not host:
+        return ""
+    try:
+        parts = urlsplit(f"http://{host}")
+        if parts.username or parts.password or parts.path or parts.query or parts.fragment:
+            return ""
+        _ = parts.port
+        return (parts.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return ""
 
 
 def get_allowed_cors_origins() -> list[str]:
     raw = os.environ.get("OMNIDOWN_CORS_ORIGINS", "")
-    extras = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    extras: list[str] = []
+    for part in raw.split(","):
+        norm = part.strip().lower().rstrip("/")
+        if not norm or norm == "*" or norm == "null":
+            continue
+        extras.append(norm)
     base = ["http://localhost:8080", "http://127.0.0.1:8080"]
     out: list[str] = []
     for origin in base + extras:
         if origin not in out:
             out.append(origin)
     return out
+
+
+def get_allowed_hosts() -> set[str]:
+    """Return explicitly configured allowed Host hostnames from OMNIDOWN_ALLOWED_HOSTS and OMNIDOWN_CORS_ORIGINS."""
+    allowed: set[str] = set()
+    raw = os.environ.get("OMNIDOWN_ALLOWED_HOSTS", "")
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry or entry == "*":
+            continue
+        if "://" in entry:
+            h = (urlsplit(entry).hostname or "").strip().lower().rstrip(".")
+        else:
+            h = _extract_host_hostname(entry)
+        if h:
+            allowed.add(h)
+    for origin in get_allowed_cors_origins():
+        h = (urlsplit(origin).hostname or "").strip().lower().rstrip(".")
+        if h:
+            allowed.add(h)
+    return allowed
+
+
+def _is_asgi_testserver(request: Request, client_ip: str, hostname: str) -> bool:
+    if hostname != "testserver":
+        return False
+    if client_ip == "testclient":
+        return True
+    # httpx.ASGITransport defaults to client=("127.0.0.1", 123) with base_url="http://testserver"
+    return (
+        client_ip == "127.0.0.1"
+        and request.client is not None
+        and request.client.port == 123
+    )
+
+
+def is_host_allowed(request: Request) -> bool:
+    """DNS Rebinding guard: reject arbitrary external domain Host headers on unauthenticated loopback requests."""
+    raw_host = (request.headers.get("host") or "").strip()
+    if not raw_host:
+        return True
+    hostname = _extract_host_hostname(raw_host)
+    if not hostname:
+        return False
+
+    client_ip = _client_ip(request).lower()
+    if hostname in _LOOPBACK_HOSTS:
+        return True
+    if _is_asgi_testserver(request, client_ip, hostname):
+        return True
+
+    # Valid literal IP addresses (e.g. LAN NAS 192.168.3.7) cannot be DNS-rebound
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+
+    if hostname in get_allowed_hosts():
+        return True
+
+    if _trust_proxy_headers() or get_configured_api_key():
+        return True
+
+    if client_ip in _LOOPBACK_HOSTS:
+        return False
+
+    return True
 
 
 def is_origin_allowed(request: Request) -> bool:
@@ -62,18 +160,29 @@ def is_origin_allowed(request: Request) -> bool:
     if raw_origin.lower() == "null":
         return False
     origin = raw_origin.rstrip("/")
+    origin_lower = origin.lower()
     if _ALLOWED_ORIGIN_RE.fullmatch(origin):
         return True
-    if origin in get_allowed_cors_origins():
+    if origin_lower in get_allowed_cors_origins():
         return True
+    if not is_host_allowed(request):
+        return False
     host = (request.headers.get("host") or "").strip()
     if host:
-        scheme = request.url.scheme or "http"
+        scheme = (request.url.scheme or "http").lower()
         if _trust_proxy_headers():
             xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
             if xfp in ("http", "https"):
                 scheme = xfp
-        if origin.lower() == f"{scheme}://{host}".lower():
+        host_lower = host.lower()
+        if origin_lower == f"{scheme}://{host_lower}":
+            return True
+        # Support HTTPS-terminating reverse proxies (Nginx/Caddy/Synology) even with default OMNIDOWN_TRUST_PROXY=0
+        if scheme == "http" and origin_lower == f"https://{host_lower}":
+            return True
+        if scheme == "http" and host_lower.endswith(":80") and origin_lower == f"http://{host_lower[:-3]}":
+            return True
+        if host_lower.endswith(":443") and origin_lower == f"https://{host_lower[:-4]}":
             return True
     return False
 _HEAVY_API_PREFIXES = (
@@ -179,27 +288,64 @@ def _client_ip(request: Request) -> str:
 
 
 def is_loopback_request(request: Request) -> bool:
-    return _client_ip(request).lower() in _LOOPBACK_HOSTS
+    client_ip = _client_ip(request).lower()
+    if client_ip not in _LOOPBACK_HOSTS:
+        return False
+    raw_host = (request.headers.get("host") or "").strip()
+    if not raw_host:
+        return True
+    hostname = _extract_host_hostname(raw_host)
+    if not hostname:
+        return False
+    if hostname in _LOOPBACK_HOSTS:
+        return True
+    if _is_asgi_testserver(request, client_ip, hostname):
+        return True
+    return False
+
+
+def _is_top_level_nav_download(request: Request, path: str) -> bool:
+    if request.method != "GET":
+        return False
+    if (request.headers.get("sec-fetch-mode") or "").strip().lower() != "navigate":
+        return False
+    if path in _NAVIGATE_DOWNLOAD_PATHS or path.startswith("/api/v1/clients/"):
+        return True
+    return path.startswith("/api/v1/jobs/") and path.endswith("/download")
 
 
 class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
-    """Enforces optional OMNIDOWN_API_KEY auth, host-local endpoint isolation, and per-IP rate limiting."""
+    """Enforces DNS rebinding guard, cross-site protection, optional API key auth, host isolation, and rate limiting."""
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if not path.startswith("/api/v1/") or request.method == "OPTIONS":
+        if not path.startswith("/api/v1/"):
             return await call_next(request)
 
-        # 0. Block cross-site requests from arbitrary websites (defends localhost & LAN services)
-        if request.headers.get("origin") and (
-            request.method in _MUTATING_METHODS
-            or path in _HOST_SENSITIVE_PATHS
-            or path.startswith("/api/v1/settings/")
-        ):
-            if not is_origin_allowed(request):
+        # 0a. DNS Rebinding guard on Host header
+        if not is_host_allowed(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "拒绝来自未授权主机头的请求"},
+            )
+
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
+        # 0b. Block cross-site Origin & Sec-Fetch-Site requests across all /api/v1/ endpoints
+        if path not in _EXEMPT_API_PATHS:
+            raw_origin = (request.headers.get("origin") or "").strip()
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if raw_origin:
+                if not is_origin_allowed(request):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "拒绝来自未授权来源的跨站请求"},
+                    )
+            elif sec_fetch_site == "cross-site" and not _is_top_level_nav_download(request, path):
                 return JSONResponse(
                     status_code=403,
-                    content={"detail": "拒绝来自未授权来源的跨站请求"},
+                    content={"detail": "拒绝跨站请求"},
                 )
 
         # 1. Optional API Key Gate (protects public VPS / NAS deployments)

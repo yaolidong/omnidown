@@ -3,13 +3,20 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import sys
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
 import yt_dlp
 
-from app.cookies import cookie_domains_for, get_cookie, write_netscape_cookie_tempfile
+from app.binaries import resolve_deno
+from app.cookies import (
+    build_playwright_cookies,
+    cookie_domains_for,
+    get_cookie,
+    write_netscape_cookie_tempfile,
+)
 from app.extractors.twitter_x import parse_tweet_ref
 from app.models import PlaylistEntryItem, PlaylistInspectResponse
 from app.sanitizer import (
@@ -78,6 +85,7 @@ def _normalize_entry_url(entry: dict[str, Any], parent_url: str, extractor_key: 
 
 
 def _inspect_sync(url: str, cookie_file: str | None, limit: int) -> dict[str, Any]:
+    deno_bin = resolve_deno()
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -87,6 +95,10 @@ def _inspect_sync(url: str, cookie_file: str | None, limit: int) -> dict[str, An
         "skip_download": True,
         "geo_bypass": True,
         "socket_timeout": 18,
+        "js_runtimes": {
+            "deno": {"path": deno_bin} if deno_bin else {},
+            "node": {},
+        },
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
@@ -276,15 +288,14 @@ async def _scrape_cn_profile_links_playwright(
     limit: int,
 ) -> PlaylistInspectResponse | None:
     """Headless Playwright fallback to collect work cards from Douyin / Xiaohongshu / Kuaishou creator profiles."""
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
+    if sys.platform.startswith("linux") and os.path.isdir("/opt/ms-playwright"):
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
     try:
         from playwright.async_api import async_playwright
     except Exception:
         return None
 
-    parsed_host = urlparse(url).hostname or "example.com"
-    dparts = parsed_host.split(".")
-    cookie_domain = "." + ".".join(dparts[-2:]) if len(dparts) >= 2 else parsed_host
+    platform = detect_platform(url)
 
     ua = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -299,12 +310,7 @@ async def _scrape_cn_profile_links_playwright(
         try:
             context = await browser.new_context(user_agent=ua, viewport={"width": 1366, "height": 900})
             if cookie_str:
-                cks = []
-                for pair in cookie_str.split(";"):
-                    if "=" in pair:
-                        k, v = pair.strip().split("=", 1)
-                        if k.strip():
-                            cks.append({"name": k.strip(), "value": v.strip(), "domain": cookie_domain, "path": "/"})
+                cks = build_playwright_cookies(cookie_str, platform, url)
                 if cks:
                     await context.add_cookies(cks)
 

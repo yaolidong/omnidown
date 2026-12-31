@@ -31,6 +31,7 @@ from app.accelerator import (
     scoped_headers,
     aria2_prefetch_file,
     concurrent_hls_prefetch_ts,
+    http_prefetch_file,
     parse_time_to_seconds,
 )
 from app.binaries import resolve_ffmpeg, resolve_ffprobe
@@ -51,6 +52,7 @@ from app.models import (
 )
 from app.sanitizer import (
     build_safe_async_client,
+    is_socks_proxy,
     sanitize_filename,
     subprocess_proxy_env,
     validate_public_url,
@@ -559,8 +561,42 @@ async def download_subtitle(
     )
 
 
+async def _maybe_prefetch_for_socks(
+    url_or_path: str,
+    headers: dict[str, str],
+    tmp_dir: str,
+    filename: str,
+    *,
+    is_hls: bool = False,
+    on_segment_progress=None,
+) -> str:
+    """Prefetch remote media over httpx when a SOCKS5 proxy is configured (FFmpeg/FFprobe lack SOCKS5 support)."""
+    if not is_socks_proxy() or not url_or_path.startswith(("http://", "https://")):
+        return url_or_path
+    if is_hls or url_or_path.split("?")[0].lower().endswith(".m3u8"):
+        joined = await concurrent_hls_prefetch_ts(
+            url_or_path,
+            headers,
+            tmp_dir,
+            on_segment_progress=on_segment_progress,
+        )
+        if joined:
+            return joined
+    dst = os.path.join(tmp_dir, filename)
+    return await http_prefetch_file(url_or_path, dst, headers=headers)
+
+
 async def _probe_streams_info(input_url_or_path: str, headers: dict[str, str]) -> tuple[str | None, bool]:
     """Return (video_codec_name, has_audio_stream). Works with ffprobe OR bundled static ffmpeg fallback."""
+    if is_socks_proxy() and input_url_or_path.startswith(("http://", "https://")):
+        with tempfile.TemporaryDirectory(prefix="omnidown_probe_") as probe_dir:
+            local_probe = await http_prefetch_file(
+                input_url_or_path,
+                os.path.join(probe_dir, "probe_input.bin"),
+                headers=headers,
+                timeout=60.0,
+            )
+            return await _probe_streams_info(local_probe, {})
     hdr = _ffmpeg_headers_arg(headers) if input_url_or_path.startswith(("http://", "https://")) else ""
     ffprobe_bin = resolve_ffprobe()
     if ffprobe_bin:
@@ -614,11 +650,24 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
     out_path = os.path.join(tmp_dir, sanitize_filename(Path(entry.filename).stem) + ".mp4")
 
     input_target = entry.target_url
+    audio_mux_target = entry.audio_url_for_mux
+    if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
+        validate_public_url(audio_mux_target)
+
     is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
-    if is_hls and not entry.audio_url_for_mux:
+    if is_hls and not audio_mux_target:
         joined = await concurrent_hls_prefetch_ts(entry.target_url, entry.headers, tmp_dir)
         if joined:
             input_target = joined
+
+    if is_socks_proxy():
+        input_target = await _maybe_prefetch_for_socks(
+            input_target, entry.headers, tmp_dir, "socks_video.bin", is_hls=is_hls
+        )
+        if audio_mux_target:
+            audio_mux_target = await _maybe_prefetch_for_socks(
+                audio_mux_target, entry.headers, tmp_dir, "socks_audio.bin"
+            )
 
     need_reencode = False
     if force_h264:
@@ -630,11 +679,10 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
     if hdr and input_target.startswith(("http://", "https://")):
         cmd += ["-headers", hdr]
     cmd += ["-i", input_target]
-    if entry.audio_url_for_mux:
-        validate_public_url(entry.audio_url_for_mux)
-        if hdr:
+    if audio_mux_target:
+        if hdr and audio_mux_target.startswith(("http://", "https://")):
             cmd += ["-headers", hdr]
-        cmd += ["-i", entry.audio_url_for_mux, "-map", "0:v:0", "-map", "1:a:0"]
+        cmd += ["-i", audio_mux_target, "-map", "0:v:0", "-map", "1:a:0"]
 
     if need_reencode:
         cmd += [
@@ -953,6 +1001,10 @@ async def _build_audio_file(
     audio_source = entry.audio_url_for_mux or entry.target_url
     if entry.audio_url_for_mux and entry.audio_url_for_mux.startswith(("http://", "https://")):
         validate_public_url(entry.audio_url_for_mux)
+    if is_socks_proxy() and audio_source.startswith(("http://", "https://")):
+        audio_source = await _maybe_prefetch_for_socks(
+            audio_source, entry.headers, tmp_dir, "socks_audio_src.bin", is_hls=entry.is_hls
+        )
 
     out_path = os.path.join(tmp_dir, out_name)
     cover_path = (
@@ -1107,10 +1159,15 @@ async def convert_video_to_gif(
     gif_name = _safe_override_filename(filename, f"{stem}.gif")
     tmp_dir = _workspace(workspace, "omnidown_gif_")
     out_path = os.path.join(tmp_dir, gif_name)
+    gif_input = entry.target_url
+    if is_socks_proxy() and gif_input.startswith(("http://", "https://")):
+        gif_input = await _maybe_prefetch_for_socks(
+            gif_input, entry.headers, tmp_dir, "socks_gif_src.bin", is_hls=entry.is_hls
+        )
     hdr = _ffmpeg_headers_arg(entry.headers)
     cmd = _build_gif_ffmpeg_cmd(
         ffmpeg_bin,
-        input_target=entry.target_url,
+        input_target=gif_input,
         hdr=hdr,
         out_path=out_path,
         start_sec=st_sec,
@@ -1222,6 +1279,46 @@ async def _process_job(
                     )
                     if local_aud:
                         audio_mux_target = local_aud
+
+        # FFmpeg/FFprobe do not natively support SOCKS5 proxies: prefetch remote streams via httpx first.
+        if is_socks_proxy():
+            if is_audio_mode:
+                if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
+                    job.stage = "经 SOCKS5 代理预拉音频流…"
+                    audio_mux_target = await _maybe_prefetch_for_socks(
+                        audio_mux_target, entry.headers, tmp_dir, "socks_audio.bin"
+                    )
+                    job.progress_pct = max(job.progress_pct, 35)
+                elif input_target.startswith(("http://", "https://")):
+                    job.stage = "经 SOCKS5 代理预拉媒体流…"
+                    input_target = await _maybe_prefetch_for_socks(
+                        input_target, entry.headers, tmp_dir, "socks_video.bin", is_hls=is_hls
+                    )
+                    job.progress_pct = max(job.progress_pct, 35)
+            else:
+                if input_target.startswith(("http://", "https://")):
+                    job.stage = "经 SOCKS5 代理预拉视频流…"
+                    input_target = await _maybe_prefetch_for_socks(
+                        input_target,
+                        entry.headers,
+                        tmp_dir,
+                        "socks_video.bin",
+                        is_hls=is_hls,
+                        on_segment_progress=lambda done, tot: setattr(
+                            job, "progress_pct", max(1, min(45, int((done / max(1, tot)) * 45)))
+                        ),
+                    )
+                    job.progress_pct = max(job.progress_pct, 35)
+                if (
+                    audio_mux_target
+                    and mode not in ("mute_mp4", "gif")
+                    and audio_mux_target.startswith(("http://", "https://"))
+                ):
+                    job.stage = "经 SOCKS5 代理预拉音轨流…"
+                    audio_mux_target = await _maybe_prefetch_for_socks(
+                        audio_mux_target, entry.headers, tmp_dir, "socks_audio.bin"
+                    )
+                    job.progress_pct = max(job.progress_pct, 45)
 
         if is_audio_mode:
             audio_fmt: AudioFormatType = mode  # type: ignore[assignment]

@@ -35,6 +35,10 @@
   --plat-dy-bg: rgba(122, 215, 220, 0.11);
   --plat-xhs: #f07b88;
   --plat-xhs-bg: rgba(240, 123, 136, 0.12);
+  --plat-bili: #5bc2f9;
+  --plat-bili-bg: rgba(91, 194, 249, 0.13);
+  --plat-yt: #ff6b6b;
+  --plat-yt-bg: rgba(255, 107, 107, 0.14);
   --plat-uni: #d4a86a;
   --plat-uni-bg: rgba(212, 168, 106, 0.12);
 
@@ -76,6 +80,10 @@
   --plat-dy-bg: rgba(14, 116, 123, 0.09);
   --plat-xhs: #c23244;
   --plat-xhs-bg: rgba(194, 50, 68, 0.09);
+  --plat-bili: #0086c4;
+  --plat-bili-bg: rgba(0, 134, 196, 0.1);
+  --plat-yt: #c62828;
+  --plat-yt-bg: rgba(198, 40, 40, 0.1);
   --plat-uni: #9c6d30;
   --plat-uni-bg: rgba(156, 109, 48, 0.09);
 
@@ -1472,6 +1480,25 @@ kbd {
 .plat-badge.weibo {
   color: #f5a524;
   background: rgba(245, 165, 36, 0.14);
+}
+
+.plat-badge.bilibili {
+  color: var(--plat-bili);
+  background: var(--plat-bili-bg);
+}
+
+.plat-badge.youtube {
+  color: var(--plat-yt);
+  background: var(--plat-yt-bg);
+}
+
+.diag-ok {
+  color: var(--success);
+  font-weight: 500;
+}
+
+.diag-warn {
+  color: var(--danger);
 }
 
 .archive-pill {

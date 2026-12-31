@@ -4,7 +4,7 @@ import ipaddress
 import os
 import re
 import socket
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from app.models import PlatformType
 
@@ -79,11 +79,32 @@ def detect_platform(url: str) -> PlatformType:
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _ALLOWED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+_INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home", ".arpa")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+)$", re.IGNORECASE)
 
 
 def is_fake_ip_allowed() -> bool:
     """Return True when Fake-IP (198.18.0.0/15) DNS answers from local TUN proxies are permitted."""
     return os.environ.get("OMNIDOWN_ALLOW_FAKE_IP", "").strip().lower() in ("1", "true", "yes")
+
+
+def _validate_proxy_url(raw: str) -> str | None:
+    val = (raw or "").strip()
+    if not val or "\r" in val or "\n" in val:
+        return None
+    parsed = urlparse(val)
+    if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    return val
+
+
+def get_explicit_proxy() -> str | None:
+    """Return validated explicit OMNIDOWN_HTTP_PROXY override, or None."""
+    return _validate_proxy_url(os.environ.get("OMNIDOWN_HTTP_PROXY", ""))
 
 
 def get_outbound_proxy() -> str | None:
@@ -97,13 +118,18 @@ def get_outbound_proxy() -> str | None:
         "ALL_PROXY",
         "all_proxy",
     ):
-        raw = os.environ.get(key, "").strip()
-        if not raw or "\r" in raw or "\n" in raw:
-            continue
-        parsed = urlparse(raw)
-        if parsed.scheme.lower() in _ALLOWED_PROXY_SCHEMES and parsed.hostname:
-            return raw
+        valid = _validate_proxy_url(os.environ.get(key, ""))
+        if valid:
+            return valid
     return None
+
+
+def is_socks_proxy() -> bool:
+    """Return True when the active outbound proxy uses SOCKS5 (which FFmpeg/FFprobe/aria2c cannot speak directly)."""
+    proxy = get_outbound_proxy()
+    if not proxy:
+        return False
+    return urlparse(proxy).scheme.lower() in ("socks5", "socks5h")
 
 
 def playwright_proxy_config() -> dict[str, str] | None:
@@ -121,23 +147,23 @@ def playwright_proxy_config() -> dict[str, str] | None:
     port_part = f":{parsed.port}" if parsed.port else ""
     cfg: dict[str, str] = {"server": f"{scheme}://{host}{port_part}"}
     if parsed.username:
-        cfg["username"] = parsed.username
+        cfg["username"] = unquote(parsed.username)
     if parsed.password:
-        cfg["password"] = parsed.password
+        cfg["password"] = unquote(parsed.password)
     return cfg
 
 
 def subprocess_proxy_env(base: dict[str, str] | None = None) -> dict[str, str]:
-    """Return subprocess environment propagating explicit OMNIDOWN_HTTP_PROXY when set."""
+    """Return subprocess environment propagating HTTP(S) outbound proxy to lowercase vars for FFmpeg/FFprobe/aria2c."""
     env = dict(os.environ if base is None else base)
-    explicit = os.environ.get("OMNIDOWN_HTTP_PROXY", "").strip()
-    if explicit and "\r" not in explicit and "\n" not in explicit:
-        parsed = urlparse(explicit)
+    proxy = get_outbound_proxy()
+    if proxy:
+        parsed = urlparse(proxy)
         if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
-            env["http_proxy"] = explicit
-            env["https_proxy"] = explicit
-            env["HTTP_PROXY"] = explicit
-            env["HTTPS_PROXY"] = explicit
+            env["http_proxy"] = proxy
+            env["https_proxy"] = proxy
+            env["HTTP_PROXY"] = proxy
+            env["HTTPS_PROXY"] = proxy
     return env
 
 
@@ -170,6 +196,20 @@ _DNS_OK_CACHE: dict[tuple[str, int, bool, bool], float] = {}
 _DNS_CACHE_TTL = 120.0
 
 
+def _is_non_canonical_ip_literal(host_lower: str) -> bool:
+    """Detect octal, hex, decimal-int, and shorthand IPv4 literals (e.g. 0177.0.0.1, 198.18.1, 0xc6120001)."""
+    if not host_lower:
+        return False
+    labels = host_lower.split(".")
+    if labels and all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return True
+    try:
+        socket.inet_aton(host_lower)
+        return True
+    except OSError:
+        return False
+
+
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     """SSRF guard: allow only public HTTP/HTTPS URLs."""
     parsed = urlparse(url)
@@ -179,14 +219,11 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     if not host:
         raise ValueError("URL is missing a hostname")
 
-    host_lower = host.lower().strip("[]")
-    if (
-        host_lower in ("localhost", "localhost.localdomain")
-        or host_lower.endswith((".local", ".internal", ".localhost"))
-    ):
-        raise ValueError("Localhost or internal URLs are not permitted")
+    host_lower = host.lower().strip("[]").rstrip(".")
+    if not host_lower or "%" in host_lower:
+        raise ValueError("URL is missing a valid hostname")
 
-    # Literal IP check (always strict: never allow literal private/reserved/Fake-IP addresses)
+    # Canonical IP literal check (always strict: never allow literal private/reserved/Fake-IP addresses)
     literal_ip = None
     try:
         literal_ip = ipaddress.ip_address(host_lower)
@@ -197,6 +234,19 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
         if _is_forbidden_ip(host_lower, allow_fake_ip=False):
             raise ValueError(f"Private or reserved IP is not permitted: {host_lower}")
         return url
+
+    # Reject non-canonical IPv4 literals (octal, hex, shorthand, decimal integer) BEFORE DNS/proxy fallback
+    if _is_non_canonical_ip_literal(host_lower):
+        raise ValueError("Non-canonical IP literal is not permitted")
+
+    # Reject single-label hostnames (e.g. localhost, redis, metadata) and internal/reserved suffixes
+    if "." not in host_lower or "" in host_lower.split("."):
+        raise ValueError("Localhost or single-label hostnames are not permitted")
+    if (
+        host_lower in ("localhost", "localhost.localdomain")
+        or host_lower.endswith(_INTERNAL_HOST_SUFFIXES)
+    ):
+        raise ValueError("Localhost or internal URLs are not permitted")
 
     if resolve_dns:
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
@@ -237,16 +287,16 @@ async def _ssrf_request_event_hook(request: httpx.Request) -> None:
 
 
 def build_safe_async_client(**kwargs: Any) -> httpx.AsyncClient:
-    """Create an httpx.AsyncClient with redirect-hop SSRF protection and proxy pre-installed."""
+    """Create an httpx.AsyncClient with redirect-hop SSRF protection and explicit proxy override."""
     hooks = dict(kwargs.pop("event_hooks", None) or {})
     req_hooks = list(hooks.get("request") or [])
     req_hooks.insert(0, _ssrf_request_event_hook)
     hooks["request"] = req_hooks
     kwargs.setdefault("follow_redirects", True)
     if "transport" not in kwargs and "mounts" not in kwargs and "proxy" not in kwargs:
-        proxy = get_outbound_proxy()
-        if proxy:
-            kwargs["proxy"] = proxy
+        explicit_proxy = get_explicit_proxy()
+        if explicit_proxy:
+            kwargs["proxy"] = explicit_proxy
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
 
 

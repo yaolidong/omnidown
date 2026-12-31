@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 from curl_cffi.requests import AsyncSession
 
 from app.extractors.member_identity import member_id
-from app.cookies import get_cookie
+from app.cookies import build_playwright_cookies, get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
@@ -328,7 +329,9 @@ def parse_xhs_initial_state(html_or_state: str | dict[str, Any], source_url: str
 
 
 async def _tier2_playwright(target_url: str, source_url: str, cookie: str | None) -> ExtractedMedia | None:
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
+    validate_public_url(target_url)
+    if sys.platform.startswith("linux") and os.path.isdir("/opt/ms-playwright"):
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -346,20 +349,29 @@ async def _tier2_playwright(target_url: str, source_url: str, cookie: str | None
                 viewport={"width": 1280, "height": 800},
             )
             if cookie:
-                cookies_list = []
-                for pair in cookie.split(";"):
-                    if "=" in pair:
-                        k, v = pair.strip().split("=", 1)
-                        cookies_list.append(
-                            {"name": k.strip(), "value": v.strip(), "domain": ".xiaohongshu.com", "path": "/"}
-                        )
+                cookies_list = build_playwright_cookies(cookie, "xiaohongshu", target_url)
                 if cookies_list:
                     await context.add_cookies(cookies_list)
+
+            async def _ssrf_route_guard(route):
+                req_url = route.request.url
+                if req_url.startswith(("data:", "blob:", "about:")):
+                    await route.continue_()
+                    return
+                try:
+                    validate_public_url(req_url)
+                    await route.continue_()
+                except ValueError:
+                    await route.abort("blockedbyclient")
+
+            await context.route("**/*", _ssrf_route_guard)
             page = await context.new_page()
             await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
             await page.wait_for_timeout(2000)
             state = await page.evaluate("() => window.__INITIAL_STATE__ || null")
             final_url = page.url or target_url
+            if final_url.startswith(("http://", "https://")):
+                validate_public_url(final_url)
         finally:
             await browser.close()
 
@@ -404,8 +416,9 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
                 session_kw["proxy"] = proxy
             async with AsyncSession(**session_kw) as session:
                 resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
-                resolved_url = str(resp.url)
-                validate_public_url(resolved_url)
+                candidate = str(resp.url)
+                validate_public_url(candidate)
+                resolved_url = candidate
                 if resp.status_code >= 400:
                     last_failure = f"HTTP {resp.status_code}"
                     continue
@@ -413,6 +426,8 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
                 if parsed and (parsed.variants or parsed.gallery):
                     return parsed
                 last_failure = "页面没有笔记"
+        except ValueError:
+            raise
         except Exception as exc:
             last_failure = str(exc) or last_failure
 
@@ -421,6 +436,8 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
         pw_media = await _tier2_playwright(resolved_url, url, cookie)
         if pw_media and (pw_media.variants or pw_media.gallery):
             return pw_media
+    except ValueError:
+        raise
     except Exception as exc:
         last_failure = str(exc) or last_failure
 

@@ -7,9 +7,20 @@ from pathlib import Path
 
 
 def ensure_runtime_path() -> str:
-    """Ensure standard macOS/Unix tool directories are on PATH (e.g. Finder-launched DMG)."""
+    """Ensure bundled sidecar dirs and standard macOS/Unix tool directories are on PATH."""
     current = os.environ.get("PATH", "")
     parts = [p for p in current.split(os.pathsep) if p]
+
+    # Prepend frozen/sidecar executable's own directory & bin/ subdir so bundled tools (e.g. deno, ffmpeg)
+    # are discovered first by yt-dlp and subprocesses.
+    exe_dir = Path(sys.executable).resolve().parent
+    bundle_candidates: list[Path] = [exe_dir, exe_dir / "bin"]
+    if getattr(sys, "frozen", False):
+        bundle_candidates.extend(
+            [exe_dir.parent / "Resources", exe_dir.parent / "Resources" / "bin"]
+        )
+    prepend = [str(d) for d in bundle_candidates if d.is_dir()]
+
     if sys.platform == "darwin":
         extras = [
             "/opt/homebrew/bin",
@@ -24,10 +35,12 @@ def ensure_runtime_path() -> str:
         ]
     else:
         extras = [str(Path.home() / ".deno" / "bin")]
-    for candidate in extras:
-        if candidate not in parts:
-            parts.append(candidate)
-    updated = os.pathsep.join(parts)
+
+    ordered: list[str] = []
+    for candidate in prepend + parts + extras:
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+    updated = os.pathsep.join(ordered)
     os.environ["PATH"] = updated
     return updated
 
@@ -142,3 +155,28 @@ def resolve_aria2c() -> str | None:
         return bundled
 
     return shutil.which("aria2c")
+
+
+def resolve_deno() -> str | None:
+    """Locate Deno JS runtime: env override -> bundled sidecar dirs -> standard Unix dirs -> PATH."""
+    env_bin = os.environ.get("OMNIDOWN_DENO_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+        return env_bin
+
+    bundled = _find_bundled_tool("deno")
+    if bundled:
+        return bundled
+
+    is_win = os.name == "nt"
+    exe_names = ["deno.exe", "deno"] if is_win else ["deno"]
+    std_dirs: list[Path] = []
+    if not is_win:
+        std_dirs.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+    std_dirs.append(Path.home() / ".deno" / "bin")
+    for d in std_dirs:
+        for en in exe_names:
+            cand = d / en
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+
+    return shutil.which("deno")

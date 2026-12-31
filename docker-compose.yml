@@ -12,6 +12,7 @@ services:
       - OMNIDOWN_HTTP_PROXY=${OMNIDOWN_HTTP_PROXY:-}
       - OMNIDOWN_ALLOW_FAKE_IP=${OMNIDOWN_ALLOW_FAKE_IP:-0}
       - OMNIDOWN_CORS_ORIGINS=${OMNIDOWN_CORS_ORIGINS:-}
+      - OMNIDOWN_ALLOWED_HOSTS=${OMNIDOWN_ALLOWED_HOSTS:-}
       - OMNIDOWN_GITHUB_REPO=${OMNIDOWN_GITHUB_REPO:-yaolidong/omnidown}
     volumes:
       - ./backend/data:/app/backend/data

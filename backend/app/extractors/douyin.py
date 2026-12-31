@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -12,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 from curl_cffi.requests import AsyncSession
 
 from app.extractors.member_identity import member_id
-from app.cookies import get_cookie
+from app.cookies import build_playwright_cookies, get_cookie
 from app.extractors.universal_ytdlp import extract_with_ytdlp
 from app.models import ExtractedMedia, GalleryImage, MediaVariant
 from app.proxy import register_proxy_token, register_task_media
@@ -317,7 +318,9 @@ def parse_douyin_router_data(html_or_data: str | dict[str, Any], source_url: str
 
 
 async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None) -> ExtractedMedia | None:
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
+    validate_public_url(share_url)
+    if sys.platform.startswith("linux") and os.path.isdir("/opt/ms-playwright"):
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
     try:
         from playwright.async_api import async_playwright
     except ImportError:
@@ -339,19 +342,22 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
                 has_touch=True,
             )
             if cookie:
-                cookies_list = []
-                for pair in cookie.split(";"):
-                    if "=" in pair:
-                        k, v = pair.strip().split("=", 1)
-                        cookies_list.append(
-                            {"name": k.strip(), "value": v.strip(), "domain": ".iesdouyin.com", "path": "/"}
-                        )
-                        cookies_list.append(
-                            {"name": k.strip(), "value": v.strip(), "domain": ".douyin.com", "path": "/"}
-                        )
+                cookies_list = build_playwright_cookies(cookie, "douyin", share_url)
                 if cookies_list:
                     await context.add_cookies(cookies_list)
 
+            async def _ssrf_route_guard(route):
+                req_url = route.request.url
+                if req_url.startswith(("data:", "blob:", "about:")):
+                    await route.continue_()
+                    return
+                try:
+                    validate_public_url(req_url)
+                    await route.continue_()
+                except ValueError:
+                    await route.abort("blockedbyclient")
+
+            await context.route("**/*", _ssrf_route_guard)
             page = await context.new_page()
 
             async def _on_response(resp):
@@ -377,6 +383,8 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
                     if found:
                         captured_aweme.update(found)
             final_url = page.url or share_url
+            if final_url.startswith(("http://", "https://")):
+                validate_public_url(final_url)
         finally:
             await browser.close()
 
@@ -410,8 +418,9 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
             session_kw["proxy"] = proxy
         async with AsyncSession(**session_kw) as session:
             resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
-            resolved_url = str(resp.url)
-            validate_public_url(resolved_url)
+            candidate = str(resp.url)
+            validate_public_url(candidate)
+            resolved_url = candidate
             if "/share/user/" in resolved_url or "/user/" in urlparse(resolved_url).path:
                 profile_error = ValueError("该链接为抖音用户主页链接，请复制单个视频或图文作品的分享链接。")
             elif resp.status_code >= 400:
@@ -430,14 +439,18 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
                     for kind in ("video", "note"):
                         share_url = f"https://www.iesdouyin.com/share/{kind}/{aweme_id}/"
                         sresp = await session.get(share_url, headers=headers, allow_redirects=True, timeout=15)
+                        share_candidate = str(sresp.url)
+                        validate_public_url(share_candidate)
                         if sresp.status_code >= 400:
                             last_failure = last_failure or f"HTTP {sresp.status_code}"
                             continue
-                        parsed = parse_douyin_router_data(sresp.text, url, share_url)
+                        parsed = parse_douyin_router_data(sresp.text, url, share_candidate)
                         if parsed and (parsed.variants or parsed.gallery):
                             return parsed
                         if "验证码" in sresp.text or "captcha" in sresp.text.lower():
                             last_failure = "captcha 验证码"
+    except ValueError:
+        raise
     except Exception as exc:
         last_failure = str(exc) or last_failure
 
@@ -452,6 +465,8 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
         pw_media = await _tier2_playwright(target_for_pw, url, cookie)
         if pw_media and (pw_media.variants or pw_media.gallery):
             return pw_media
+    except ValueError:
+        raise
     except Exception as exc:
         last_failure = last_failure or str(exc)
 
@@ -461,12 +476,21 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
     except Exception as exc:
         from app.extract_errors import (
             ClassifiedExtractError,
+            _has_http_404,
             classify_extract_error,
             prefer_extract_failure,
         )
 
-        # Preserve an earlier specific failure (e.g. HTTP 404 or timeout from Tier 1) over yt-dlp's generic cookie hint.
-        if last_failure and any(tok in last_failure.lower() for tok in ("404", "not found", "timeout", "timed out")):
+        # Preserve an earlier specific failure (HTTP 404, timeout, or captcha/slider from Tier 1)
+        # over yt-dlp's generic "Fresh cookies" hint.
+        lf_low = (last_failure or "").lower()
+        if last_failure and (
+            _has_http_404(last_failure)
+            or any(
+                tok in lf_low
+                for tok in ("not found", "timeout", "timed out", "captcha", "验证码", "滑块")
+            )
+        ):
             detail = last_failure
         else:
             detail = prefer_extract_failure("douyin", str(exc), last_failure)

@@ -11,7 +11,12 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from app.binaries import resolve_aria2c
-from app.sanitizer import build_safe_async_client, get_outbound_proxy, validate_public_url
+from app.sanitizer import (
+    build_safe_async_client,
+    is_socks_proxy,
+    subprocess_proxy_env,
+    validate_public_url,
+)
 from app.media_validation import MediaError, terminate_process
 
 # Only these headers may survive a restart or be given to tools that follow
@@ -83,9 +88,8 @@ async def aria2_prefetch_file(
     if not aria2_bin:
         return None
 
-    proxy = get_outbound_proxy()
-    if proxy and urlsplit(proxy).scheme.lower() not in ("http", "https"):
-        # aria2c does not natively support SOCKS5 proxies; let httpx/ffmpeg handle it instead.
+    if is_socks_proxy():
+        # aria2c does not natively support SOCKS5 proxies; let httpx/http_prefetch_file handle it instead.
         return None
 
     conns = max(1, min(connections, 16))
@@ -107,8 +111,6 @@ async def aria2_prefetch_file(
         "-o",
         filename,
     ]
-    if proxy:
-        cmd.append(f"--all-proxy={proxy}")
     for k, v in headers.items():
         if k.lower() == "host":
             continue
@@ -123,6 +125,7 @@ async def aria2_prefetch_file(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            env=subprocess_proxy_env(),
         )
         try:
             await asyncio.wait_for(proc.wait(), timeout=180.0)
@@ -138,6 +141,59 @@ async def aria2_prefetch_file(
     except Exception:
         return None
     return None
+
+
+async def http_prefetch_file(
+    url: str,
+    dst_path: str | Path,
+    headers: dict[str, str] | None = None,
+    timeout: float = 180.0,
+) -> str:
+    """Stream a remote HTTP(S) media resource to local disk via safe httpx (supports SOCKS5 & redirect SSRF checks)."""
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Unsupported prefetch URL: {url!r}")
+    validate_public_url(url)
+
+    req_headers = dict(headers or {})
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_name(dst.name + ".part")
+
+    client_timeout = httpx.Timeout(connect=15.0, read=timeout, write=30.0, pool=15.0)
+    try:
+        async with build_safe_async_client(
+            timeout=client_timeout,
+            event_hooks=scoped_headers(url, req_headers),
+        ) as client:
+            async with client.stream("GET", url, headers=req_headers) as resp:
+                check_expired(resp.status_code)
+                if resp.status_code >= 400:
+                    raise MediaError("network", f"上游返回 HTTP {resp.status_code}")
+                ct = (resp.headers.get("content-type") or "").lower()
+                if ct.startswith(("text/html", "application/xhtml+xml", "application/json")):
+                    raise MediaError("expired", "上游没有返回有效媒体，请检查权限或重新解析")
+                written = 0
+                with part.open("wb") as fp:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        if chunk:
+                            fp.write(chunk)
+                            written += len(chunk)
+        if written <= 0 or not part.is_file():
+            raise MediaError("network", "上游返回空媒体流，请稍后重试")
+        part.replace(dst)
+        return str(dst)
+    except MediaError:
+        part.unlink(missing_ok=True)
+        raise
+    except httpx.TimeoutException as exc:
+        part.unlink(missing_ok=True)
+        raise MediaError("network", "上游连接超时，请稍后重试") from exc
+    except httpx.HTTPError as exc:
+        part.unlink(missing_ok=True)
+        raise MediaError("network", "上游连接中断，请稍后重试") from exc
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
 async def concurrent_hls_prefetch_ts(

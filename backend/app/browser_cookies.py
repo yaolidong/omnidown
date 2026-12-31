@@ -79,6 +79,8 @@ def import_cookies_from_local_browser(
         domains = _PLATFORM_DOMAINS.get(plat, ())
         pairs: dict[str, str] = {}
         for ck in jar:
+            if callable(getattr(ck, "is_expired", None)) and ck.is_expired():
+                continue
             cdom = (ck.domain or "").lstrip(".").lower()
             if any(cdom == d or cdom.endswith(f".{d}") for d in domains):
                 if ck.name and ck.value:

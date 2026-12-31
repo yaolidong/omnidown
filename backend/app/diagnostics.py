@@ -1,5 +1,6 @@
 """Small opt-in diagnostics. No user URLs, credentials or host paths are returned."""
 import asyncio
+import importlib.util
 import ipaddress
 import os
 import re
@@ -8,23 +9,61 @@ import socket
 import subprocess
 from pathlib import Path
 
-from app.binaries import resolve_aria2c, resolve_ffmpeg, resolve_ffprobe
-from app.sanitizer import get_outbound_proxy, is_fake_ip_allowed
+from app.binaries import resolve_aria2c, resolve_deno, resolve_ffmpeg, resolve_ffprobe
+from app.sanitizer import _FAKE_IP_NET, get_outbound_proxy, is_fake_ip_allowed
 
 
 def _dns_status() -> str:
     try:
         answers = socket.getaddrinfo("www.youtube.com", 443, type=socket.SOCK_STREAM)
-        if any(not ipaddress.ip_address(row[4][0]).is_global for row in answers):
+        if not answers:
+            return "unavailable"
+        has_fake_ip = False
+        for row in answers:
+            ip = ipaddress.ip_address(row[4][0])
+            if isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
+                has_fake_ip = True
+            elif not ip.is_global:
+                return "reserved"
+        if has_fake_ip:
+            if is_fake_ip_allowed() or get_outbound_proxy():
+                return "fake_ip"
             return "reserved"
-        return "ok" if answers else "unavailable"
+        return "ok"
     except (ValueError, OSError):
         return "unavailable"
 
 
+def _probe_deno(deno_bin: str) -> bool:
+    try:
+        result = subprocess.run(
+            [deno_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def js_solver_available() -> bool:
+    """True when yt-dlp's EJS JavaScript solver package (yt_dlp_ejs) is installed."""
+    if importlib.util.find_spec("yt_dlp_ejs") is not None:
+        return True
+    try:
+        from yt_dlp import dependencies as ytdlp_deps
+
+        return getattr(ytdlp_deps, "yt_dlp_ejs", None) is not None
+    except Exception:
+        return False
+
+
 def js_runtime_available() -> bool:
-    """True when Deno is on PATH, or Node reports a major version of at least 22."""
-    if shutil.which("deno"):
+    """True when Deno executes cleanly (--version rc=0), or Node reports major version >= 22."""
+    deno = resolve_deno() or shutil.which("deno")
+    if deno and _probe_deno(deno):
         return True
     node = shutil.which("node")
     if not node:
@@ -38,6 +77,8 @@ def js_runtime_available() -> bool:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode != 0:
         return False
     match = re.search(r"(?:^|\n)\s*v(\d+)", result.stdout or "")
     return bool(match and int(match.group(1)) >= 22)
@@ -67,6 +108,7 @@ async def diagnostics() -> dict:
         "ffprobe_available": bool(resolve_ffprobe()),
         "aria2_available": bool(resolve_aria2c()),
         "js_runtime_available": runtime is True,
+        "js_solver_available": js_solver_available(),
         "proxy_configured": bool(get_outbound_proxy()),
         "fake_ip_allowed": is_fake_ip_allowed(),
     }

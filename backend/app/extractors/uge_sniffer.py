@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
-from app.cookies import get_cookie
+from app.cookies import build_playwright_cookies, get_cookie
 from app.models import ExtractedMedia, MediaVariant, UgeImportRequest
 from app.proxy import register_proxy_token, register_task_media
 from app.sanitizer import (
@@ -176,8 +176,6 @@ async def sniff_webpage_media(
     platform = detect_platform(url)
     cookie_str = get_cookie(platform, cookies)
     ua = _MOBILE_UA if mobile else _DESKTOP_UA
-    parsed_host = urlparse(url).hostname or "example.com"
-    cookie_domain = parsed_host
 
     captured: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
@@ -224,14 +222,7 @@ async def sniff_webpage_media(
                 has_touch=mobile,
             )
             if cookie_str:
-                ck_list = []
-                for pair in cookie_str.split(";"):
-                    if "=" in pair:
-                        k, v = pair.strip().split("=", 1)
-                        if k.strip():
-                            ck_list.append(
-                                {"name": k.strip(), "value": v.strip(), "domain": cookie_domain, "path": "/"}
-                            )
+                ck_list = build_playwright_cookies(cookie_str, platform, url)
                 if ck_list:
                     await context.add_cookies(ck_list)
 

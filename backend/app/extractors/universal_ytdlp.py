@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
+from app.binaries import resolve_deno
 from app.cookies import cookie_domains_for, get_cookie, write_netscape_cookie_tempfile
 from app.extractors.member_identity import member_id
 from app.models import ChapterItem, ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
@@ -351,6 +352,7 @@ def _build_variants_from_info(
 
 
 def _extract_sync(url: str, cookie_file: str | None) -> dict[str, Any]:
+    deno_bin = resolve_deno()
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -360,6 +362,10 @@ def _extract_sync(url: str, cookie_file: str | None) -> dict[str, Any]:
         "geo_bypass": True,
         "skip_download": True,
         "socket_timeout": 20,
+        "js_runtimes": {
+            "deno": {"path": deno_bin} if deno_bin else {},
+            "node": {},
+        },
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file

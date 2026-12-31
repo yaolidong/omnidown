@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Single-binary Deno satisfies yt-dlp's YouTube JS runtime requirement out of the box.
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+RUN deno --version
 
 WORKDIR /app
 

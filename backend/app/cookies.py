@@ -44,6 +44,39 @@ def cookie_domains_for(platform: PlatformType, url: str = "") -> tuple[str, ...]
     return (host or "example.com",)
 
 
+def build_playwright_cookies(
+    cookie_header: str,
+    platform: PlatformType,
+    url: str = "",
+) -> list[dict[str, str]]:
+    """Build Playwright context.add_cookies() entries scoped to canonical platform domains."""
+    cleaned = _clean_cookie_str(cookie_header)
+    if not cleaned:
+        return []
+    domains = cookie_domains_for(platform, url)
+    is_canonical = platform in _CANONICAL_COOKIE_DOMAINS
+    pw_domains: list[str] = []
+    for dom in domains:
+        clean_dom = _clean_cookie_str(str(dom)).replace(" ", "").lstrip(".")
+        if not clean_dom:
+            continue
+        pw_dom = f".{clean_dom}" if is_canonical else clean_dom
+        if pw_dom not in pw_domains:
+            pw_domains.append(pw_dom)
+    cookies_out: list[dict[str, str]] = []
+    for pair in cleaned.split(";"):
+        if "=" not in pair:
+            continue
+        k, v = pair.strip().split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k:
+            continue
+        for pw_dom in pw_domains:
+            cookies_out.append({"name": k, "value": v, "domain": pw_dom, "path": "/"})
+    return cookies_out
+
+
 def _cookie_file() -> Path:
     return get_data_dir() / "cookies.json"
 

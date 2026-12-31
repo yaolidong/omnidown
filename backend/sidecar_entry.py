@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sys
 import threading
 import time
@@ -22,23 +23,39 @@ import uvicorn
 from app.main import app
 
 
+def _configure_kernel32(kernel32) -> None:
+    """Declare explicit Win32 API signatures so 64-bit HANDLEs are never truncated."""
+    from ctypes import wintypes
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, wintypes.LPDWORD]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
         import ctypes
+        from ctypes import wintypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        _configure_kernel32(kernel32)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             return False
         try:
-            code = ctypes.c_ulong()
-            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return code.value == 259  # STILL_ACTIVE
+            code = wintypes.DWORD()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
             return False
         finally:
-            ctypes.windll.kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -48,17 +65,46 @@ def _is_pid_alive(pid: int) -> bool:
         return True
 
 
-def _start_parent_watchdog(parent_pid: int) -> None:
+def _graceful_shutdown(*, grace_seconds: float = 2.5) -> None:
+    """Send SIGTERM so uvicorn closes sockets & child processes before forcing exit."""
+    try:
+        sig = getattr(signal, "SIGTERM", None)
+        if sig is not None:
+            if os.name == "nt":
+                signal.raise_signal(sig)
+            else:
+                os.kill(os.getpid(), sig)
+    except OSError:
+        pass
+    time.sleep(grace_seconds)
+    os._exit(0)
+
+
+def _start_parent_watchdog(
+    parent_pid: int,
+    *,
+    poll_interval: float = 2.0,
+    grace_seconds: float = 2.5,
+) -> threading.Thread | None:
     if parent_pid <= 0:
-        return
+        return None
+    initial_ppid = os.getppid() if os.name != "nt" else 0
 
     def _watch() -> None:
         while True:
-            time.sleep(2.0)
-            if not _is_pid_alive(parent_pid):
-                os._exit(0)
+            time.sleep(poll_interval)
+            reparented = (
+                os.name != "nt"
+                and initial_ppid > 1
+                and os.getppid() != initial_ppid
+            )
+            if reparented or not _is_pid_alive(parent_pid):
+                _graceful_shutdown(grace_seconds=grace_seconds)
+                return
 
-    threading.Thread(target=_watch, name="omnidown-parent-watchdog", daemon=True).start()
+    thread = threading.Thread(target=_watch, name="omnidown-parent-watchdog", daemon=True)
+    thread.start()
+    return thread
 
 
 def main() -> None:
@@ -70,7 +116,8 @@ def main() -> None:
 
     # Local desktop sidecars commonly run behind Surge/Clash/Mihomo TUN Fake-IP (198.18.0.0/15).
     os.environ.setdefault("OMNIDOWN_ALLOW_FAKE_IP", "1")
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
+    if sys.platform.startswith("linux") and os.path.isdir("/opt/ms-playwright"):
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
     _start_parent_watchdog(args.parent_pid)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 

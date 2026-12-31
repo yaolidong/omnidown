@@ -1532,15 +1532,40 @@
       const probe = await apiFetch("/api/v1/system/diagnostics");
       if (probe.ok) {
         const diag = await probe.json();
-        const dns = {ok: "DNS 抽检正常", reserved: "域名解析到保留地址，请检查 DNS 或代理", unavailable: "DNS 抽检失败"};
-        el.textContent += " · " + [
-          dns[diag.dns] || "未检查 DNS",
-          diag.ffmpeg_available ? "FFmpeg 可用" : "缺少 FFmpeg，无法转码",
-          diag.ffprobe_available ? "FFprobe 可用" : "使用 FFmpeg 检查成片",
-          diag.aria2_available ? "aria2 可用" : "未安装 aria2",
-          diag.chromium_available ? "Chromium 已安装" : "缺少 Chromium，可使用浏览器扩展",
-          diag.js_runtime_available ? "脚本运行环境 · 可用" : "缺少脚本运行环境，YouTube 可能无法解析",
-        ].join(" · ");
+        const dnsMap = {
+          ok: { text: "DNS 抽检正常", cls: "diag-ok" },
+          fake_ip: { text: "Fake-IP 代理 DNS（已放行）", cls: "diag-ok" },
+          reserved: { text: "域名解析到保留地址，请检查 DNS 或代理", cls: "diag-warn" },
+          unavailable: { text: "DNS 抽检失败", cls: "diag-warn" },
+        };
+        const dnsInfo = dnsMap[diag.dns] || { text: "未检查 DNS", cls: "" };
+        const items = [
+          dnsInfo,
+          diag.proxy_configured ? { text: "出站代理已配置", cls: "diag-ok" } : null,
+          diag.fake_ip_allowed && diag.dns !== "fake_ip" ? { text: "Fake-IP 已允许", cls: "diag-ok" } : null,
+          diag.ffmpeg_available
+            ? { text: "FFmpeg 可用", cls: "diag-ok" }
+            : { text: "缺少 FFmpeg，无法转码", cls: "diag-warn" },
+          { text: diag.ffprobe_available ? "FFprobe 可用" : "使用 FFmpeg 检查成片", cls: "" },
+          { text: diag.aria2_available ? "aria2 可用" : "未安装 aria2", cls: "" },
+          { text: diag.chromium_available ? "Chromium 已安装" : "缺少 Chromium，可使用浏览器扩展", cls: "" },
+          diag.js_runtime_available
+            ? (diag.js_solver_available === false
+                ? { text: "脚本运行环境可用（缺少 yt-dlp-ejs 求解器）", cls: "diag-warn" }
+                : { text: "脚本运行环境 · 可用", cls: "diag-ok" })
+            : { text: "缺少脚本运行环境，YouTube 可能无法解析", cls: "diag-warn" },
+        ].filter(Boolean);
+        const baseText = `yt-dlp ${d.yt_dlp_version} · 去重记录 ${d.archive_count} 条 · 临时缓存 ${d.temp_cache_mb} MB`;
+        el.innerHTML =
+          escapeHtml(baseText) +
+          " · " +
+          items
+            .map((item) =>
+              item.cls
+                ? `<span class="${item.cls}">${escapeHtml(item.text)}</span>`
+                : escapeHtml(item.text)
+            )
+            .join(" · ");
       }
     } catch (_) {
       applyFallback();
