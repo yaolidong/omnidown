@@ -402,6 +402,7 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
 
     # Tier 1: Follow short-link & inspect iesdouyin share HTML
     profile_error: ValueError | None = None
+    last_failure = ""
     try:
         proxy = get_outbound_proxy()
         session_kw: dict[str, Any] = {"impersonate": "chrome"}
@@ -413,6 +414,8 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
             validate_public_url(resolved_url)
             if "/share/user/" in resolved_url or "/user/" in urlparse(resolved_url).path:
                 profile_error = ValueError("该链接为抖音用户主页链接，请复制单个视频或图文作品的分享链接。")
+            elif resp.status_code >= 400:
+                last_failure = f"HTTP {resp.status_code}"
             else:
                 aweme_id = aweme_id or extract_aweme_id(resolved_url)
 
@@ -420,16 +423,23 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
                 parsed = parse_douyin_router_data(resp.text, url, resolved_url)
                 if parsed and (parsed.variants or parsed.gallery):
                     return parsed
+                if "验证码" in resp.text or "captcha" in resp.text.lower():
+                    last_failure = "captcha 验证码"
 
                 if aweme_id:
                     for kind in ("video", "note"):
                         share_url = f"https://www.iesdouyin.com/share/{kind}/{aweme_id}/"
                         sresp = await session.get(share_url, headers=headers, allow_redirects=True, timeout=15)
+                        if sresp.status_code >= 400:
+                            last_failure = last_failure or f"HTTP {sresp.status_code}"
+                            continue
                         parsed = parse_douyin_router_data(sresp.text, url, share_url)
                         if parsed and (parsed.variants or parsed.gallery):
                             return parsed
-    except Exception:
-        pass
+                        if "验证码" in sresp.text or "captcha" in sresp.text.lower():
+                            last_failure = "captcha 验证码"
+    except Exception as exc:
+        last_failure = str(exc) or last_failure
 
     if profile_error is not None:
         raise profile_error
@@ -442,13 +452,23 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
         pw_media = await _tier2_playwright(target_for_pw, url, cookie)
         if pw_media and (pw_media.variants or pw_media.gallery):
             return pw_media
-    except Exception:
-        pass
+    except Exception as exc:
+        last_failure = last_failure or str(exc)
 
     # Tier 3: yt-dlp fallback
     try:
         return await extract_with_ytdlp(url, platform="douyin", cookies=cookies)
     except Exception as exc:
-        raise RuntimeError(
-            f"抖音链接解析失败（可能触发了网页风控，请在「Cookie 与风控设置」中添加抖音 Cookie 后重试）：{exc}"
-        ) from exc
+        from app.extract_errors import (
+            ClassifiedExtractError,
+            classify_extract_error,
+            prefer_extract_failure,
+        )
+
+        # Preserve an earlier specific failure (e.g. HTTP 404 or timeout from Tier 1) over yt-dlp's generic cookie hint.
+        if last_failure and any(tok in last_failure.lower() for tok in ("404", "not found", "timeout", "timed out")):
+            detail = last_failure
+        else:
+            detail = prefer_extract_failure("douyin", str(exc), last_failure)
+        error, _hint = classify_extract_error("douyin", detail, resolved_url)
+        raise ClassifiedExtractError(error, resolved_url) from exc

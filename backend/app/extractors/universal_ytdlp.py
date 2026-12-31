@@ -413,9 +413,8 @@ async def extract_with_ytdlp(
     except Exception as exc:
         from app.extract_errors import classify_extract_error
 
-        # Xiaohongshu and Kuaishou classify once, after they compare this raw
-        # failure with the earlier page failure.
-        if platform in ("xiaohongshu", "kuaishou"):
+        # Dedicated platform extractors classify once, after comparing raw failures.
+        if platform in ("douyin", "xiaohongshu", "kuaishou"):
             raise
         error, hint = classify_extract_error(platform, str(exc), url)
         if hint:

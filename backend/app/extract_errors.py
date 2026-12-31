@@ -10,6 +10,9 @@ _URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 _XHS_GONE = ("404", "not found", "未解析到", "页面没有笔记", "笔记不存在", "链接已失效")
 _XHS_LOGIN = ("登录", "login", "验证")
 _XHS_TOKEN = ("分享参数",)
+_DY_GONE = ("404", "not found", "不存在", "已删除", "失效")
+_DY_SLIDER = ("滑块", "captcha", "触发了验证", "验证码")
+_DY_LOGIN = ("登录", "login", "fresh cookies", "cookie")
 _KS_SLIDER = ("滑块", "captcha", "触发了验证")
 _KS_TIMEOUT = ("timeout", "timed out", "超时")
 _RUNTIME = ("javascript runtime", "js runtime", "脚本运行环境")
@@ -40,6 +43,11 @@ def _has_any(text: str, needles: tuple[str, ...]) -> bool:
 def _already_classified(text: str) -> bool:
     return text.startswith(
         (
+            "抖音作品",
+            "抖音触发",
+            "抖音需要",
+            "抖音解析超时",
+            "抖音解析失败",
             "小红书笔记",
             "小红书需要",
             "小红书链接缺少",
@@ -63,7 +71,18 @@ def _note_page_missing_token(resolved_url: str) -> bool:
     return any(marker in path for marker in _NOTE_PATHS)
 
 
-_SPECIFIC = ("小红书笔记", "小红书需要", "小红书链接缺少", "快手触发", "快手解析超时", "缺少脚本")
+_SPECIFIC = (
+    "抖音作品",
+    "抖音触发",
+    "抖音需要",
+    "抖音解析超时",
+    "小红书笔记",
+    "小红书需要",
+    "小红书链接缺少",
+    "快手触发",
+    "快手解析超时",
+    "缺少脚本",
+)
 
 
 def _is_specific(platform: str, message: str) -> bool:
@@ -89,6 +108,16 @@ def classify_extract_error(
     if _already_classified(text):
         # The body is already the user-facing sentence. Recover the matching hint
         # without wrapping the sentence a second time.
+        if text.startswith("抖音作品"):
+            return text, "请确认抖音作品链接仍可打开后重试。"
+        if text.startswith("抖音触发"):
+            return text, "请先在内置网页登录或通过浏览器扩展导入抖音凭证后重试。"
+        if text.startswith("抖音需要"):
+            return text, "请登录抖音账号或导入抖音凭证后再试。"
+        if text.startswith("抖音解析超时"):
+            return text, "请稍后重试。"
+        if text.startswith("抖音解析失败"):
+            return text, "请确认链接仍可打开后重试。"
         if text.startswith("小红书笔记"):
             return text, "请换一条仍能打开的笔记链接后重试。"
         if text.startswith("小红书需要"):
@@ -105,6 +134,31 @@ def classify_extract_error(
             return text, "请确认作品仍可打开后重试。"
         if text.startswith("缺少脚本"):
             return text, "请在服务端安装 Deno，或 Node 22 及以上。"
+    if platform == "douyin":
+        if _has_any(text, _DY_GONE):
+            return (
+                "抖音作品不存在或链接已失效",
+                "请确认抖音作品链接仍可打开后重试。",
+            )
+        if _has_any(text, _KS_TIMEOUT):
+            return (
+                "抖音解析超时",
+                "请稍后重试。",
+            )
+        if _has_any(text, _DY_SLIDER):
+            return (
+                "抖音触发了验证，暂时无法解析",
+                "请先在内置网页登录或通过浏览器扩展导入抖音凭证后重试。",
+            )
+        if _has_any(text, _DY_LOGIN):
+            return (
+                "抖音需要登录后才能解析",
+                "请登录抖音账号或导入抖音凭证后再试。",
+            )
+        return (
+            f"抖音解析失败：{text}" if text else "抖音解析失败",
+            "请确认链接仍可打开后重试。",
+        )
     if platform == "xiaohongshu":
         if _has_any(text, _XHS_GONE):
             return (

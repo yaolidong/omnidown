@@ -160,3 +160,64 @@ def test_redact_error_drops_query_tokens():
     assert "SECRET" not in text
     assert "xsec_token" not in text
     assert "xiaohongshu.com/explore/abc" in text
+
+
+def test_douyin_errors_distinguish_gone_timeout_verify_and_login():
+    err404, hint404 = classify_extract_error("douyin", "HTTP 404 not found")
+    assert "不存在" in err404 or "失效" in err404
+    assert "Cookie" not in hint404
+
+    err_to, hint_to = classify_extract_error("douyin", "ReadTimeout timed out")
+    assert "超时" in err_to
+    assert "滑块" not in err_to and "Cookie" not in hint_to
+
+    err_cap, _ = classify_extract_error("douyin", "captcha 滑块验证")
+    assert "验证" in err_cap
+
+    err_login, _ = classify_extract_error("douyin", "login required")
+    assert "登录" in err_login
+
+
+def test_douyin_tier1_404_not_overwritten_by_blanket_cookie_message(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.extractors import douyin
+
+    class _FakeSession:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            return SimpleNamespace(url=url, status_code=404, text="")
+
+    async def _no_pw(*a, **kw):
+        return None
+
+    async def _fail_yt(*a, **kw):
+        raise RuntimeError("Fresh cookies (not necessarily logged in) are needed")
+
+    monkeypatch.setattr(douyin, "validate_public_url", lambda u: u)
+    monkeypatch.setattr(douyin, "AsyncSession", _FakeSession)
+    monkeypatch.setattr(douyin, "_tier2_playwright", _no_pw)
+    monkeypatch.setattr(douyin, "extract_with_ytdlp", _fail_yt)
+
+    try:
+        asyncio.run(douyin.extract_douyin("https://www.douyin.com/video/1234567890123456789"))
+        assert False, "Expected extract_douyin to raise"
+    except Exception as exc:
+        assert "不存在" in str(exc) or "失效" in str(exc)
+        assert "Cookie" not in str(exc)
+
+
+def test_dockerfile_bundles_deno_js_runtime():
+    from pathlib import Path
+
+    dockerfile = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text(encoding="utf-8")
+    assert "denoland/deno:bin" in dockerfile
+    assert "/usr/local/bin/deno" in dockerfile
