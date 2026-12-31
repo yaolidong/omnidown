@@ -382,6 +382,15 @@ async def extract_with_ytdlp(
             cookie_file = write_netscape_cookie_tempfile(cookie_header, host)
 
         raw_info = await asyncio.to_thread(_extract_sync, url, cookie_file)
+    except Exception as exc:
+        from app.extract_errors import classify_extract_error
+
+        error, hint = classify_extract_error(platform, str(exc), url)
+        if hint:
+            from app.extract_errors import ClassifiedExtractError
+
+            raise ClassifiedExtractError(error, url) from exc
+        raise
     finally:
         if cookie_file and os.path.exists(cookie_file):
             try:

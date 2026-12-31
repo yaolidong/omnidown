@@ -200,18 +200,23 @@ async def clear_download_archive() -> dict[str, Any]:
     return {"ok": True, "deleted": deleted, "count": 0}
 
 
-def _platform_hint(platform: PlatformType, error_msg: str) -> str:
+def _platform_hint(platform: PlatformType, error_msg: str, resolved_url: str = "") -> str:
+    from app.extract_errors import classify_extract_error
+
     low = error_msg.lower()
     if "resolves to private/reserved" in low:
         return "域名解析到保留地址，请检查服务端 DNS 或代理环境。"
     if "private" in low or "localhost" in low or "scheme" in low:
         return "仅支持公开访问的 HTTP/HTTPS 媒体链接。"
+    _error, classified = classify_extract_error(platform, error_msg, resolved_url)
+    if classified:
+        return classified
     if platform == "douyin":
         return "支持 v.douyin.com 短链与口令；若遇风控，可点击「本机浏览器导入 Cookie」、安装浏览器扩展或点击「UGE 嗅探」。"
     if platform == "xiaohongshu":
-        return "请复制包含 xsec_token 的完整链接或 xhslink.com 短链；必要时导入浏览器 Cookie。"
+        return "请确认链接仍可打开后重试。"
     if platform == "kuaishou":
-        return "支持 v.kuaishou.com 短链与 short-video 链接；如遇滑块拦截，请同步快手 Cookie 或尝试 UGE 嗅探。"
+        return "请确认作品仍可打开后重试。"
     if platform == "weibo":
         return "支持 weibo.com / m.weibo.cn 视频与多图博文；如遇访客限制请导入微博登录 Cookie。"
     if platform == "twitter_x":
@@ -265,11 +270,12 @@ async def extract_links(req: ExtractRequest) -> BatchExtractResponse:
                 return _apply_h264_flag(media, req.force_h264), None
             except Exception as exc:
                 msg = str(exc)
+                resolved = getattr(exc, "resolved_url", "") or ""
                 return None, ExtractError(
                     url=url,
                     platform=platform,
                     error=msg,
-                    hint=_platform_hint(platform, msg),
+                    hint=_platform_hint(platform, msg, resolved),
                 )
 
     results = await asyncio.gather(*[_process_one(u) for u in urls])

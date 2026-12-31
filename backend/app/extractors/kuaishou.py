@@ -361,6 +361,7 @@ async def extract_kuaishou(url: str, cookies: dict[str, str] | None = None) -> E
     validate_public_url(url)
     cookie_str = get_cookie("kuaishou", cookies)
     resolved_url = url
+    last_failure = ""
 
     for ua in (_DESKTOP_UA, _MOBILE_UA):
         hdrs = {
@@ -379,13 +380,20 @@ async def extract_kuaishou(url: str, cookies: dict[str, str] | None = None) -> E
                     parsed = parse_kuaishou_page_data(resp.text, url, resolved_url)
                     if parsed:
                         return parsed
-        except Exception:
-            pass
+                    last_failure = "页面没有作品"
+                else:
+                    last_failure = f"HTTP {resp.status_code}"
+        except Exception as exc:
+            last_failure = str(exc) or last_failure
 
     # Fallback to yt-dlp
     try:
         return await extract_with_ytdlp(resolved_url, platform="kuaishou", cookies=cookies)
     except Exception as exc:
-        raise RuntimeError(
-            f"快手作品解析失败（如触发滑块验证码，请在设置中导入快手 Cookie 或点击 UGE 嗅探）：{exc}"
-        ) from exc
+        from app.extract_errors import classify_extract_error, prefer_extract_failure
+
+        detail = prefer_extract_failure("kuaishou", str(exc), last_failure)
+        error, _hint = classify_extract_error("kuaishou", detail, resolved_url)
+        from app.extract_errors import ClassifiedExtractError
+
+        raise ClassifiedExtractError(error, resolved_url) from exc

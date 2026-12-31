@@ -383,6 +383,7 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
         desktop_headers["Cookie"] = cookie
 
     resolved_url = url
+    last_failure = ""
     # Tier 1: Follow redirects while preserving xsec_token query params.
     # Try mobile headers first (avoids /login redirect on overseas rednote.com), then desktop.
     for headers in (mobile_headers, desktop_headers):
@@ -391,24 +392,32 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
                 resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
                 resolved_url = str(resp.url)
                 validate_public_url(resolved_url)
+                if resp.status_code >= 400:
+                    last_failure = f"HTTP {resp.status_code}"
+                    continue
                 parsed = parse_xhs_initial_state(resp.text, url, resolved_url)
                 if parsed and (parsed.variants or parsed.gallery):
                     return parsed
-        except Exception:
-            pass
+                last_failure = "页面没有笔记"
+        except Exception as exc:
+            last_failure = str(exc) or last_failure
 
     # Tier 2: Playwright hydration fallback
     try:
         pw_media = await _tier2_playwright(resolved_url, url, cookie)
         if pw_media and (pw_media.variants or pw_media.gallery):
             return pw_media
-    except Exception:
-        pass
+    except Exception as exc:
+        last_failure = str(exc) or last_failure
 
     # Tier 3: yt-dlp fallback
     try:
         return await extract_with_ytdlp(resolved_url, platform="xiaohongshu", cookies=cookies)
     except Exception as exc:
-        raise RuntimeError(
-            f"小红书链接解析失败（请确保链接包含完整的 xsec_token，或在设置中添加小红书 Cookie 后重试）：{exc}"
-        ) from exc
+        from app.extract_errors import classify_extract_error, prefer_extract_failure
+
+        detail = prefer_extract_failure("xiaohongshu", str(exc), last_failure)
+        error, _hint = classify_extract_error("xiaohongshu", detail, resolved_url)
+        from app.extract_errors import ClassifiedExtractError
+
+        raise ClassifiedExtractError(error, resolved_url) from exc
