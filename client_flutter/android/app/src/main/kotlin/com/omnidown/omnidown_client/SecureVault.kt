@@ -99,11 +99,11 @@ internal class SecureVault(private val context: Context) {
                 e.message?.contains("Unsupported vault") == true
             ) {
                 runCatching { file.delete() }
+                return null
             }
-            null
-        } catch (_: Exception) {
-            // Transient I/O or keystore daemon hiccup: preserve ciphertext file intact.
-            null
+            // Transient keystore/crypto failure: preserve ciphertext and propagate error so Dart
+            // refuses read-modify-write overwrite of other entries.
+            throw e
         }
     }
 

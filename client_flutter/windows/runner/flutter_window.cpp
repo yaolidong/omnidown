@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,10 @@ std::wstring Utf8ToWide(const std::string& utf8) {
 
 std::string ExtractUrlFromDroppedFile(const std::wstring& path_str) {
   std::filesystem::path p(path_str);
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(p, ec) || ec) {
+    return "";
+  }
   auto ext = p.extension().wstring();
   for (auto& ch : ext) {
     if (ch >= L'A' && ch <= L'Z') {
@@ -57,9 +62,15 @@ std::string ExtractUrlFromDroppedFile(const std::wstring& path_str) {
   if (ext == L".url" || ext == L".txt") {
     std::ifstream ifs(p, std::ios::binary);
     if (ifs) {
+      // Bounded read (8 KB) so huge single-line or binary files never stall the UI thread.
+      constexpr size_t kMaxDropReadBytes = 8192;
+      std::string raw(kMaxDropReadBytes, '\0');
+      ifs.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+      raw.resize(static_cast<size_t>(ifs.gcount()));
+      std::istringstream iss(raw);
       std::string line;
       std::string joined;
-      while (std::getline(ifs, line) && joined.size() < 4096) {
+      while (std::getline(iss, line) && joined.size() < 4096) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (ext == L".url") {
           if (line.rfind("URL=", 0) == 0 || line.rfind("url=", 0) == 0) {
@@ -70,7 +81,7 @@ std::string ExtractUrlFromDroppedFile(const std::wstring& path_str) {
           joined += line;
         }
       }
-      if (!joined.empty()) return joined;
+      if (!joined.empty()) return joined.substr(0, 4096);
     }
   }
   return "";
@@ -79,8 +90,9 @@ std::string ExtractUrlFromDroppedFile(const std::wstring& path_str) {
 std::string CollectUrlsFromHdrop(HDROP hdrop) {
   if (!hdrop) return "";
   UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+  if (count > 64) count = 64;
   std::string collected;
-  for (UINT i = 0; i < count; ++i) {
+  for (UINT i = 0; i < count && collected.size() < 16384; ++i) {
     UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
     if (len == 0) continue;
     std::wstring buf(len + 1, L'\0');
@@ -158,18 +170,20 @@ class UrlDropTarget final : public IDropTarget {
       return S_OK;
     }
     std::string dropped = ExtractString(data_obj, inet_url_w_fmt_);
+    bool had_hdrop = false;
     if (dropped.empty()) {
       FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
       STGMEDIUM stg{};
       if (SUCCEEDED(data_obj->GetData(&fmt, &stg))) {
         if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal != nullptr) {
+          had_hdrop = true;
           // DragQueryFileW expects the HGLOBAL handle itself cast to HDROP (not GlobalLock'd pointer).
           dropped = CollectUrlsFromHdrop(reinterpret_cast<HDROP>(stg.hGlobal));
         }
         ReleaseStgMedium(&stg);
       }
     }
-    if (dropped.empty()) {
+    if (dropped.empty() && !had_hdrop) {
       dropped = ExtractString(data_obj, CF_UNICODETEXT);
     }
     if (!dropped.empty()) {
@@ -289,25 +303,50 @@ std::filesystem::path GetVaultDir() {
   return base;
 }
 
-std::optional<std::string> DpapiRead(const std::string& key) {
-  if (!IsSafeVaultKey(key)) return std::nullopt;
+struct DpapiReadResult {
+  bool found = false;
+  bool error = false;
+  std::string value;
+};
+
+DpapiReadResult DpapiRead(const std::string& key) {
+  DpapiReadResult res;
+  if (!IsSafeVaultKey(key)) return res;
   auto path = GetVaultDir() / (key + ".bin");
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(path, ec);
+  if (ec) {
+    res.error = true;
+    return res;
+  }
+  if (!exists) return res;
   std::ifstream ifs(path, std::ios::binary);
-  if (!ifs) return std::nullopt;
+  if (!ifs) {
+    res.found = true;
+    res.error = true;
+    return res;
+  }
   std::vector<BYTE> cipher((std::istreambuf_iterator<char>(ifs)),
                            std::istreambuf_iterator<char>());
-  if (cipher.empty()) return std::nullopt;
+  if (cipher.empty()) {
+    res.found = true;
+    res.error = true;
+    return res;
+  }
   DATA_BLOB in_blob{static_cast<DWORD>(cipher.size()), cipher.data()};
   DATA_BLOB out_blob{0, nullptr};
   if (!CryptUnprotectData(&in_blob, nullptr, nullptr, nullptr, nullptr,
                           CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
-    return std::nullopt;
+    res.found = true;
+    res.error = true;
+    return res;
   }
-  std::string plain(reinterpret_cast<const char*>(out_blob.pbData),
-                    out_blob.cbData);
+  res.found = true;
+  res.value.assign(reinterpret_cast<const char*>(out_blob.pbData),
+                   out_blob.cbData);
   SecureZeroMemory(out_blob.pbData, out_blob.cbData);
   LocalFree(out_blob.pbData);
-  return plain;
+  return res;
 }
 
 bool DpapiWrite(const std::string& key, const std::string& value) {
@@ -552,9 +591,11 @@ bool FlutterWindow::OnCreate() {
           return "";
         };
         if (call.method_name() == "read") {
-          auto val = DpapiRead(get_str("key"));
-          if (val.has_value()) {
-            result->Success(flutter::EncodableValue(*val));
+          auto res = DpapiRead(get_str("key"));
+          if (res.error) {
+            result->Error("dpapi_read_failed", "DPAPI vault read failed");
+          } else if (res.found) {
+            result->Success(flutter::EncodableValue(res.value));
           } else {
             result->Success();
           }

@@ -1006,7 +1006,11 @@ async def _build_audio_file(
         validate_public_url(entry.audio_url_for_mux)
     if is_socks_proxy() and audio_source.startswith(("http://", "https://")):
         audio_source = await _maybe_prefetch_for_socks(
-            audio_source, entry.headers, tmp_dir, "socks_audio_src.bin", is_hls=entry.is_hls
+            audio_source,
+            entry.headers,
+            tmp_dir,
+            "socks_audio_src.bin",
+            is_hls=(False if entry.audio_url_for_mux else entry.is_hls),
         )
 
     out_path = os.path.join(tmp_dir, out_name)

@@ -707,7 +707,7 @@ Future<void> cleanupOrphanMuxTemps(Directory dir) async {
     if (!await dir.exists()) return;
     final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
     final muxTempRe = RegExp(
-      r'(\.mux_[va]_|.*\.mux_[0-9a-f]{32}\.mp4$|.*\.hls_[0-9a-f]{32}\.(?:ts|mp4)$|.*\.remux_[0-9a-f]{32}\.mp4$)',
+      r'^(?:\.mux_[va]_[0-9a-f]{32}\.(?:mp4|m4a)|.*\.mux_[0-9a-f]{32}\.mp4|.*\.hls_[0-9a-f]{32}\.(?:ts|mp4)|.*\.remux_[0-9a-f]{32}\.mp4)$',
     );
     await for (final entity in dir.list(recursive: true, followLinks: false)) {
       if (entity is! File) continue;
@@ -835,52 +835,65 @@ Future<String> _downloadAndRemuxHls(
     String targetUrl, {
     required bool expectPlaylist,
   }) async {
-    var uri = Uri.parse(service.resolveUrl(targetUrl));
-    final origin = uri.origin;
-    for (var hop = 0; hop < 6; hop++) {
-      token.check(0, false);
-      final req = http.Request('GET', uri)..followRedirects = false;
-      if (uri.origin == origin) {
-        for (final h in (extraHeaders ?? const <String, String>{}).entries) {
-          if (const {'referer', 'origin', 'user-agent', 'accept'}
-              .contains(h.key.toLowerCase())) {
-            req.headers[h.key] = h.value;
+    try {
+      var uri = Uri.parse(service.resolveUrl(targetUrl));
+      final origin = uri.origin;
+      for (var hop = 0; hop < 6; hop++) {
+        token.check(0, false);
+        final req = http.Request('GET', uri)..followRedirects = false;
+        if (uri.origin == origin) {
+          for (final h in (extraHeaders ?? const <String, String>{}).entries) {
+            if (const {'referer', 'origin', 'user-agent', 'accept'}
+                .contains(h.key.toLowerCase())) {
+              req.headers[h.key] = h.value;
+            }
           }
         }
-      }
-      final resp = await token._wait(
-        client.send(req).timeout(const Duration(seconds: 25)),
-      );
-      if (const {301, 302, 303, 307, 308}.contains(resp.statusCode) &&
-          resp.headers['location'] != null) {
-        await resp.stream.listen(null).cancel();
-        final next = uri.resolve(resp.headers['location']!);
-        if (uri.scheme == 'https' && next.scheme != 'https') {
-          throw const DownloadFailure('拒绝不安全的 HLS 重定向');
+        final resp = await token._wait(
+          client.send(req).timeout(const Duration(seconds: 25)),
+        );
+        if (const {301, 302, 303, 307, 308}.contains(resp.statusCode) &&
+            resp.headers['location'] != null) {
+          await resp.stream.listen(null).cancel();
+          final next = uri.resolve(resp.headers['location']!);
+          if (uri.scheme == 'https' && next.scheme != 'https') {
+            throw const DownloadFailure('拒绝不安全的 HLS 重定向');
+          }
+          uri = next;
+          continue;
         }
-        uri = next;
-        continue;
+        if (resp.statusCode != 200) {
+          unawaited(resp.stream.listen(null, onError: (Object _) {}).cancel());
+          throw DownloadFailure.response(resp.statusCode, resp.headers);
+        }
+        final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
+        if (ctype.startsWith('text/html') ||
+            ctype.startsWith('application/json') ||
+            ctype.startsWith('application/xhtml')) {
+          unawaited(resp.stream.listen(null, onError: (Object _) {}).cancel());
+          throw const DownloadFailure('HLS 分片返回了风控或登录页面，请检查登录状态或连接服务端');
+        }
+        final body = await token._wait(
+          resp.stream.toBytes().timeout(const Duration(seconds: 35)),
+        );
+        if (!expectPlaylist && body.isEmpty) {
+          throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
+        }
+        return (uri, body);
       }
-      if (resp.statusCode != 200) {
-        unawaited(resp.stream.listen(null, onError: (Object _) {}).cancel());
-        throw DownloadFailure.response(resp.statusCode, resp.headers);
-      }
-      final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
-      if (ctype.startsWith('text/html') ||
-          ctype.startsWith('application/json') ||
-          ctype.startsWith('application/xhtml')) {
-        unawaited(resp.stream.listen(null, onError: (Object _) {}).cancel());
-        throw const DownloadFailure('HLS 分片返回了风控或登录页面，请检查登录状态或连接服务端');
-      }
-      final body = await token._wait(
-        resp.stream.toBytes().timeout(const Duration(seconds: 35)),
-      );
-      if (!expectPlaylist && body.isEmpty) {
-        throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
-      }
-      return (uri, body);
+      throw const DownloadFailure('HLS 重定向次数过多');
+    } on DownloadPausedException {
+      rethrow;
+    } on DownloadCanceledException {
+      rethrow;
+    } on DownloadFailure {
+      rethrow;
+    } catch (error) {
+      // If pause/cancel closed the HTTP client mid-flight, prioritize the user stop state
+      // instead of misreporting ClientException as a network error.
+      token.check(0, false);
+      throw _safeFailure(error);
     }
-    throw const DownloadFailure('HLS 重定向次数过多');
   }
 
   Future<(Uri, List<int>)> fetchBytes(
@@ -988,7 +1001,18 @@ Future<String> _downloadAndRemuxHls(
   } on MissingPluginException {
     throw const DownloadFailure('当前平台暂不支持本机 HLS 封装，请连接服务端下载');
   } on PlatformException catch (e) {
+    token.check(0, false);
     throw DownloadFailure('本机 HLS 封装失败：${e.message ?? e.code}');
+  } on DownloadFailure {
+    rethrow;
+  } catch (error) {
+    if (token.isPaused || token.isCanceled) {
+      if (muxDispatched) {
+        unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
+      }
+      token.check(0, false);
+    }
+    throw _safeFailure(error);
   } finally {
     token.removeInterrupt(closeClientOnStop);
     client.close();

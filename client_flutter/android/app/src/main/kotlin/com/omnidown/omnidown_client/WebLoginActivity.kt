@@ -125,6 +125,7 @@ class WebLoginActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener {
+                if (committing) return@setOnClickListener
                 setResult(RESULT_CANCELED)
                 finish()
             }
@@ -391,6 +392,7 @@ class WebLoginActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (committing) return
         if (::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
         } else {

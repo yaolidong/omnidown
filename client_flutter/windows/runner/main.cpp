@@ -35,7 +35,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Initialize OLE (required for COM IDropTarget browser URL drag-and-drop and
   // IFileOpenDialog folder picker). Keep FlutterWindow inside an inner scope so
   // RevokeDragDrop/Release always run before OleUninitialize().
-  ::OleInitialize(nullptr);
+  const HRESULT ole_hr = ::OleInitialize(nullptr);
   int exit_code = EXIT_SUCCESS;
   {
     flutter::DartProject project(L"data");
@@ -63,7 +63,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
 
-  ::OleUninitialize();
+  if (SUCCEEDED(ole_hr)) {
+    ::OleUninitialize();
+  }
   if (single_mutex != nullptr) {
     ::CloseHandle(single_mutex);
   }

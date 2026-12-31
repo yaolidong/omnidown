@@ -411,4 +411,42 @@ void main() {
     token.addInterrupt(() => lateFired = true);
     expect(lateFired, isTrue);
   });
+
+  test('In-flight HLS pause/cancel throwing ClientException maps to paused/canceled instead of network error', () async {
+    final dir = await Directory.systemTemp.createTemp('omnidown-hls-inflight');
+    addTearDown(() => dir.delete(recursive: true));
+    final api = OmniDownApiService('', customSaveDir: dir.path);
+
+    final pauseToken = DownloadCancelToken();
+    await http.runWithClient(
+      () async {
+        await expectLater(
+          api.downloadToDevice(
+            relativeOrFullUrl: 'https://cdn.example/hls/play.m3u8',
+            isHls: true,
+            relativeTargetPath: 'inflight_pause.mp4',
+            transferKey: 'hls_inflight_1',
+            cancelToken: pauseToken,
+            onProgress: (_, _) {},
+          ),
+          throwsA(
+            isA<DownloadPausedException>()
+                .having((e) => e.resumable, 'resumable', isFalse),
+          ),
+        );
+      },
+      () => MockClient((req) async {
+        if (req.url.path == '/hls/play.m3u8') {
+          return http.Response(
+            '#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n',
+            200,
+            headers: {'content-type': 'application/vnd.apple.mpegurl'},
+          );
+        }
+        // Simulate pause racing with client.close() throwing ClientException mid-segment fetch.
+        pauseToken.pause();
+        throw http.ClientException('Connection closed while receiving data');
+      }),
+    );
+  });
 }

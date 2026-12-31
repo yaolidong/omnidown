@@ -78,6 +78,7 @@ def detect_platform(url: str) -> PlatformType:
 
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 _ALLOWED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home", ".arpa")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|\d+)$", re.IGNORECASE)
@@ -175,13 +176,17 @@ def _is_forbidden_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             return _is_forbidden_ip(str(ip.ipv4_mapped), allow_fake_ip=allow_fake_ip)
-        if ip.sixtofour is not None:
-            return _is_forbidden_ip(str(ip.sixtofour), allow_fake_ip=allow_fake_ip)
+        if ip.sixtofour is not None and _is_forbidden_ip(str(ip.sixtofour), allow_fake_ip=False):
+            return True
         if ip.teredo is not None:
             server_ip, client_ip = ip.teredo
-            if _is_forbidden_ip(str(server_ip), allow_fake_ip=allow_fake_ip) or _is_forbidden_ip(
-                str(client_ip), allow_fake_ip=allow_fake_ip
+            if _is_forbidden_ip(str(server_ip), allow_fake_ip=False) or _is_forbidden_ip(
+                str(client_ip), allow_fake_ip=False
             ):
+                return True
+        if ip in _NAT64_NET:
+            embedded_v4 = ipaddress.IPv4Address(ip.packed[-4:])
+            if _is_forbidden_ip(str(embedded_v4), allow_fake_ip=False):
                 return True
     if allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
         return False
@@ -355,13 +360,28 @@ async def safe_session_get(
 
     check_url = validator or validate_public_url
     current = url
+    prev_scheme = (urlparse(current).scheme or "").lower()
     base_headers = dict(headers or {})
     for _ in range(max_redirects + 1):
         check_url(current)
-        host = (urlparse(current).hostname or "").lower().rstrip(".")
+        parsed = urlparse(current)
+        scheme = (parsed.scheme or "").lower()
+        if prev_scheme == "https" and scheme != "https":
+            raise ValueError("HTTPS downgrade redirect is not permitted")
+        prev_scheme = scheme
+        host = (parsed.hostname or "").lower().rstrip(".")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("Invalid port in URL") from exc
         req_headers = dict(base_headers)
         if allowed_cookie_domains:
-            if not any(host == d or host.endswith(f".{d}") for d in allowed_cookie_domains):
+            cookie_allowed = (
+                scheme == "https"
+                and port in (None, 443)
+                and any(host == d or host.endswith(f".{d}") for d in allowed_cookie_domains)
+            )
+            if not cookie_allowed:
                 for k in list(req_headers.keys()):
                     if k.lower() == "cookie":
                         req_headers.pop(k, None)
@@ -379,6 +399,9 @@ async def safe_session_get(
         if status in (301, 302, 303, 307, 308) and loc:
             next_url = urljoin(current, str(loc).strip())
             check_url(next_url)
+            next_scheme = (urlparse(next_url).scheme or "").lower()
+            if prev_scheme == "https" and next_scheme != "https":
+                raise ValueError("HTTPS downgrade redirect is not permitted")
             current = next_url
             continue
         resp_url = str(getattr(resp, "url", "") or current)

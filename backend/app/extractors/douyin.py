@@ -358,10 +358,13 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
                     validate_public_url(req_url)
                     await route.continue_()
                 except ValueError as exc:
+                    frame = getattr(route.request, "frame", None)
+                    is_main_frame = frame is None or getattr(frame, "parent_frame", None) is None
                     is_nav = getattr(route.request, "is_navigation_request", None)
-                    if (callable(is_nav) and is_nav()) or getattr(
-                        route.request, "resource_type", None
-                    ) == "document":
+                    if is_main_frame and (
+                        (callable(is_nav) and is_nav())
+                        or getattr(route.request, "resource_type", None) == "document"
+                    ):
                         ssrf_blocked.append(str(exc))
                     await route.abort("blockedbyclient")
 

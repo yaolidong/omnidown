@@ -226,6 +226,8 @@ async def sniff_webpage_media(
                 if ck_list:
                     await context.add_cookies(ck_list)
 
+            ssrf_blocked: list[str] = []
+
             async def _ssrf_route_guard(route):
                 req_url = route.request.url
                 if req_url.startswith(("data:", "blob:", "about:")):
@@ -234,7 +236,15 @@ async def sniff_webpage_media(
                 try:
                     validate_public_url(req_url)
                     await route.continue_()
-                except ValueError:
+                except ValueError as exc:
+                    frame = getattr(route.request, "frame", None)
+                    is_main_frame = frame is None or getattr(frame, "parent_frame", None) is None
+                    is_nav = getattr(route.request, "is_navigation_request", None)
+                    if is_main_frame and (
+                        (callable(is_nav) and is_nav())
+                        or getattr(route.request, "resource_type", None) == "document"
+                    ):
+                        ssrf_blocked.append(str(exc))
                     await route.abort("blockedbyclient")
 
             await context.route("**/*", _ssrf_route_guard)
@@ -251,7 +261,14 @@ async def sniff_webpage_media(
                     pass
 
             page.on("response", _on_response)
-            await page.goto(url, wait_until="domcontentloaded", timeout=16000)
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=16000)
+            except Exception:
+                if ssrf_blocked:
+                    raise ValueError(ssrf_blocked[0])
+                raise
+            if ssrf_blocked:
+                raise ValueError(ssrf_blocked[0])
             final_url = page.url or url
             validate_public_url(final_url)
 

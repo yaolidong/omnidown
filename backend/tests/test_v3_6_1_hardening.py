@@ -1361,3 +1361,150 @@ def test_r2_nav_download_paths_and_socks5_complex_hls_refusal_and_secure_cookies
     monkeypatch.setenv("OMNIDOWN_HTTP_PROXY", "http://127.0.0.1:6152")
     universal_ytdlp._extract_sync("https://example.com/v", None)
     assert seen_opts[-1]["proxy"] == "http://127.0.0.1:6152"
+
+
+def test_r2_review_followups_socks5_hls_direct_audio_https_downgrade_subiframe_and_nat64(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_net_env(monkeypatch)
+
+    # 1. NAT64 private embedded IPv4 is blocked
+    with pytest.raises(ValueError):
+        sanitizer.validate_public_url("http://[64:ff9b::127.0.0.1]/secret")
+    with pytest.raises(ValueError):
+        sanitizer.validate_public_url("http://[64:ff9b::10.0.0.1]/secret")
+
+    # 2. safe_session_get strips Cookie on http:// and blocks https -> http downgrade
+    class _DowngradeSession:
+        def __init__(self):
+            self.seen_headers: list[dict] = []
+
+        async def get(self, url, **kw):
+            self.seen_headers.append(dict(kw.get("headers") or {}))
+            if url.startswith("http://"):
+                return SimpleNamespace(url=url, status_code=200, headers={}, text="ok")
+            return SimpleNamespace(
+                url=url,
+                status_code=302,
+                headers={"Location": "http://www.douyin.com/downgraded"},
+                text="",
+            )
+
+    sess = _DowngradeSession()
+    with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+        # Cleartext HTTP must NOT transmit Cookie even for matching canonical domain
+        asyncio.run(
+            sanitizer.safe_session_get(
+                sess,
+                "http://www.douyin.com/video/123",
+                headers={"Cookie": "sessionid=secret", "User-Agent": "UA"},
+                allowed_cookie_domains=("douyin.com",),
+            )
+        )
+        assert "Cookie" not in sess.seen_headers[0]
+        # HTTPS -> HTTP downgrade redirect must raise ValueError
+        with pytest.raises(ValueError, match="downgrade"):
+            asyncio.run(
+                sanitizer.safe_session_get(
+                    sess,
+                    "https://www.douyin.com/video/123",
+                    headers={"Cookie": "sessionid=secret"},
+                    allowed_cookie_domains=("douyin.com",),
+                )
+            )
+
+    # 3. SOCKS5 + is_hls=True + direct audio_url_for_mux succeeds on _build_audio_file
+    sample_mp4 = tmp_path / "src_audio.mp4"
+    _make_sample_mp4(sample_mp4, duration=1.0)
+    sample_bytes = sample_mp4.read_bytes()
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:1080")
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, content=sample_bytes, headers={"content-type": "audio/mp4"})
+    )
+    monkeypatch.setattr(
+        accelerator,
+        "build_safe_async_client",
+        lambda **kw: sanitizer.build_safe_async_client(transport=transport, **kw),
+    )
+    hls_with_direct_audio = proxy.ProxyEntry(
+        target_url="https://93.184.216.34/video/master.m3u8",
+        audio_url_for_mux="https://93.184.216.34/audio/track.m4a",
+        is_hls=True,
+        headers={},
+        filename="demo.mp4",
+        content_type="video/mp4",
+        duration_seconds=1.0,
+    )
+    out_dir = tmp_path / "aud_out"
+    out_dir.mkdir()
+    mp3_path = asyncio.run(proxy._build_audio_file(hls_with_direct_audio, str(out_dir), "out.mp3", audio_fmt="mp3"))
+    assert Path(mp3_path).is_file() and Path(mp3_path).stat().st_size > 0
+
+    # 4. Playwright sub-iframe SSRF is aborted without raising ValueError, while main-frame SSRF raises ValueError
+    _clear_net_env(monkeypatch)
+    for is_subframe in (True, False):
+        class _FakePage:
+            url = "https://www.iesdouyin.com/share/video/123/"
+
+            def on(self, event, fn):
+                pass
+
+            async def goto(self, u, **kw):
+                fake_frame = SimpleNamespace(parent_frame=object() if is_subframe else None)
+                route_req = SimpleNamespace(
+                    url="http://127.0.0.1:8080/internal",
+                    frame=fake_frame,
+                    is_navigation_request=lambda: True,
+                    resource_type="document",
+                )
+                class _R:
+                    request = route_req
+                    aborted = False
+                    async def continue_(self):
+                        pass
+                    async def abort(self, reason):
+                        self.aborted = True
+                r_obj = _R()
+                await captured_guard[0](r_obj)
+                assert r_obj.aborted is True
+
+            async def wait_for_timeout(self, ms):
+                pass
+
+            async def evaluate(self, expr):
+                return None
+
+        captured_guard: list = []
+
+        class _FakeContext:
+            async def add_cookies(self, cks):
+                pass
+            async def route(self, pattern, handler):
+                captured_guard.append(handler)
+            async def new_page(self):
+                return _FakePage()
+
+        class _FakeBrowser:
+            async def new_context(self, **kw):
+                return _FakeContext()
+            async def close(self):
+                pass
+
+        class _FakePW:
+            class chromium:
+                @staticmethod
+                async def launch(**kw):
+                    return _FakeBrowser()
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        monkeypatch.setitem(sys.modules, "playwright.async_api", SimpleNamespace(async_playwright=lambda: _FakePW()))
+        with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+            if is_subframe:
+                res = asyncio.run(douyin._tier2_playwright("https://www.iesdouyin.com/share/video/123/", "https://v.douyin.com/a/", None))
+                assert res is None  # Sub-iframe aborted cleanly without killing main extraction
+            else:
+                with pytest.raises(ValueError, match="Private or reserved IP"):
+                    asyncio.run(douyin._tier2_playwright("https://www.iesdouyin.com/share/video/123/", "https://v.douyin.com/a/", None))

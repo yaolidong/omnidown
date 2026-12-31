@@ -314,6 +314,8 @@ async def _scrape_cn_profile_links_playwright(
                 if cks:
                     await context.add_cookies(cks)
 
+            ssrf_blocked: list[str] = []
+
             async def _ssrf_route_guard(route):
                 req_url = route.request.url
                 if req_url.startswith(("data:", "blob:", "about:")):
@@ -322,12 +324,27 @@ async def _scrape_cn_profile_links_playwright(
                 try:
                     validate_public_url(req_url)
                     await route.continue_()
-                except ValueError:
+                except ValueError as exc:
+                    frame = getattr(route.request, "frame", None)
+                    is_main_frame = frame is None or getattr(frame, "parent_frame", None) is None
+                    is_nav = getattr(route.request, "is_navigation_request", None)
+                    if is_main_frame and (
+                        (callable(is_nav) and is_nav())
+                        or getattr(route.request, "resource_type", None) == "document"
+                    ):
+                        ssrf_blocked.append(str(exc))
                     await route.abort("blockedbyclient")
 
             await context.route("**/*", _ssrf_route_guard)
             page = await context.new_page()
-            await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            except Exception:
+                if ssrf_blocked:
+                    raise ValueError(ssrf_blocked[0])
+                raise
+            if ssrf_blocked:
+                raise ValueError(ssrf_blocked[0])
             await page.wait_for_timeout(3000)
             # Scroll once to trigger lazy grid rendering
             await page.evaluate("window.scrollBy(0, 900)")

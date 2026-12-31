@@ -63,19 +63,18 @@ internal object NativeMuxer {
         outputPath: String,
         opId: String? = null
     ) {
-        val videoFile = File(videoPath)
-        val audioFile = File(audioPath)
-        val outFile = File(outputPath)
-        require(videoFile.isFile && videoFile.length() > 0) { "视频轨文件缺失" }
-        require(audioFile.isFile && audioFile.length() > 0) { "音频轨文件缺失" }
-        outFile.parentFile?.mkdirs()
-
         val cancelFlag = registerOp(opId)
+        val outFile = File(outputPath)
         val videoExtractor = MediaExtractor()
         val audioExtractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var started = false
         try {
+            val videoFile = File(videoPath)
+            val audioFile = File(audioPath)
+            require(videoFile.isFile && videoFile.length() > 0) { "视频轨文件缺失" }
+            require(audioFile.isFile && audioFile.length() > 0) { "音频轨文件缺失" }
+            outFile.parentFile?.mkdirs()
             checkCancelled(cancelFlag)
             videoExtractor.setDataSource(videoFile.absolutePath)
             audioExtractor.setDataSource(audioFile.absolutePath)
@@ -183,16 +182,15 @@ internal object NativeMuxer {
     }
 
     fun remuxStreamToMp4(inputPath: String, outputPath: String, opId: String? = null) {
-        val inFile = File(inputPath)
-        val outFile = File(outputPath)
-        require(inFile.isFile && inFile.length() > 0) { "分片输入文件缺失" }
-        outFile.parentFile?.mkdirs()
-
         val cancelFlag = registerOp(opId)
+        val outFile = File(outputPath)
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var started = false
         try {
+            val inFile = File(inputPath)
+            require(inFile.isFile && inFile.length() > 0) { "分片输入文件缺失" }
+            outFile.parentFile?.mkdirs()
             checkCancelled(cancelFlag)
             extractor.setDataSource(inFile.absolutePath)
             muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -303,7 +301,8 @@ internal object NativeMuxer {
                 if (ti < 0) break
                 if (selectedTracks.contains(ti)) {
                     val st = probe.sampleTime
-                    if (st >= 0L) {
+                    // MediaExtractor returns -1L when no sample is available; preserve valid negative elst PTS.
+                    if (st != -1L) {
                         ptsList.add(st)
                         seenTracks.add(ti)
                     }

@@ -138,6 +138,7 @@ class OmniDownSidecarManager {
           if (identical(_process, proc)) {
             _process = null;
             _startedByUs = false;
+            _runningPort = null;
           }
         }));
 

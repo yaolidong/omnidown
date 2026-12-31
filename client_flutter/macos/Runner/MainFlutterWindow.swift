@@ -175,9 +175,12 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
   }
 
   private func readBoundedFileData(_ fileUrl: URL, maxBytes: Int) -> Data? {
+    guard (try? fileUrl.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+      return nil
+    }
     guard let handle = try? FileHandle(forReadingFrom: fileUrl) else { return nil }
     defer { try? handle.close() }
-    return handle.readData(ofLength: maxBytes)
+    return try? handle.read(upToCount: maxBytes)
   }
 
   private func extractUrlFromDroppedFile(_ fileUrl: URL) -> String? {

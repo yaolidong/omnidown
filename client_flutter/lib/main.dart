@@ -2320,8 +2320,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               (apiKeyDirty || explicitClearKey)) {
                             keySavedOk = await _vault.saveApiKeyForServer(newUrl, newKey);
                           }
-                          final cookiesSavedOk =
-                              await _vault.saveLocalCookies(updatedCookies);
+                          var cookiesSavedOk = true;
+                          if (clearAllLocalCookies || newlyPasted.isNotEmpty) {
+                            cookiesSavedOk =
+                                await _vault.saveLocalCookies(updatedCookies);
+                          }
                           if (clearAllLocalCookies) {
                             await _vault.clearAllNativeWebCookies();
                           }
