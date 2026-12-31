@@ -1,8 +1,16 @@
-# OmniDown v3.5.1
+# OmniDown v3.6.0
 
-**OmniDown v3.5.1** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
+**OmniDown v3.6.0** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
 
 ---
+
+## 3.6.0 跨端凭证、代理兼容与独立直连升级
+
+- **手机内置网页登录与系统加密凭证库**　Android 新增内置 WebView 站点登录（支持直接采集含 `HttpOnly` 的登录态，自动拦截跳外链 App 并支持桌面/手机 UA 切换），免手动复制 Cookie；服务端密钥（`API Key`）与本机 Cookie 统一改由系统安全存储加密持久化（Android Keystore AES-256-GCM / macOS Keychain / Windows DPAPI），重启应用不再丢失；Cookie 与浏览器一键导入完整覆盖 **X、抖音、小红书、哔哩哔哩、快手、微博、YouTube** 七大平台独立域名作用域。
+- **代理与 Fake-IP 环境兼容**　后端 SSRF 防护支持 `OMNIDOWN_HTTP_PROXY` 代理透传与 `OMNIDOWN_ALLOW_FAKE_IP=1` 放行本地 TUN Fake-IP（`198.18.0.0/15`），桌面端内置 Sidecar 默认兼容 Surge / Clash / Mihomo / sing-box 增强模式，同时保留私网与回环地址拦截；收紧本地 API CORS 并增加跨站 `Origin` 校验。
+- **macOS / Windows 桌面体验齐平**　修复 macOS 正式 DMG 沙盒阻断内置 Sidecar 与读取浏览器 Cookie 的问题，补充 `/opt/homebrew/bin` 与父进程退出看门狗；Windows 新增系统托盘菜单与 `.url`/`.txt` 文件拖入解析；macOS / Windows 均支持原生系统文件夹选择弹窗。
+- **下载成功率、报错精度与 Android 原生合流**　Docker 镜像内置单文件 `Deno` 满足 YouTube JS 运行时自检；同清晰度自动保留 H.264 / HEVC / AV1 多编码选项；修正 X `/video/N` 媒体位置索引；抖音、小红书、快手及手机直连保留真实失败原因，服务端 408 超时不再静默降级为离线直连，不支持断点续传的站点暂停时明确提示；Android 端新增零依赖原生 `MediaMuxer`，独立直连即可完成 **B 站高画质 DASH 音视频合流**与**快手未加密 HLS 转封装 MP4**。
+- **队列筛选与批量操作**　下载队列新增“失败 / 下载中 / 已暂停”筛选标签，并提供“重试失败 / 全部暂停 / 全部开始”一键批量操作。
 
 ## 3.5.1 稳定性修复
 

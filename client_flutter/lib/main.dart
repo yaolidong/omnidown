@@ -395,7 +395,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       setState(() {
         _healthOk = true;
         _healthStatus =
-            '服务端 v${info['version'] ?? '3.5.1'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
+            '服务端 v${info['version'] ?? '3.6.0'}${_sidecar.isRunning ? ' · 内置引擎' : ''}';
       });
     } catch (_) {
       if (!mounted) return;
@@ -1420,7 +1420,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             border: Border.all(color: p.hairline),
                           ),
                           child: Text(
-                            'v3.5.1',
+                            'v3.6.0',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
