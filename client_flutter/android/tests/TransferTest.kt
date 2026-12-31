@@ -2,6 +2,32 @@ package com.omnidown.omnidown_client
 
 import java.io.File
 import java.nio.file.Files
+import javax.crypto.KeyGenerator
+
+private fun vaultAndCookieTests() {
+    val gen = KeyGenerator.getInstance("AES").apply { init(256) }
+    val key = gen.generateKey()
+    val secret = """{"twitter_x":"auth_token=xyz; ct0=abc"}""".toByteArray(Charsets.UTF_8)
+    val blob1 = VaultCipher.encrypt(secret, key)
+    val blob2 = VaultCipher.encrypt(secret, key)
+    // Randomized IV guarantees distinct ciphertexts for identical plaintext.
+    check(!blob1.contentEquals(blob2)) { "GCM IV must be unique per encryption" }
+    check(VaultCipher.decrypt(blob1, key).contentEquals(secret))
+    check(VaultCipher.decrypt(blob2, key).contentEquals(secret))
+    // Flipping any ciphertext byte must fail GCM authentication.
+    val tampered = blob1.copyOf()
+    tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 0xFF).toByte()
+    fails { VaultCipher.decrypt(tampered, key) }
+    fails { VaultCipher.decrypt(byteArrayOf(1, 2, 3), key) }
+
+    val (merged, count) = CookieMerger.merge(listOf("a=1; b=old; bad", "b=new; c=3=4\r\n; d=5", null))
+    check(merged == "a=1; b=new; c=3=4; d=5") { "Unexpected merged cookies: $merged" }
+    check(count == 4)
+    check(CookieMerger.hostMatchesAllowed("api.x.com", listOf("https://x.com", "https://twitter.com")))
+    check(CookieMerger.hostMatchesAllowed("www.bilibili.com", listOf("https://www.bilibili.com")))
+    check(!CookieMerger.hostMatchesAllowed("evil-x.com", listOf("https://x.com")))
+    check(!CookieMerger.hostMatchesAllowed("accounts.google.com", listOf("https://www.youtube.com")))
+}
 
 private fun fails(block: () -> Unit) = check(runCatching(block).isFailure)
 
@@ -190,5 +216,6 @@ fun main() {
     } finally {
         dir.deleteRecursively()
     }
-    println("Transfer and export tests passed")
+    vaultAndCookieTests()
+    println("Transfer, vault, and export tests passed")
 }

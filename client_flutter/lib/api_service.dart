@@ -314,6 +314,20 @@ class OmniDownApiService {
   Future<Map<String, dynamic>> fetchCookieStatus() =>
       _api('settings/cookies', seconds: 6);
 
+  Future<Map<String, dynamic>> saveServerCookie(
+    String platform,
+    String cookie,
+  ) =>
+      _api(
+        'settings/cookies',
+        method: 'POST',
+        seconds: 10,
+        body: {'platform': platform, 'cookie': cookie},
+      );
+
+  Future<Map<String, dynamic>> deleteServerCookie(String platform) =>
+      _api('settings/cookies/$platform', method: 'DELETE', seconds: 10);
+
   Future<void> saveCookie(String platform, String cookie) async {
     if (cookie.isEmpty) {
       localCookies.remove(platform);

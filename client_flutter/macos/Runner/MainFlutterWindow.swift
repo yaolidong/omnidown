@@ -1,9 +1,12 @@
 import Cocoa
 import FlutterMacOS
+import Security
 
 class MainFlutterWindow: NSWindow, NSDraggingDestination {
   private var desktopChannel: FlutterMethodChannel?
+  private var vaultChannel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
+  private let keychainService = "com.omnidown.omnidownClient.vault"
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -38,6 +41,45 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
         frame.size = targetSize
         self.setFrame(frame, display: true, animate: true)
         result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    // OS Keychain-backed encrypted credential vault (no plaintext SharedPreferences).
+    let vault = FlutterMethodChannel(
+      name: "com.omnidown.app/vault",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    self.vaultChannel = vault
+    vault.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      let args = call.arguments as? [String: Any]
+      switch call.method {
+      case "read":
+        guard let key = args?["key"] as? String, !key.isEmpty else {
+          result(nil)
+          return
+        }
+        result(self.keychainRead(account: key))
+      case "write":
+        guard let key = args?["key"] as? String, !key.isEmpty,
+              let value = args?["value"] as? String else {
+          result(false)
+          return
+        }
+        result(self.keychainWrite(account: key, value: value))
+      case "delete":
+        guard let key = args?["key"] as? String, !key.isEmpty else {
+          result(false)
+          return
+        }
+        result(self.keychainDelete(account: key))
+      case "deleteAll":
+        result(self.keychainDeleteAll())
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -110,5 +152,59 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
       return true
     }
     return false
+  }
+
+  private func keychainRead(account: String) -> String? {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+      kSecAttrAccount as String: account,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    guard status == errSecSuccess, let data = item as? Data else {
+      return nil
+    }
+    return String(data: data, encoding: .utf8)
+  }
+
+  private func keychainWrite(account: String, value: String) -> Bool {
+    guard let data = value.data(using: .utf8) else { return false }
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+      kSecAttrAccount as String: account,
+    ]
+    let attrs: [String: Any] = [kSecValueData as String: data]
+    let updated = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+    if updated == errSecSuccess { return true }
+    if updated == errSecItemNotFound {
+      var insert = query
+      insert[kSecValueData as String] = data
+      insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+      return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
+    }
+    return false
+  }
+
+  private func keychainDelete(account: String) -> Bool {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+      kSecAttrAccount as String: account,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
+  }
+
+  private func keychainDeleteAll() -> Bool {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
   }
 }

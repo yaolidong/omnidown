@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_service.dart';
+import 'credential_vault.dart';
 import 'models.dart';
 import 'sidecar_manager.dart';
 import 'ui_theme.dart';
@@ -101,6 +102,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final TextEditingController _inputCtrl = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
   final OmniDownSidecarManager _sidecar = OmniDownSidecarManager();
+  final CredentialVault _vault = const CredentialVault();
   late OmniDownApiService _api;
 
   final List<_QueueEntry> _queue = [];
@@ -212,11 +214,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       } catch (_) {}
     }
 
+    final effectiveUrl = (savedUrl != null)
+        ? savedUrl.trim()
+        : OmniDownApiService.defaultBaseUrl();
+
     if (mounted) {
       setState(() {
-        final effectiveUrl = (savedUrl != null)
-            ? savedUrl.trim()
-            : OmniDownApiService.defaultBaseUrl();
         _api = OmniDownApiService(
           effectiveUrl,
           customSaveDir: savedDir,
@@ -246,6 +249,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await prefs.setBool(_prefH264Key, false);
     }
     if (loadedItems.isNotEmpty) await _persistHistory();
+    if (!mounted) return;
+    final savedApiKey = await _vault.loadApiKeyForServer(_api.baseUrl);
+    final savedLocalCookies = await _vault.loadLocalCookies();
+    if (mounted &&
+        ((savedApiKey != null && savedApiKey.isNotEmpty) ||
+            savedLocalCookies.isNotEmpty)) {
+      setState(() {
+        if (savedApiKey != null && savedApiKey.isNotEmpty) {
+          _api.apiKey = savedApiKey;
+        }
+        if (savedLocalCookies.isNotEmpty) {
+          _api.localCookies = savedLocalCookies;
+        }
+      });
+    }
     if (!mounted) return;
     _setupAndroidShareChannel();
     if (_isAndroid && !Platform.environment.containsKey('FLUTTER_TEST')) {
@@ -1167,6 +1185,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         info['js_runtime_available'] == true
             ? '脚本运行环境 · 可用'
             : '缺少脚本运行环境，YouTube 可能无法解析',
+        if (info['proxy_configured'] == true) '出站代理 · 已配置',
+        if (info['fake_ip_allowed'] == true) 'Fake-IP 兼容 · 已开启',
       ].join('\n');
     } catch (_) {
       text = '无法连接诊断接口，请检查已保存的服务地址、密钥和服务端版本。';
@@ -1187,18 +1207,49 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openSettingsDialog() async {
+  Future<bool> _performNativeWebLogin(
+    AuthPlatformSpec spec, {
+    String? retryUrl,
+    _QueueEntry? errorEntry,
+  }) async {
+    try {
+      final res = await _vault.openNativeWebLogin(spec);
+      if (res == null || res.cookie.isEmpty) return false;
+      final updated = Map<String, String>.from(_api.localCookies)
+        ..[spec.id] = res.cookie;
+      await _vault.saveLocalCookies(updated);
+      if (mounted) {
+        setState(() {
+          _api.localCookies = updated;
+        });
+      }
+      _showSnack('已登录 ${spec.label}（${res.count} 项凭证，已加密保存）');
+      if (retryUrl != null && mounted) {
+        if (errorEntry != null) {
+          setState(() => _queue.remove(errorEntry));
+        }
+        await _runExtract(retryUrl);
+      }
+      return true;
+    } catch (e) {
+      _showSnack('登录失败：$e', isError: true);
+      return false;
+    }
+  }
+
+  Future<void> _openSettingsDialog({bool expandAuth = false}) async {
     final p = OmniPalette.of(widget.isDark);
     final serverCtrl = TextEditingController(text: _api.baseUrl);
     final apiKeyCtrl = TextEditingController(text: _api.apiKey ?? '');
     final saveDirCtrl = TextEditingController(text: _api.customSaveDir ?? '');
     final tplCtrl = TextEditingController(text: _namingTemplate);
-    final douyinCookieCtrl = TextEditingController();
-    final xhsCookieCtrl = TextEditingController();
-    final ksCookieCtrl = TextEditingController();
-    final wbCookieCtrl = TextEditingController();
-    final biliCookieCtrl = TextEditingController();
-    var clearCookies = false;
+    final manualCookieCtrls = <String, TextEditingController>{
+      for (final spec in CredentialVault.platforms)
+        spec.id: TextEditingController(),
+    };
+    var clearAllLocalCookies = false;
+    var showManualPaste = false;
+    var syncManualToServer = false;
     serverCtrl.addListener(() {
       if (serverCtrl.text.trim() != _api.baseUrl && apiKeyCtrl.text == _api.apiKey) {
         apiKeyCtrl.clear();
@@ -1207,22 +1258,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     var orgPlatform = _organizeByPlatform;
     var conc = _maxConcurrency;
     var updatingKernel = false;
-    var showCookies = false;
+    var showCookies = expandAuth;
 
     Map<String, dynamic> cookieStatus = {};
     List<dynamic> localBrowsers = [];
-    try {
-      final res = await _api.fetchCookieStatus();
-      cookieStatus = (res['cookies'] as Map<String, dynamic>? ?? {});
-      localBrowsers = (res['local_browsers'] as List<dynamic>? ?? []);
-    } catch (_) {}
+    if (!_api.isStandaloneMode) {
+      try {
+        final res = await _api.fetchCookieStatus();
+        cookieStatus = (res['cookies'] as Map<String, dynamic>? ?? {});
+        localBrowsers = (res['local_browsers'] as List<dynamic>? ?? []);
+      } catch (_) {}
+    }
 
     int configuredCookieCount() {
-      const keys = ['douyin', 'xiaohongshu', 'kuaishou', 'weibo', 'universal'];
       var n = 0;
-      for (final k in keys) {
-        if (cookieStatus[k]?['configured'] == true ||
-            (_api.localCookies[k]?.isNotEmpty ?? false)) {
+      for (final spec in CredentialVault.platforms) {
+        if (cookieStatus[spec.id]?['configured'] == true ||
+            (_api.localCookies[spec.id]?.isNotEmpty ?? false)) {
           n++;
         }
       }
@@ -1445,7 +1497,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     if (!_api.isStandaloneMode)
                       TextButton.icon(onPressed:()=>_showDiagnostics(ctx),
                         icon:const Icon(Icons.monitor_heart_outlined),label:const Text('检查网络和服务端组件')),
-                    // Group 3: Collapsible Platform Cookies Drawer
+                    // Group 3: Collapsible Account Login & Platform Credentials
                     Container(
                       decoration: BoxDecoration(
                         color: p.elevated.withValues(alpha: p.isDark ? 0.35 : 0.42),
@@ -1464,12 +1516,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   horizontal: 14, vertical: 13),
                               child: Row(
                                 children: [
-                                  Icon(Icons.key_rounded,
+                                  Icon(Icons.verified_user_outlined,
                                       size: 16, color: p.accent),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      '站点 Cookie（仅本次直连）',
+                                      '账号登录与站点凭证',
                                       style: TextStyle(
                                         fontSize: 13,
                                         fontWeight: FontWeight.w600,
@@ -1487,7 +1539,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         borderRadius: BorderRadius.circular(99),
                                       ),
                                       child: Text(
-                                        '已配 $cookieCount 项',
+                                        '已登录 $cookieCount 项',
                                         style: TextStyle(
                                           fontSize: 10.5,
                                           fontWeight: FontWeight.w600,
@@ -1513,14 +1565,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  const Text('手动填写的 Cookie 仅在本次运行时用于对应站点的本机解析，不会上传到服务端。'),
-                                  if (_api.localCookies.isNotEmpty)
-                                    TextButton(onPressed:()=>setSheetState(()=>clearCookies = !clearCookies),
-                                      child:Text(clearCookies ? '保存后清除本机会话 · 撤销' : '清除本机会话 Cookie')),
+                                  Text(
+                                    CredentialVault.supportsNativeWebLogin
+                                        ? '公开视频无需登录；遇年龄限制或风控时点「网页登录」即可自动提取并加密保存，不会自动上传到服务端。'
+                                        : '凭证通过系统安全存储加密保存；桌面端可直接从本机浏览器一键导入到服务端。',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: p.textSecondary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
                                   if (_isDesktop &&
                                       localBrowsers.isNotEmpty) ...[
                                     Text(
-                                      '从服务所在电脑的浏览器导入到服务端（会保存）',
+                                      '从本机浏览器一键导入到服务端（含 X / B 站 / YouTube）',
                                       style: TextStyle(
                                           fontSize: 11.5,
                                           color: p.textSecondary),
@@ -1545,8 +1603,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               final r = await _api
                                                   .importLocalBrowserCookies(
                                                       bid);
+                                              if (r['cookies'] is Map) {
+                                                setSheetState(() {
+                                                  cookieStatus =
+                                                      Map<String, dynamic>.from(
+                                                          r['cookies'] as Map);
+                                                });
+                                              }
                                               _showSnack(
-                                                  '已从 $lbl 同步 ${r['total_platforms_imported']} 个平台 Cookie');
+                                                  '已从 $lbl 同步 ${r['total_platforms_imported']} 个平台凭证');
                                             } catch (e) {
                                               _showSnack('$e', isError: true);
                                             }
@@ -1556,80 +1621,249 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     ),
                                     const SizedBox(height: 10),
                                   ],
-                                  OmniInsetField(
-                                    palette: p,
-                                    controller: douyinCookieCtrl,
-                                    obscureText: true,
-                                    label: '抖音 Cookie',
-                                    hint: (cookieStatus['douyin']
-                                                    ?['configured'] ==
-                                                true ||
-                                            (_api.localCookies['douyin']
-                                                    ?.isNotEmpty ??
-                                                false))
-                                        ? '已配置（留空保持不变）'
-                                        : '粘贴 Cookie 字符串',
+                                  for (final spec in CredentialVault.platforms) ...[
+                                    Builder(builder: (context) {
+                                      final hasLocal =
+                                          (_api.localCookies[spec.id]?.isNotEmpty ??
+                                              false);
+                                      final hasServer =
+                                          cookieStatus[spec.id]?['configured'] ==
+                                              true;
+                                      final statusLabel = hasLocal && hasServer
+                                          ? '本机+服务端'
+                                          : hasLocal
+                                              ? '本机已登录'
+                                              : hasServer
+                                                  ? '服务端已配'
+                                                  : '未登录';
+                                      return Container(
+                                        margin: const EdgeInsets.only(bottom: 7),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 10, vertical: 8),
+                                        decoration: BoxDecoration(
+                                          color: p.surface,
+                                          borderRadius:
+                                              BorderRadius.circular(11),
+                                          border: Border.all(color: p.hairline),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    spec.label,
+                                                    style: TextStyle(
+                                                      fontSize: 13,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: p.textPrimary,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 1),
+                                                  Text(
+                                                    '${spec.domainHint} · $statusLabel',
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color: (hasLocal ||
+                                                              hasServer)
+                                                          ? p.emerald
+                                                          : p.textMuted,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            if (CredentialVault
+                                                .supportsNativeWebLogin) ...[
+                                              OmniMicroPillButton(
+                                                palette: p,
+                                                icon: Icons.login_rounded,
+                                                label: hasLocal ? '重登' : '网页登录',
+                                                onTap: () async {
+                                                  final ok =
+                                                      await _performNativeWebLogin(
+                                                          spec);
+                                                  if (ok) {
+                                                    setSheetState(() {});
+                                                  }
+                                                },
+                                              ),
+                                              const SizedBox(width: 4),
+                                            ],
+                                            if (!_api.isStandaloneMode &&
+                                                hasLocal) ...[
+                                              OmniMicroPillButton(
+                                                palette: p,
+                                                icon: Icons
+                                                    .cloud_upload_outlined,
+                                                label: '同步服务端',
+                                                onTap: () async {
+                                                  final ck =
+                                                      _api.localCookies[spec.id];
+                                                  if (ck == null ||
+                                                      ck.isEmpty) {
+                                                    return;
+                                                  }
+                                                  try {
+                                                    final res = await _api
+                                                        .saveServerCookie(
+                                                            spec.id, ck);
+                                                    if (res['cookies'] is Map) {
+                                                      setSheetState(() {
+                                                        cookieStatus =
+                                                            Map<String,
+                                                                    dynamic>.from(
+                                                                res['cookies']
+                                                                    as Map);
+                                                      });
+                                                    }
+                                                    _showSnack(
+                                                        '已将 ${spec.label} 凭证同步到服务端');
+                                                  } catch (e) {
+                                                    _showSnack('同步失败：$e',
+                                                        isError: true);
+                                                  }
+                                                },
+                                              ),
+                                              const SizedBox(width: 4),
+                                            ],
+                                            if (hasLocal || hasServer)
+                                              InkWell(
+                                                borderRadius:
+                                                    BorderRadius.circular(8),
+                                                onTap: () async {
+                                                  if (hasLocal) {
+                                                    final updated =
+                                                        Map<String, String>.from(
+                                                            _api.localCookies)
+                                                          ..remove(spec.id);
+                                                    await _vault
+                                                        .saveLocalCookies(
+                                                            updated);
+                                                    await _vault
+                                                        .clearNativeWebCookies(
+                                                            spec);
+                                                    if (mounted) {
+                                                      setState(() {
+                                                        _api.localCookies =
+                                                            updated;
+                                                      });
+                                                    }
+                                                  }
+                                                  if (hasServer &&
+                                                      !_api.isStandaloneMode) {
+                                                    try {
+                                                      final res = await _api
+                                                          .deleteServerCookie(
+                                                              spec.id);
+                                                      if (res['cookies']
+                                                          is Map) {
+                                                        cookieStatus =
+                                                            Map<String,
+                                                                    dynamic>.from(
+                                                                res['cookies']
+                                                                    as Map);
+                                                      }
+                                                    } catch (_) {}
+                                                  }
+                                                  setSheetState(() {});
+                                                  _showSnack(
+                                                      '已清除 ${spec.label} 凭证');
+                                                },
+                                                child: Padding(
+                                                  padding:
+                                                      const EdgeInsets.all(6),
+                                                  child: Icon(
+                                                    Icons.delete_outline_rounded,
+                                                    size: 17,
+                                                    color: p.textMuted,
+                                                  ),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      );
+                                    }),
+                                  ],
+                                  if (_api.localCookies.isNotEmpty)
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: TextButton(
+                                        onPressed: () => setSheetState(() =>
+                                            clearAllLocalCookies =
+                                                !clearAllLocalCookies),
+                                        child: Text(clearAllLocalCookies
+                                            ? '保存后清除全部本机凭证 · 撤销'
+                                            : '清除全部本机凭证'),
+                                      ),
+                                    ),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: () => setSheetState(() =>
+                                        showManualPaste = !showManualPaste),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          vertical: 6),
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            showManualPaste
+                                                ? Icons
+                                                    .keyboard_arrow_up_rounded
+                                                : Icons
+                                                    .keyboard_arrow_down_rounded,
+                                            size: 17,
+                                            color: p.textMuted,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            '高级：手动粘贴 Cookie（可选）',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: p.textSecondary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                                   ),
-                                  const SizedBox(height: 8),
-                                  OmniInsetField(
-                                    palette: p,
-                                    controller: xhsCookieCtrl,
-                                    obscureText: true,
-                                    label: '小红书 Cookie',
-                                    hint: (cookieStatus['xiaohongshu']
-                                                    ?['configured'] ==
-                                                true ||
-                                            (_api.localCookies['xiaohongshu']
-                                                    ?.isNotEmpty ??
-                                                false))
-                                        ? '已配置（留空保持不变）'
-                                        : '粘贴 Cookie 字符串',
-                                  ),
-                                  const SizedBox(height: 8),
-                                  OmniInsetField(
-                                    palette: p,
-                                    controller: ksCookieCtrl,
-                                    obscureText: true,
-                                    label: '快手 Cookie',
-                                    hint: (cookieStatus['kuaishou']
-                                                    ?['configured'] ==
-                                                true ||
-                                            (_api.localCookies['kuaishou']
-                                                    ?.isNotEmpty ??
-                                                false))
-                                        ? '已配置（留空保持不变）'
-                                        : '粘贴 Cookie 字符串',
-                                  ),
-                                  const SizedBox(height: 8),
-                                  OmniInsetField(
-                                    palette: p,
-                                    controller: wbCookieCtrl,
-                                    obscureText: true,
-                                    label: '微博 Cookie',
-                                    hint: (cookieStatus['weibo']
-                                                    ?['configured'] ==
-                                                true ||
-                                            (_api.localCookies['weibo']
-                                                    ?.isNotEmpty ??
-                                                false))
-                                        ? '已配置（留空保持不变）'
-                                        : '粘贴 Cookie 字符串',
-                                  ),
-                                  const SizedBox(height: 8),
-                                  OmniInsetField(
-                                    palette: p,
-                                    controller: biliCookieCtrl,
-                                    obscureText: true,
-                                    label: '哔哩哔哩 Cookie',
-                                    hint: (cookieStatus['universal']
-                                                    ?['configured'] ==
-                                                true ||
-                                            (_api.localCookies['universal']
-                                                    ?.isNotEmpty ??
-                                                false))
-                                        ? '已配置（留空保持不变）'
-                                        : '粘贴 Cookie 字符串',
-                                  ),
+                                  if (showManualPaste) ...[
+                                    if (!_api.isStandaloneMode)
+                                      SwitchListTile.adaptive(
+                                        contentPadding: EdgeInsets.zero,
+                                        dense: true,
+                                        value: syncManualToServer,
+                                        onChanged: (v) => setSheetState(
+                                            () => syncManualToServer = v),
+                                        title: Text(
+                                          '保存时同步写入当前服务端',
+                                          style: TextStyle(
+                                              fontSize: 12,
+                                              color: p.textPrimary),
+                                        ),
+                                      ),
+                                    for (final spec
+                                        in CredentialVault.platforms) ...[
+                                      const SizedBox(height: 6),
+                                      OmniInsetField(
+                                        palette: p,
+                                        controller: manualCookieCtrls[spec.id]!,
+                                        obscureText: true,
+                                        label: '${spec.label} Cookie',
+                                        hint: (cookieStatus[spec.id]
+                                                        ?['configured'] ==
+                                                    true ||
+                                                (_api.localCookies[spec.id]
+                                                        ?.isNotEmpty ??
+                                                    false))
+                                            ? '已配置（留空保持不变）'
+                                            : '粘贴 ${spec.domainHint} Cookie 字符串',
+                                      ),
+                                    ],
+                                  ],
                                 ],
                               ),
                             ),
@@ -1664,20 +1898,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _showSnack('请先完成或取消待处理任务，再更改保存目录',isError:true);
                             return;
                           }
-                          final updatedCookies = clearCookies ? <String, String>{} :
-                              Map<String, String>.from(_api.localCookies);
-                          final pairs = <String, String>{
-                            'douyin': douyinCookieCtrl.text.trim(),
-                            'xiaohongshu': xhsCookieCtrl.text.trim(),
-                            'kuaishou': ksCookieCtrl.text.trim(),
-                            'weibo': wbCookieCtrl.text.trim(),
-                            'universal': biliCookieCtrl.text.trim(),
-                          };
-                          for (final kv in pairs.entries) {
-                            if (kv.value.isNotEmpty) {
-                              updatedCookies[kv.key] = kv.value;
+                          final updatedCookies = clearAllLocalCookies
+                              ? <String, String>{}
+                              : Map<String, String>.from(_api.localCookies);
+                          final newlyPasted = <String, String>{};
+                          for (final spec in CredentialVault.platforms) {
+                            final val = CredentialVault.cleanCookieValue(
+                                manualCookieCtrls[spec.id]!.text);
+                            if (val.isNotEmpty) {
+                              updatedCookies[spec.id] = val;
+                              newlyPasted[spec.id] = val;
                             }
                           }
+                          await _vault.saveApiKeyForServer(newUrl, newKey);
+                          await _vault.saveLocalCookies(updatedCookies);
 
                           setState(() {
                             _previews.clear();
@@ -1698,6 +1932,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _maxConcurrency = conc;
                           });
                           await _savePrefs();
+                          if (syncManualToServer &&
+                              !_api.isStandaloneMode &&
+                              newlyPasted.isNotEmpty) {
+                            for (final entry in newlyPasted.entries) {
+                              try {
+                                await _api.saveServerCookie(
+                                    entry.key, entry.value);
+                              } catch (_) {}
+                            }
+                          }
                           _pumpWaitQueue();
 
                           if (ctx.mounted) Navigator.pop(ctx);
@@ -2016,6 +2260,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return dark ? const Color(0xFFE5B462) : const Color(0xFFA86F14);
       case 'twitter_x':
         return dark ? const Color(0xFFDADDE3) : const Color(0xFF1A1D22);
+      case 'youtube':
+        return dark ? const Color(0xFFF27B7B) : const Color(0xFFC4302B);
       default:
         return dark ? const Color(0xFFD4A86A) : const Color(0xFF9C6D30);
     }
@@ -2988,15 +3234,53 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 style: TextStyle(fontSize: 12, color: p.textSecondary),
               ),
             ],
-            if (!_api.isStandaloneMode) ...[
-              const SizedBox(height: 10),
-              OmniMicroPillButton(
-                palette: p,
-                icon: Icons.radar_rounded,
-                label: '尝试 UGE 深度嗅探',
-                onTap: _isExtracting ? null : () => _runUgeSniff(err.url),
-              ),
-            ],
+            Builder(builder: (context) {
+              final spec = CredentialVault.platformById(err.platform);
+              final needsAuth = spec != null &&
+                  CredentialVault.looksLikeLoginError(err.error, err.hint);
+              final showUge = !_api.isStandaloneMode;
+              if (!needsAuth && !showUge) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    if (needsAuth)
+                      OmniMicroPillButton(
+                        palette: p,
+                        icon: CredentialVault.supportsNativeWebLogin
+                            ? Icons.login_rounded
+                            : Icons.verified_user_outlined,
+                        label: CredentialVault.supportsNativeWebLogin
+                            ? '网页登录 ${spec.label} 并重试'
+                            : '管理 ${spec.label} 凭证',
+                        onTap: _isExtracting
+                            ? null
+                            : () {
+                                if (CredentialVault.supportsNativeWebLogin) {
+                                  _performNativeWebLogin(
+                                    spec,
+                                    retryUrl: err.url,
+                                    errorEntry: entry,
+                                  );
+                                } else {
+                                  _openSettingsDialog(expandAuth: true);
+                                }
+                              },
+                      ),
+                    if (showUge)
+                      OmniMicroPillButton(
+                        palette: p,
+                        icon: Icons.radar_rounded,
+                        label: '尝试 UGE 深度嗅探',
+                        onTap:
+                            _isExtracting ? null : () => _runUgeSniff(err.url),
+                      ),
+                  ],
+                ),
+              );
+            }),
           ],
         ),
       );

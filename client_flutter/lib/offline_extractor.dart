@@ -60,6 +60,12 @@ class OfflineExtractor {
     if (_matchesDomain(host, ['weibo.com', 'weibo.cn'])) {
       return 'weibo';
     }
+    if (_matchesDomain(host, ['bilibili.com', 'b23.tv'])) {
+      return 'bilibili';
+    }
+    if (_matchesDomain(host, ['youtube.com', 'youtu.be'])) {
+      return 'youtube';
+    }
     return 'universal';
   }
 
@@ -181,7 +187,7 @@ class OfflineExtractor {
       try {
         ExtractedMedia? media;
         if (platform == 'twitter_x') {
-          media = await _extractTwitterOffline(url);
+          media = await _extractTwitterOffline(url, cookie: ck['twitter_x']);
         } else if (platform == 'douyin') {
           media = await _extractDouyinOffline(url, cookie: ck['douyin']);
         } else if (platform == 'xiaohongshu') {
@@ -190,8 +196,11 @@ class OfflineExtractor {
           media = await _extractKuaishouOffline(url, cookie: ck['kuaishou']);
         } else if (platform == 'weibo') {
           media = await _extractWeiboOffline(url, cookie: ck['weibo']);
-        } else if (_isBilibiliUrl(url)) {
-          media = await _extractBilibiliOffline(url, cookie: ck['universal']);
+        } else if (platform == 'bilibili' || _isBilibiliUrl(url)) {
+          media = await _extractBilibiliOffline(
+            url,
+            cookie: ck['bilibili'] ?? ck['universal'],
+          );
         }
 
         if (media != null) {
@@ -217,7 +226,107 @@ class OfflineExtractor {
     return ExtractBatchResult(detectedUrls: urls, items: items, errors: errors);
   }
 
-  static Future<ExtractedMedia> _extractTwitterOffline(String url) async {
+  static String? _cookieParam(String cookie, String name) {
+    for (final part in cookie.split(';')) {
+      final item = part.trim();
+      final eq = item.indexOf('=');
+      if (eq <= 0) continue;
+      if (item.substring(0, eq).trim() == name) {
+        final v = item.substring(eq + 1).trim();
+        return v.isNotEmpty ? v : null;
+      }
+    }
+    return null;
+  }
+
+  static Map<String, dynamic>? _mapTwitterRestStatus(
+    Map<String, dynamic> status,
+    String fallbackUser,
+  ) {
+    final ext = status['extended_entities'] as Map<String, dynamic>? ??
+        status['entities'] as Map<String, dynamic>?;
+    final media = (ext?['media'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    if (media.isEmpty) return null;
+    final mapped = <Map<String, dynamic>>[];
+    for (final item in media) {
+      final rawType = (item['type'] ?? '').toString().toLowerCase();
+      final thumb = (item['media_url_https'] ?? item['media_url'] ?? '').toString();
+      if (rawType == 'video' || rawType == 'animated_gif') {
+        final vinfo = item['video_info'] as Map<String, dynamic>? ?? const {};
+        final rawVariants = (vinfo['variants'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>()
+            .where((v) =>
+                (v['content_type'] ?? '').toString().toLowerCase() == 'video/mp4' &&
+                (v['url'] ?? '').toString().startsWith('http'))
+            .toList();
+        rawVariants.sort((a, b) =>
+            ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0));
+        if (rawVariants.isEmpty) continue;
+        final bestUrl = rawVariants.first['url'].toString();
+        final sizes = (item['original_info'] as Map<String, dynamic>?) ??
+            ((item['sizes'] as Map<String, dynamic>?)?['large'] as Map<String, dynamic>?) ??
+            const {};
+        mapped.add({
+          'type': rawType == 'animated_gif' ? 'gif' : 'video',
+          'url': bestUrl,
+          'thumbnail_url': thumb.isNotEmpty ? thumb : bestUrl,
+          'size': {'width': sizes['width'] ?? sizes['w'], 'height': sizes['height'] ?? sizes['h']},
+          'duration_millis': vinfo['duration_millis'],
+        });
+      } else if (thumb.startsWith('http')) {
+        mapped.add({
+          'type': 'image',
+          'url': thumb,
+          'thumbnail_url': thumb,
+        });
+      }
+    }
+    if (mapped.isEmpty) return null;
+    final author = status['user'] as Map<String, dynamic>? ?? const {};
+    return {
+      'user_name': author['name'] ?? fallbackUser,
+      'user_screen_name': author['screen_name'],
+      'text': status['full_text'] ?? status['text'] ?? '',
+      'media_extended': mapped,
+    };
+  }
+
+  static Future<Map<String, dynamic>?> _fetchTwitterAuthenticated(
+    String statusId,
+    String fallbackUser,
+    String cookie,
+  ) async {
+    final ct0 = _cookieParam(cookie, 'ct0');
+    if (ct0 == null) return null;
+    const webBearer =
+        'AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+    final uri = Uri.parse(
+      'https://api.x.com/1.1/statuses/show.json?id=$statusId&tweet_mode=extended&include_ext_alt_text=true',
+    );
+    final resp = await _platformApi(
+      uri,
+      headers: {
+        'User-Agent': _desktopUa,
+        'Accept': 'application/json',
+        'Authorization': 'Bearer $webBearer',
+        'x-csrf-token': ct0,
+        'x-twitter-auth-type': 'OAuth2Session',
+        'x-twitter-active-user': 'yes',
+        'Referer': 'https://x.com/',
+        'Cookie': cookie.trim(),
+      },
+    );
+    final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+    if (decoded is! Map<String, dynamic>) return null;
+    return _mapTwitterRestStatus(decoded, fallbackUser);
+  }
+
+  static Future<ExtractedMedia> _extractTwitterOffline(
+    String url, {
+    String? cookie,
+  }) async {
     var resolved = url;
     final statusRe = RegExp(r'/(?:([^/?#]+)/)?status(?:es)?/(\d+)');
     var m = statusRe.firstMatch(resolved);
@@ -236,6 +345,7 @@ class OfflineExtractor {
     final statusId = m.group(2)!;
 
     Map<String, dynamic>? data;
+    var sawPublicHttpBlock = false;
     try {
       final resp = await http.get(
         Uri.parse('https://api.vxtwitter.com/$user/status/$statusId'),
@@ -246,42 +356,63 @@ class OfflineExtractor {
       ).timeout(const Duration(seconds: 12));
       if (resp.statusCode == 200) {
         data = jsonDecode(utf8.decode(resp.bodyBytes)) as Map<String, dynamic>;
+      } else if (resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 404) {
+        sawPublicHttpBlock = true;
       }
     } catch (_) {}
 
     if (data == null || (data['media_extended'] as List<dynamic>? ?? []).isEmpty) {
-      final fxResp = await http.get(
-        Uri.parse('https://api.fxtwitter.com/$user/status/$statusId'),
-        headers: const {
-          'User-Agent': 'OmniDown/3.2 (+https://github.com/yaolidong/omnidown)',
-          'Accept': 'application/json',
-        },
-      ).timeout(const Duration(seconds: 12));
-      if (fxResp.statusCode == 200) {
-        final fxRoot = jsonDecode(utf8.decode(fxResp.bodyBytes)) as Map<String, dynamic>;
-        final tweet = fxRoot['tweet'] as Map<String, dynamic>? ?? {};
-        final allMedia = ((tweet['media'] as Map<String, dynamic>?)?['all'] as List<dynamic>?) ?? [];
-        data = {
-          'user_name': (tweet['author'] as Map<String, dynamic>?)?['name'] ?? user,
-          'user_screen_name': (tweet['author'] as Map<String, dynamic>?)?['screen_name'],
-          'text': tweet['text'] ?? '',
-          'media_extended': allMedia
-              .whereType<Map<String, dynamic>>()
-              .map((item) => {
-                    'type': item['type'],
-                    'url': item['url'],
-                    'thumbnail_url': item['thumbnail_url'] ?? item['url'],
-                    'size': {'width': item['width'], 'height': item['height']},
-                    'duration_millis': item['duration'] is num
-                        ? ((item['duration'] as num) * 1000).round()
-                        : null,
-                  })
-              .toList(),
-        };
-      }
+      try {
+        final fxResp = await http.get(
+          Uri.parse('https://api.fxtwitter.com/$user/status/$statusId'),
+          headers: const {
+            'User-Agent': 'OmniDown/3.2 (+https://github.com/yaolidong/omnidown)',
+            'Accept': 'application/json',
+          },
+        ).timeout(const Duration(seconds: 12));
+        if (fxResp.statusCode == 200) {
+          final fxRoot = jsonDecode(utf8.decode(fxResp.bodyBytes)) as Map<String, dynamic>;
+          final tweet = fxRoot['tweet'] as Map<String, dynamic>? ?? {};
+          final allMedia = ((tweet['media'] as Map<String, dynamic>?)?['all'] as List<dynamic>?) ?? [];
+          data = {
+            'user_name': (tweet['author'] as Map<String, dynamic>?)?['name'] ?? user,
+            'user_screen_name': (tweet['author'] as Map<String, dynamic>?)?['screen_name'],
+            'text': tweet['text'] ?? '',
+            'media_extended': allMedia
+                .whereType<Map<String, dynamic>>()
+                .map((item) => {
+                      'type': item['type'],
+                      'url': item['url'],
+                      'thumbnail_url': item['thumbnail_url'] ?? item['url'],
+                      'size': {'width': item['width'], 'height': item['height']},
+                      'duration_millis': item['duration'] is num
+                          ? ((item['duration'] as num) * 1000).round()
+                          : null,
+                    })
+                .toList(),
+          };
+        } else if (fxResp.statusCode == 401 || fxResp.statusCode == 403 || fxResp.statusCode == 404) {
+          sawPublicHttpBlock = true;
+        }
+      } catch (_) {}
+    }
+
+    // Authenticated first-party X fallback: NEVER send user cookies to vxtwitter/fxtwitter.
+    if ((data == null || (data['media_extended'] as List<dynamic>? ?? []).isEmpty) &&
+        cookie != null &&
+        cookie.trim().isNotEmpty) {
+      try {
+        final authed = await _fetchTwitterAuthenticated(statusId, user, cookie);
+        if (authed != null) {
+          data = authed;
+        }
+      } catch (_) {}
     }
 
     if (data == null) {
+      if (sawPublicHttpBlock) {
+        throw Exception('该 X 推文可能受年龄限制、仅登录可见或已删除，请登录 X 后重试');
+      }
       throw Exception('X 接口连接失败，请检查手机网络能否访问 vxtwitter/fxtwitter');
     }
 
@@ -1314,7 +1445,7 @@ class OfflineExtractor {
 
     return ExtractedMedia(
       taskId: 'off_bili_${bvid}_$pageParam',
-      platform: 'universal',
+      platform: 'bilibili',
       platformLabel: 'Bilibili · 手机直连',
       sourceUrl: url,
       resolvedUrl: 'https://www.bilibili.com/video/$bvid?p=$pageParam',

@@ -1,9 +1,11 @@
 package com.omnidown.omnidown_client
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.webkit.CookieManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -12,6 +14,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val SHARE_CHANNEL = "com.omnidown.app/share"
         private const val MEDIA_CHANNEL = "com.omnidown.app/media"
+        private const val VAULT_CHANNEL = "com.omnidown.app/vault"
+        private const val AUTH_CHANNEL = "com.omnidown.app/auth"
+        private const val REQ_WEB_LOGIN = 4201
         private const val MAX_SHARED_TEXT_LEN = 20000
     }
 
@@ -19,6 +24,9 @@ class MainActivity : FlutterActivity() {
     private var shareChannel: MethodChannel? = null
     private val owner = Any()
     private var mediaChannel: MethodChannel? = null
+    private var vaultChannel: MethodChannel? = null
+    private var authChannel: MethodChannel? = null
+    private var pendingLoginResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,8 +36,14 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         mediaChannel?.setMethodCallHandler(null)
         shareChannel?.setMethodCallHandler(null)
+        vaultChannel?.setMethodCallHandler(null)
+        authChannel?.setMethodCallHandler(null)
         mediaChannel = null
         shareChannel = null
+        vaultChannel = null
+        authChannel = null
+        pendingLoginResult?.success(null)
+        pendingLoginResult = null
         DownloadService.detach(owner)
         super.cleanUpFlutterEngine(flutterEngine)
     }
@@ -130,6 +144,115 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        val vault = SecureVault(applicationContext)
+        vaultChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, VAULT_CHANNEL).apply {
+            setMethodCallHandler { call, result ->
+                val key = call.argument<String>("key")
+                val value = call.argument<String>("value")
+                Thread {
+                    val outcome = runCatching {
+                        when (call.method) {
+                            "read" -> vault.read(requireNotNull(key))
+                            "write" -> {
+                                vault.write(requireNotNull(key), requireNotNull(value))
+                                true
+                            }
+                            "delete" -> {
+                                vault.delete(requireNotNull(key))
+                                true
+                            }
+                            "deleteAll" -> {
+                                vault.deleteAll()
+                                true
+                            }
+                            else -> Unit
+                        }
+                    }
+                    runOnUiThread {
+                        if (vaultChannel == null) return@runOnUiThread
+                        if (call.method !in setOf("read", "write", "delete", "deleteAll")) {
+                            result.notImplemented()
+                            return@runOnUiThread
+                        }
+                        outcome.onSuccess { result.success(it) }
+                            .onFailure { result.error("vault_failed", it.message, null) }
+                    }
+                }.start()
+            }
+        }
+
+        authChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AUTH_CHANNEL).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "openWebLogin" -> {
+                        if (pendingLoginResult != null) {
+                            result.error("login_busy", "已有登录窗口打开", null)
+                            return@setMethodCallHandler
+                        }
+                        val loginUrl = call.argument<String>("loginUrl") ?: ""
+                        val title = call.argument<String>("title") ?: "站点"
+                        val domains = ArrayList(call.argument<List<String>>("cookieDomains") ?: emptyList())
+                        val desktopMode = call.argument<Boolean>("desktopMode") ?: false
+                        if (!loginUrl.startsWith("https://")) {
+                            result.error("invalid_url", "仅支持 HTTPS 登录页", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingLoginResult = result
+                        val loginIntent = Intent(this@MainActivity, WebLoginActivity::class.java).apply {
+                            putExtra(WebLoginActivity.EXTRA_TITLE, title)
+                            putExtra(WebLoginActivity.EXTRA_LOGIN_URL, loginUrl)
+                            putStringArrayListExtra(WebLoginActivity.EXTRA_COOKIE_DOMAINS, domains)
+                            putExtra(WebLoginActivity.EXTRA_DESKTOP_MODE, desktopMode)
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(loginIntent, REQ_WEB_LOGIN)
+                    }
+                    "clearWebCookies" -> {
+                        val domains = call.argument<List<String>>("cookieDomains") ?: emptyList()
+                        try {
+                            val cm = CookieManager.getInstance()
+                            for (dom in domains) {
+                                val raw = cm.getCookie(dom) ?: continue
+                                for (part in raw.split(';')) {
+                                    val name = part.substringBefore('=').trim()
+                                    if (name.isNotEmpty()) {
+                                        cm.setCookie(dom, "$name=; Max-Age=0; Path=/")
+                                    }
+                                }
+                            }
+                            cm.flush()
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("clear_cookies_failed", e.message, null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_WEB_LOGIN) {
+            val callback = pendingLoginResult
+            pendingLoginResult = null
+            if (callback != null) {
+                if (resultCode == Activity.RESULT_OK && data != null) {
+                    val cookie = data.getStringExtra(WebLoginActivity.RESULT_COOKIE)
+                    val count = data.getIntExtra(WebLoginActivity.RESULT_COUNT, 0)
+                    if (!cookie.isNullOrBlank()) {
+                        callback.success(mapOf("cookie" to cookie, "count" to count))
+                        return
+                    }
+                }
+                callback.success(null)
+            }
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onNewIntent(newIntent: Intent) {
