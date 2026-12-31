@@ -44,11 +44,11 @@ _ALLOWED_ORIGIN_RE = re.compile(ALLOWED_ORIGIN_REGEX, re.IGNORECASE)
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _NAVIGATE_DOWNLOAD_PATHS = frozenset(
     {
-        "/api/v1/download",
-        "/api/v1/download-zip",
-        "/api/v1/subtitle",
         "/api/v1/stream",
+        "/api/v1/audio",
+        "/api/v1/gif",
         "/api/v1/zip",
+        "/api/v1/subtitle",
     }
 )
 
@@ -84,8 +84,8 @@ def get_allowed_cors_origins() -> list[str]:
     return out
 
 
-def get_allowed_hosts() -> set[str]:
-    """Return explicitly configured allowed Host hostnames from OMNIDOWN_ALLOWED_HOSTS and OMNIDOWN_CORS_ORIGINS."""
+def _get_explicit_allowed_hosts() -> set[str]:
+    """Return hostnames explicitly configured via OMNIDOWN_ALLOWED_HOSTS."""
     allowed: set[str] = set()
     raw = os.environ.get("OMNIDOWN_ALLOWED_HOSTS", "")
     for part in raw.split(","):
@@ -93,16 +93,65 @@ def get_allowed_hosts() -> set[str]:
         if not entry or entry == "*":
             continue
         if "://" in entry:
-            h = (urlsplit(entry).hostname or "").strip().lower().rstrip(".")
+            try:
+                h = (urlsplit(entry).hostname or "").strip().lower().rstrip(".")
+            except ValueError:
+                h = ""
         else:
             h = _extract_host_hostname(entry)
         if h:
             allowed.add(h)
+    return allowed
+
+
+def get_allowed_hosts() -> set[str]:
+    """Return explicitly configured allowed Host hostnames from OMNIDOWN_ALLOWED_HOSTS and OMNIDOWN_CORS_ORIGINS."""
+    allowed = _get_explicit_allowed_hosts()
     for origin in get_allowed_cors_origins():
-        h = (urlsplit(origin).hostname or "").strip().lower().rstrip(".")
+        try:
+            h = (urlsplit(origin).hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            h = ""
         if h:
             allowed.add(h)
     return allowed
+
+
+def _normalize_client_ip(raw_ip: str) -> str:
+    val = (raw_ip or "").strip().lower()
+    if not val:
+        return "unknown"
+    try:
+        ip = ipaddress.ip_address(val)
+    except ValueError:
+        return val
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
+
+
+_LOCAL_CLIENT_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".home", ".home.arpa")
+
+
+def _is_local_or_private_client(client_ip: str) -> bool:
+    if client_ip in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    return any(ip in net for net in _LOCAL_CLIENT_NETS)
 
 
 def _is_asgi_testserver(request: Request, client_ip: str, hostname: str) -> bool:
@@ -119,7 +168,7 @@ def _is_asgi_testserver(request: Request, client_ip: str, hostname: str) -> bool
 
 
 def is_host_allowed(request: Request) -> bool:
-    """DNS Rebinding guard: reject arbitrary external domain Host headers on unauthenticated loopback requests."""
+    """DNS Rebinding & Host-header guard across loopback, Docker bridge, LAN, and explicit allowlists."""
     raw_host = (request.headers.get("host") or "").strip()
     if not raw_host:
         return True
@@ -133,20 +182,27 @@ def is_host_allowed(request: Request) -> bool:
     if _is_asgi_testserver(request, client_ip, hostname):
         return True
 
-    # Valid literal IP addresses (e.g. LAN NAS 192.168.3.7) cannot be DNS-rebound
+    explicit_hosts = _get_explicit_allowed_hosts()
+    if explicit_hosts:
+        # Strict mode whenever the operator explicitly configures OMNIDOWN_ALLOWED_HOSTS.
+        return hostname in get_allowed_hosts()
+
+    # Valid literal IP addresses (e.g. LAN NAS 192.168.3.7) cannot be DNS-rebound.
     try:
         ipaddress.ip_address(hostname)
         return True
     except ValueError:
         pass
 
-    if hostname in get_allowed_hosts():
+    if hostname.endswith(_LOCAL_HOST_SUFFIXES) or hostname in get_allowed_hosts():
         return True
 
     if _trust_proxy_headers() or get_configured_api_key():
         return True
 
-    if client_ip in _LOOPBACK_HOSTS:
+    # Reject arbitrary external domain Host headers for loopback, Docker bridge (172.17.x.x),
+    # and LAN/private clients when unauthenticated.
+    if _is_local_or_private_client(client_ip):
         return False
 
     return True
@@ -283,8 +339,8 @@ def _client_ip(request: Request) -> str:
     if _trust_proxy_headers():
         xff = request.headers.get("x-forwarded-for", "").strip()
         if xff:
-            return xff.split(",")[0].strip() or direct_host
-    return direct_host
+            return _normalize_client_ip(xff.split(",")[0].strip() or direct_host)
+    return _normalize_client_ip(direct_host)
 
 
 def is_loopback_request(request: Request) -> bool:
@@ -349,12 +405,19 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
                 )
 
         # 1. Optional API Key Gate (protects public VPS / NAS deployments)
+        raw_origin = (request.headers.get("origin") or "").strip()
+        cors_err_headers = (
+            {"Access-Control-Allow-Origin": raw_origin, "Vary": "Origin"}
+            if raw_origin and is_origin_allowed(request)
+            else {}
+        )
         expected_key = get_configured_api_key()
         if expected_key and path not in _EXEMPT_API_PATHS:
             provided = _extract_client_key(request)
             if not (provided and hmac.compare_digest(provided.encode(), expected_key.encode())) and not _redeem_ticket(request):
                 return JSONResponse(
                     status_code=401,
+                    headers=cors_err_headers,
                     content={
                         "detail": "此 OmniDown 服务已启用访问密钥保护，请在设置中输入正确的 API Key。",
                         "auth_required": True,
@@ -364,6 +427,7 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
             # Defense-in-depth: never let unauthenticated LAN/WAN clients read host browser cookies or mutate kernel
             return JSONResponse(
                 status_code=403,
+                headers=cors_err_headers,
                 content={
                     "detail": "出于安全保护，远程访问本机浏览器 Cookie 导入或内核热更新需先在服务端配置 OMNIDOWN_API_KEY。",
                 },
@@ -401,7 +465,7 @@ class OmniDownSecurityMiddleware(BaseHTTPMiddleware):
                     retry_after = max(1, int(window - (now - dq[0])))
                     return JSONResponse(
                         status_code=429,
-                        headers={"Retry-After": str(retry_after)},
+                        headers={"Retry-After": str(retry_after), **cors_err_headers},
                         content={
                             "detail": f"请求过于频繁（每分钟上限 {limit} 次），请等待 {retry_after} 秒后重试。"
                         },

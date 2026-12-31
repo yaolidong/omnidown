@@ -388,6 +388,8 @@ async def extract_kuaishou(url: str, cookies: dict[str, str] | None = None) -> E
                     last_failure = "页面没有作品"
                 else:
                     last_failure = f"HTTP {resp.status_code}"
+        except ValueError:
+            raise
         except Exception as exc:
             last_failure = str(exc) or last_failure
 

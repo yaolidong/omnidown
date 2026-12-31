@@ -28,6 +28,7 @@ prepend_hot_plugin_path()
 from app.diagnostics import diagnostics
 from app.browser_cookies import detect_local_browsers, import_cookies_from_local_browser
 from app.cookies import delete_cookie, list_cookie_status, set_cookie
+from app.extract_errors import redact_error
 from app.extractors import dispatch_extract
 from app.extractors.playlist import inspect_playlist
 from app.extractors.uge_sniffer import import_uge_streams, sniff_webpage_media
@@ -86,7 +87,8 @@ app = FastAPI(
     version=APP_VERSION,
 )
 
-app.add_middleware(OmniDownSecurityMiddleware)
+# Register CORSMiddleware BEFORE OmniDownSecurityMiddleware (Starlette stacks LIFO)
+# so OmniDownSecurityMiddleware is outermost and blocks DNS Rebinding Host headers even on OPTIONS preflight.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_allowed_cors_origins(),
@@ -95,6 +97,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+app.add_middleware(OmniDownSecurityMiddleware)
 
 app.include_router(proxy_router)
 
@@ -175,7 +178,9 @@ async def trigger_ytdlp_hot_update(force: bool = False) -> dict[str, Any]:
     try:
         return await hot_update_ytdlp(force=force)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"yt-dlp 在线热更新失败：{exc}") from exc
+        raise HTTPException(
+            status_code=502, detail=f"yt-dlp 在线热更新失败：{redact_error(str(exc))}"
+        ) from exc
 
 
 @app.post("/api/v1/system/cleanup-cache")
@@ -280,7 +285,7 @@ async def extract_links(req: ExtractRequest) -> BatchExtractResponse:
                         media.sponsor_segments = segs
                 return _apply_h264_flag(media, req.force_h264), None
             except Exception as exc:
-                msg = str(exc)
+                msg = redact_error(str(exc))
                 resolved = getattr(exc, "resolved_url", "") or ""
                 return None, ExtractError(
                     url=url,
@@ -307,9 +312,11 @@ async def inspect_playlist_route(req: PlaylistInspectRequest) -> PlaylistInspect
             skip_downloaded=req.skip_downloaded,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_error(str(exc))) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"播放列表/博主主页解析失败：{exc}") from exc
+        raise HTTPException(
+            status_code=502, detail=f"播放列表/博主主页解析失败：{redact_error(str(exc))}"
+        ) from exc
 
 
 @app.post("/api/v1/uge/sniff", response_model=ExtractedMedia)
@@ -321,9 +328,9 @@ async def uge_sniff_route(req: UgeSniffRequest) -> ExtractedMedia:
             target, cookies=req.cookies, wait_ms=req.wait_ms, mobile=req.mobile
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_error(str(exc))) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=redact_error(str(exc))) from exc
 
 
 @app.post("/api/v1/uge/import", response_model=ExtractedMedia)
@@ -331,9 +338,9 @@ async def uge_import_route(req: UgeImportRequest) -> ExtractedMedia:
     try:
         return import_uge_streams(req)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_error(str(exc))) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=redact_error(str(exc))) from exc
 
 
 @app.get("/api/v1/settings/cookies")

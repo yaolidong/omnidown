@@ -217,6 +217,39 @@ async def concurrent_hls_prefetch_ts(
                 return None
             base_url = str(resp.url)
             manifest = resp.text
+            if not manifest.lstrip().startswith("#EXTM3U"):
+                return None
+
+            # Resolve single-level HLS master playlist (#EXT-X-STREAM-INF) when no separate
+            # audio rendition is required, selecting the highest bandwidth variant.
+            if "#EXT-X-STREAM-INF" in manifest:
+                if "#EXT-X-MEDIA:" in manifest and "TYPE=AUDIO" in manifest:
+                    return None
+                best_bw = -1
+                best_variant: str | None = None
+                pending_bw: int | None = None
+                for raw_line in manifest.splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("#EXT-X-STREAM-INF:"):
+                        m_bw = re.search(r"BANDWIDTH=(\d+)", line)
+                        pending_bw = int(m_bw.group(1)) if m_bw else 0
+                    elif not line.startswith("#") and pending_bw is not None:
+                        cand = urljoin(base_url, line)
+                        if pending_bw > best_bw:
+                            best_bw = pending_bw
+                            best_variant = cand
+                        pending_bw = None
+                if not best_variant:
+                    return None
+                validate_public_url(best_variant)
+                resp = await client.get(best_variant, headers=headers)
+                check_expired(resp.status_code)
+                if resp.status_code >= 400:
+                    return None
+                base_url = str(resp.url)
+                manifest = resp.text
 
             # Only concatenate self-contained segments. Byte ranges and timeline
             # changes must be interpreted by the HLS demuxer, not plain GETs.

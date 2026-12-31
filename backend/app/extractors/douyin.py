@@ -21,6 +21,7 @@ from app.sanitizer import (
     PLATFORM_LABELS,
     get_outbound_proxy,
     playwright_proxy_config,
+    safe_session_get,
     sanitize_filename,
     validate_public_url,
 )
@@ -346,6 +347,8 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
                 if cookies_list:
                     await context.add_cookies(cookies_list)
 
+            ssrf_blocked: list[str] = []
+
             async def _ssrf_route_guard(route):
                 req_url = route.request.url
                 if req_url.startswith(("data:", "blob:", "about:")):
@@ -354,7 +357,12 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
                 try:
                     validate_public_url(req_url)
                     await route.continue_()
-                except ValueError:
+                except ValueError as exc:
+                    is_nav = getattr(route.request, "is_navigation_request", None)
+                    if (callable(is_nav) and is_nav()) or getattr(
+                        route.request, "resource_type", None
+                    ) == "document":
+                        ssrf_blocked.append(str(exc))
                     await route.abort("blockedbyclient")
 
             await context.route("**/*", _ssrf_route_guard)
@@ -373,7 +381,14 @@ async def _tier2_playwright(share_url: str, source_url: str, cookie: str | None)
                         pass
 
             page.on("response", _on_response)
-            await page.goto(share_url, wait_until="domcontentloaded", timeout=12000)
+            try:
+                await page.goto(share_url, wait_until="domcontentloaded", timeout=12000)
+            except Exception:
+                if ssrf_blocked:
+                    raise ValueError(ssrf_blocked[0])
+                raise
+            if ssrf_blocked:
+                raise ValueError(ssrf_blocked[0])
             await page.wait_for_timeout(2000)
 
             if not captured_aweme:
@@ -417,7 +432,14 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
         if proxy:
             session_kw["proxy"] = proxy
         async with AsyncSession(**session_kw) as session:
-            resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
+            resp = await safe_session_get(
+                session,
+                url,
+                headers=headers,
+                allowed_cookie_domains=("douyin.com", "iesdouyin.com"),
+                validator=validate_public_url,
+                timeout=15,
+            )
             candidate = str(resp.url)
             validate_public_url(candidate)
             resolved_url = candidate
@@ -438,7 +460,14 @@ async def extract_douyin(url: str, cookies: dict[str, str] | None = None) -> Ext
                 if aweme_id:
                     for kind in ("video", "note"):
                         share_url = f"https://www.iesdouyin.com/share/{kind}/{aweme_id}/"
-                        sresp = await session.get(share_url, headers=headers, allow_redirects=True, timeout=15)
+                        sresp = await safe_session_get(
+                            session,
+                            share_url,
+                            headers=headers,
+                            allowed_cookie_domains=("douyin.com", "iesdouyin.com"),
+                            validator=validate_public_url,
+                            timeout=15,
+                        )
                         share_candidate = str(sresp.url)
                         validate_public_url(share_candidate)
                         if sresp.status_code >= 400:

@@ -22,7 +22,7 @@ from app.models import PlaylistEntryItem, PlaylistInspectResponse
 from app.sanitizer import (
     build_safe_async_client,
     detect_platform,
-    get_outbound_proxy,
+    get_explicit_proxy,
     playwright_proxy_config,
     validate_public_url,
 )
@@ -102,7 +102,7 @@ def _inspect_sync(url: str, cookie_file: str | None, limit: int) -> dict[str, An
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
-    proxy = get_outbound_proxy()
+    proxy = get_explicit_proxy()
     if proxy:
         opts["proxy"] = proxy
     with yt_dlp.YoutubeDL(opts) as ydl:

@@ -19,6 +19,7 @@ from app.sanitizer import (
     PLATFORM_LABELS,
     get_outbound_proxy,
     playwright_proxy_config,
+    safe_session_get,
     sanitize_filename,
     validate_public_url,
 )
@@ -353,6 +354,8 @@ async def _tier2_playwright(target_url: str, source_url: str, cookie: str | None
                 if cookies_list:
                     await context.add_cookies(cookies_list)
 
+            ssrf_blocked: list[str] = []
+
             async def _ssrf_route_guard(route):
                 req_url = route.request.url
                 if req_url.startswith(("data:", "blob:", "about:")):
@@ -361,12 +364,24 @@ async def _tier2_playwright(target_url: str, source_url: str, cookie: str | None
                 try:
                     validate_public_url(req_url)
                     await route.continue_()
-                except ValueError:
+                except ValueError as exc:
+                    is_nav = getattr(route.request, "is_navigation_request", None)
+                    if (callable(is_nav) and is_nav()) or getattr(
+                        route.request, "resource_type", None
+                    ) == "document":
+                        ssrf_blocked.append(str(exc))
                     await route.abort("blockedbyclient")
 
             await context.route("**/*", _ssrf_route_guard)
             page = await context.new_page()
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+            try:
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+            except Exception:
+                if ssrf_blocked:
+                    raise ValueError(ssrf_blocked[0])
+                raise
+            if ssrf_blocked:
+                raise ValueError(ssrf_blocked[0])
             await page.wait_for_timeout(2000)
             state = await page.evaluate("() => window.__INITIAL_STATE__ || null")
             final_url = page.url or target_url
@@ -415,7 +430,14 @@ async def extract_xiaohongshu(url: str, cookies: dict[str, str] | None = None) -
             if proxy:
                 session_kw["proxy"] = proxy
             async with AsyncSession(**session_kw) as session:
-                resp = await session.get(url, headers=headers, allow_redirects=True, timeout=15)
+                resp = await safe_session_get(
+                    session,
+                    url,
+                    headers=headers,
+                    allowed_cookie_domains=("xiaohongshu.com", "rednote.com"),
+                    validator=validate_public_url,
+                    timeout=15,
+                )
                 candidate = str(resp.url)
                 validate_public_url(candidate)
                 resolved_url = candidate

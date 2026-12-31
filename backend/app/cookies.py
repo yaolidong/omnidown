@@ -48,7 +48,7 @@ def build_playwright_cookies(
     cookie_header: str,
     platform: PlatformType,
     url: str = "",
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Build Playwright context.add_cookies() entries scoped to canonical platform domains."""
     cleaned = _clean_cookie_str(cookie_header)
     if not cleaned:
@@ -63,7 +63,7 @@ def build_playwright_cookies(
         pw_dom = f".{clean_dom}" if is_canonical else clean_dom
         if pw_dom not in pw_domains:
             pw_domains.append(pw_dom)
-    cookies_out: list[dict[str, str]] = []
+    cookies_out: list[dict[str, Any]] = []
     for pair in cleaned.split(";"):
         if "=" not in pair:
             continue
@@ -72,8 +72,19 @@ def build_playwright_cookies(
         v = v.strip()
         if not k:
             continue
+        is_host_prefix = k.startswith("__Host-")
+        is_secure_prefix = is_host_prefix or k.startswith("__Secure-")
         for pw_dom in pw_domains:
-            cookies_out.append({"name": k, "value": v, "domain": pw_dom, "path": "/"})
+            entry: dict[str, Any] = {
+                "name": k,
+                "value": v,
+                # __Host- cookies MUST be host-only (no leading dot) and Secure=True per RFC 6265bis.
+                "domain": pw_dom.lstrip(".") if is_host_prefix else pw_dom,
+                "path": "/",
+            }
+            if is_secure_prefix:
+                entry["secure"] = True
+            cookies_out.append(entry)
     return cookies_out
 
 

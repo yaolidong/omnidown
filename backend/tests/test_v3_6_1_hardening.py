@@ -21,7 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import accelerator, binaries, browser_cookies, cookies, diagnostics, extract_errors, proxy, sanitizer, security
-from app.extractors import douyin, playlist, uge_sniffer, universal_ytdlp, xiaohongshu
+from app.extractors import douyin, kuaishou, playlist, uge_sniffer, universal_ytdlp, xiaohongshu
 from app.main import app
 
 client = TestClient(app)
@@ -202,9 +202,26 @@ def test_c1_diagnostics_executes_deno_and_reports_js_solver(monkeypatch: pytest.
     assert resp.json()["js_solver_available"] is True
 
     monkeypatch.setattr(diagnostics.importlib.util, "find_spec", lambda name: None)
+    import yt_dlp.dependencies as ytdlp_deps
+    monkeypatch.setattr(ytdlp_deps, "yt_dlp_ejs", None, raising=False)
     resp2 = client.get("/api/v1/system/diagnostics")
     assert resp2.status_code == 200
     assert resp2.json()["js_solver_available"] is False
+
+    # Deno < 2.3.0 must be rejected and fall back to shutil.which('deno') or Node
+    monkeypatch.setattr(diagnostics, "resolve_deno", lambda: "/opt/old-deno")
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "/usr/local/bin/deno" if name == "deno" else None)
+    monkeypatch.setattr(
+        diagnostics.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(
+            stdout="deno 2.1.0\n" if cmd[0] == "/opt/old-deno" else "deno 2.3.5\n",
+            returncode=0,
+        ),
+    )
+    assert diagnostics.js_runtime_available() is True
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: None)
+    assert diagnostics.js_runtime_available() is False
 
 
 # ---------------------------------------------------------------------------
@@ -1014,9 +1031,8 @@ def test_i8_sidecar_win32_ctypes_signatures_graceful_watchdog_and_playwright_pat
         GetExitCodeProcess=_FakeFn(_get_exit_code),
         CloseHandle=_FakeFn(_close_handle),
     )
-    fake_windll = SimpleNamespace(kernel32=fake_kernel32)
     monkeypatch.setattr(sidecar_entry.os, "name", "nt")
-    monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: fake_kernel32, raising=False)
 
     assert sidecar_entry._is_pid_alive(4242) is True
     assert closed_handles == [handle_64]
@@ -1030,7 +1046,7 @@ def test_i8_sidecar_win32_ctypes_signatures_graceful_watchdog_and_playwright_pat
     # 2. Verify graceful SIGTERM before os._exit(0) AND POSIX os.getppid() reparenting detection
     monkeypatch.setattr(sidecar_entry.os, "name", "posix")
     events: list[str] = []
-    ppid_seq = iter([500, 1])  # initial=500, then reparented to PID 1
+    ppid_seq = iter([500, 1])  # initial=500 == parent_pid, then reparented to PID 1
     monkeypatch.setattr(sidecar_entry.os, "getppid", lambda: next(ppid_seq))
     monkeypatch.setattr(sidecar_entry, "_is_pid_alive", lambda pid: True)
     monkeypatch.setattr(
@@ -1046,12 +1062,18 @@ def test_i8_sidecar_win32_ctypes_signatures_graceful_watchdog_and_playwright_pat
     assert events == [f"kill:{signal.SIGTERM}", "exit:0"]
 
     # 3. Non-Linux main() must NOT force PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+    # and clean up OMNIDOWN_ALLOW_FAKE_IP via try/finally so subsequent tests aren't polluted.
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.delenv("OMNIDOWN_ALLOW_FAKE_IP", raising=False)
     monkeypatch.setattr(sidecar_entry.sys, "platform", "darwin")
     monkeypatch.setattr(sidecar_entry.sys, "argv", ["sidecar_entry.py"])
     monkeypatch.setattr(sidecar_entry.uvicorn, "run", lambda *a, **kw: None)
-    sidecar_entry.main()
-    assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH") is None
+    try:
+        sidecar_entry.main()
+        assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH") is None
+        assert os.environ.get("OMNIDOWN_ALLOW_FAKE_IP") == "1"
+    finally:
+        os.environ.pop("OMNIDOWN_ALLOW_FAKE_IP", None)
 
 
 def test_minors_browser_cookies_skips_expired_and_styles_has_bili_yt_badges(
@@ -1097,3 +1119,245 @@ def test_minors_browser_cookies_skips_expired_and_styles_has_bili_yt_badges(
     css = (REPO_ROOT / "backend" / "web" / "styles.css").read_text(encoding="utf-8")
     assert ".plat-badge.bilibili" in css
     assert ".plat-badge.youtube" in css
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r2_dns_rebinding_blocks_docker_bridge_lan_ipv4_mapped_and_options_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_net_env(monkeypatch)
+
+    async def _check():
+        # Docker bridge (172.17.0.1), LAN (192.168.3.50), and IPv4-mapped loopback (::ffff:127.0.0.1)
+        for src_ip in ("172.17.0.1", "192.168.3.50", "::ffff:127.0.0.1"):
+            transport = httpx.ASGITransport(app=app, client=(src_ip, 51234))
+            async with httpx.AsyncClient(transport=transport, base_url="http://rebind.evil.example:8080") as ac:
+                r = await ac.get("/api/v1/archive")
+                assert r.status_code == 403, f"Expected 403 from {src_ip}"
+                # OPTIONS preflight MUST also be blocked by outermost security middleware!
+                r_opt = await ac.options(
+                    "/api/v1/extract",
+                    headers={
+                        "Origin": "http://localhost:8080",
+                        "Access-Control-Request-Method": "POST",
+                    },
+                )
+                assert r_opt.status_code == 403, f"Expected 403 on OPTIONS from {src_ip}"
+
+        # LAN NAS via literal IP and .local remains allowed
+        lan_transport = httpx.ASGITransport(app=app, client=("192.168.3.50", 51234))
+        async with httpx.AsyncClient(transport=lan_transport, base_url="http://192.168.3.7:8080") as ac:
+            assert (await ac.get("/api/v1/archive")).status_code == 200
+        async with httpx.AsyncClient(transport=lan_transport, base_url="http://omnidown.local:8080") as ac:
+            assert (await ac.get("/api/v1/archive")).status_code == 200
+
+        # Explicit OMNIDOWN_ALLOWED_HOSTS enforces strict allowlist even with API_KEY & TRUST_PROXY=1
+        monkeypatch.setenv("OMNIDOWN_ALLOWED_HOSTS", "dl.example.com")
+        monkeypatch.setenv("OMNIDOWN_API_KEY", "k123")
+        monkeypatch.setenv("OMNIDOWN_TRUST_PROXY", "1")
+        async with httpx.AsyncClient(transport=lan_transport, base_url="http://evil.other.com") as ac:
+            r_strict = await ac.get("/api/v1/health", headers={"X-OmniDown-Key": "k123"})
+            assert r_strict.status_code == 403
+        async with httpx.AsyncClient(transport=lan_transport, base_url="http://dl.example.com") as ac:
+            r_ok = await ac.get("/api/v1/health", headers={"X-OmniDown-Key": "k123"})
+            assert r_ok.status_code == 200
+
+    asyncio.run(_check())
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://127\u30020\u30020\u30021/admin",
+        "http://127\uff0e0\uff0e0\uff0e1/admin",
+        "http://localhost\u3002/health",
+        "http://foo\u3002local/secret",
+        "http://public.example.com\\@127.0.0.1/secret",
+        "http://[2002:7f00:0001::]/secret",
+        "http://[2002:c0a8:0101::]/secret",
+    ],
+)
+def test_r2_ssrf_blocks_unicode_dots_backslashes_and_ipv6_6to4(
+    bad_url: str, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_net_env(monkeypatch)
+    monkeypatch.setenv("OMNIDOWN_HTTP_PROXY", "http://127.0.0.1:6152")
+    monkeypatch.setenv("OMNIDOWN_ALLOW_FAKE_IP", "1")
+    with pytest.raises(ValueError):
+        sanitizer.validate_public_url(bad_url)
+
+
+def test_r2_manual_redirect_loop_blocks_before_connecting_and_kuaishou_propagates_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_net_env(monkeypatch)
+    visited: list[tuple[str, dict]] = []
+
+    class _ManualRedirectSession:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, **kw):
+            assert kw.get("allow_redirects") is False
+            visited.append((url, dict(kw.get("headers") or {})))
+            if "xhslink.com" in url:
+                return SimpleNamespace(
+                    url=url,
+                    status_code=302,
+                    headers={"Location": "http://127.0.0.1:8080/internal"},
+                    text="",
+                )
+            raise AssertionError(f"Should never connect to redirected private target: {url}")
+
+    monkeypatch.setattr(xiaohongshu, "AsyncSession", _ManualRedirectSession)
+    with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+        with pytest.raises(ValueError, match="Private or reserved IP"):
+            asyncio.run(xiaohongshu.extract_xiaohongshu("https://xhslink.com/a/ssrf", cookies={"xiaohongshu": "web_session=secret"}))
+    # Cookie must NOT be sent to xhslink.com shortlink host, and 127.0.0.1 must NEVER be connected to!
+    assert len(visited) == 1
+    assert "Cookie" not in visited[0][1]
+
+    # Kuaishou SSRF ValueError must NOT fall through to yt-dlp
+    ytdlp_called = False
+
+    async def _fail_yt(*a, **kw):
+        nonlocal ytdlp_called
+        ytdlp_called = True
+        raise RuntimeError("must not call yt-dlp")
+
+    class _KsRedirectTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    monkeypatch.setattr(
+        kuaishou,
+        "build_safe_async_client",
+        lambda **kw: sanitizer.build_safe_async_client(transport=_KsRedirectTransport(), **kw),
+    )
+    monkeypatch.setattr(kuaishou, "extract_with_ytdlp", _fail_yt)
+    with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+        with pytest.raises(ValueError, match="Private or reserved IP"):
+            asyncio.run(kuaishou.extract_kuaishou("https://v.kuaishou.com/abc123"))
+    assert ytdlp_called is False
+
+
+def test_r2_redact_error_ipv6_at_password_and_api_routes_redact(monkeypatch: pytest.MonkeyPatch):
+    _clear_net_env(monkeypatch)
+    msg = "Proxy failure at socks5h://bob:p@ss@[::1] and [socks5h://bob:p@ss@[::1]]"
+    out = extract_errors.redact_error(msg)
+    assert "bob" not in out
+    assert "p@ss" not in out
+    assert "socks5h://[::1]" in out
+    assert "[socks5h://[::1]]" in out
+
+    async def _boom(*a, **kw):
+        raise RuntimeError("Failed via http://alice:topsecret@proxy.example:8080/p?token=SECRET")
+
+    monkeypatch.setattr("app.main.dispatch_extract", _boom)
+    with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]):
+        r = client.post("/api/v1/extract", json={"text": "https://example.com/v/1"})
+    assert r.status_code == 200
+    err_str = r.json()["errors"][0]["error"]
+    assert "topsecret" not in err_str
+    assert "SECRET" not in err_str
+    assert "alice" not in err_str
+
+
+def test_r2_nav_download_paths_and_socks5_complex_hls_refusal_and_secure_cookies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_net_env(monkeypatch)
+    # Top-level navigate to /api/v1/audio and /api/v1/gif must pass middleware (404 token not found, not 403)
+    for ep in ("/api/v1/audio?token=12345678", "/api/v1/gif?token=12345678"):
+        r = client.get(ep, headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"})
+        assert r.status_code == 404
+
+    # SOCKS5 + encrypted HLS (.m3u8) must raise clear MediaError instead of downloading raw .m3u8 text into socks_video.bin
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:1080")
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            text="#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n#EXTINF:2.0,\ns0.ts\n#EXT-X-ENDLIST\n",
+            headers={"content-type": "application/vnd.apple.mpegurl"},
+        )
+    )
+    monkeypatch.setattr(
+        accelerator,
+        "build_safe_async_client",
+        lambda **kw: sanitizer.build_safe_async_client(transport=transport, **kw),
+    )
+    with pytest.raises(proxy.MediaError, match="SOCKS5"):
+        asyncio.run(
+            proxy._maybe_prefetch_for_socks(
+                "https://93.184.216.34/live/enc.m3u8",
+                {},
+                str(tmp_path),
+                "socks_video.bin",
+                is_hls=True,
+            )
+        )
+    assert not (tmp_path / "socks_video.bin").exists()
+
+    # __Secure- and __Host- Playwright cookies set secure=True and host-only domain for __Host-
+    cks = cookies.build_playwright_cookies(
+        "__Secure-3PSID=sec1; __Host-next=host1; SID=plain1",
+        "youtube",
+        "https://www.youtube.com/watch?v=abc",
+    )
+    by_name = {c["name"]: c for c in cks}
+    assert by_name["__Secure-3PSID"] == {
+        "name": "__Secure-3PSID",
+        "value": "sec1",
+        "domain": ".youtube.com",
+        "path": "/",
+        "secure": True,
+    }
+    assert by_name["__Host-next"] == {
+        "name": "__Host-next",
+        "value": "host1",
+        "domain": "youtube.com",
+        "path": "/",
+        "secure": True,
+    }
+    assert by_name["SID"] == {
+        "name": "SID",
+        "value": "plain1",
+        "domain": ".youtube.com",
+        "path": "/",
+    }
+
+    # yt-dlp should only receive opts["proxy"] when OMNIDOWN_HTTP_PROXY is explicitly set (not standard HTTPS_PROXY)
+    _clear_net_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "direct.local")
+    seen_opts: list[dict] = []
+
+    class _FakeYDL:
+        def __init__(self, opts):
+            seen_opts.append(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"id": "1", "title": "t"}
+
+    monkeypatch.setattr(universal_ytdlp.yt_dlp, "YoutubeDL", _FakeYDL)
+    universal_ytdlp._extract_sync("https://example.com/v", None)
+    assert "proxy" not in seen_opts[-1]
+    monkeypatch.setenv("OMNIDOWN_HTTP_PROXY", "http://127.0.0.1:6152")
+    universal_ytdlp._extract_sync("https://example.com/v", None)
+    assert seen_opts[-1]["proxy"] == "http://127.0.0.1:6152"

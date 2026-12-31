@@ -178,11 +178,11 @@ jobs:
           chmod +x "$APP_BUNDLE/Contents/MacOS/deno"
           "$APP_BUNDLE/Contents/MacOS/deno" --version
 
-          # Re-sign embedded binaries and the full .app bundle so the code directory seal
-          # remains intact on Apple Silicon and macOS Keychain access stays valid.
+          # Re-sign embedded binaries and the outer .app bundle inside-out (without --deep,
+          # which would strip/corrupt nested framework signatures) so Apple Silicon seal & Keychain hold.
           codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/omnidown-server"
           codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/deno"
-          codesign --force --deep --sign - \
+          codesign --force --sign - \
             --entitlements client_flutter/macos/Runner/Release.entitlements \
             "$APP_BUNDLE"
           codesign --verify --deep --strict "$APP_BUNDLE"
@@ -235,6 +235,9 @@ jobs:
           Expand-Archive -Path "$env:TEMP/deno-win.zip" -DestinationPath "$env:TEMP/deno-win" -Force
           Copy-Item "$env:TEMP/deno-win/deno.exe" -Destination "$releaseDir/deno.exe"
           & "$releaseDir/deno.exe" --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled deno.exe --version failed with exit code $LASTEXITCODE"
+          }
           Compress-Archive -Path "$releaseDir/*" -DestinationPath OmniDown-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:

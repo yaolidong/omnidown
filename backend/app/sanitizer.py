@@ -172,6 +172,17 @@ def _is_forbidden_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_forbidden_ip(str(ip.ipv4_mapped), allow_fake_ip=allow_fake_ip)
+        if ip.sixtofour is not None:
+            return _is_forbidden_ip(str(ip.sixtofour), allow_fake_ip=allow_fake_ip)
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if _is_forbidden_ip(str(server_ip), allow_fake_ip=allow_fake_ip) or _is_forbidden_ip(
+                str(client_ip), allow_fake_ip=allow_fake_ip
+            ):
+                return True
     if allow_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_NET:
         return False
     return (
@@ -210,8 +221,18 @@ def _is_non_canonical_ip_literal(host_lower: str) -> bool:
         return False
 
 
+_UNICODE_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
 def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     """SSRF guard: allow only public HTTP/HTTPS URLs."""
+    scheme_sep = (url or "").find("://")
+    if scheme_sep > 0:
+        rest = url[scheme_sep + 3 :]
+        authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+        if "\\" in authority:
+            raise ValueError("Backslash in URL authority is not permitted")
+
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
@@ -219,11 +240,30 @@ def validate_public_url(url: str, *, resolve_dns: bool = True) -> str:
     if not host:
         raise ValueError("URL is missing a hostname")
 
-    host_lower = host.lower().strip("[]").rstrip(".")
-    if not host_lower or "%" in host_lower:
+    raw_host = host.strip("[]")
+    if not raw_host or "%" in raw_host or "\\" in raw_host:
         raise ValueError("URL is missing a valid hostname")
 
-    # Canonical IP literal check (always strict: never allow literal private/reserved/Fake-IP addresses)
+    # Canonical IPv6 literal check before IDNA normalization (colons are invalid in IDNA).
+    if ":" in raw_host:
+        try:
+            ipaddress.IPv6Address(raw_host)
+        except ValueError as exc:
+            raise ValueError("Invalid IPv6 literal in URL") from exc
+        if _is_forbidden_ip(raw_host, allow_fake_ip=False):
+            raise ValueError(f"Private or reserved IP is not permitted: {raw_host}")
+        return url
+
+    # Normalize fullwidth/ideographic Unicode dots and apply IDNA BEFORE literal/internal checks.
+    normalized = raw_host.translate(_UNICODE_DOTS)
+    try:
+        host_lower = normalized.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise ValueError("Invalid internationalized hostname") from exc
+    if not host_lower:
+        raise ValueError("URL is missing a valid hostname")
+
+    # Canonical IPv4 literal check (always strict: never allow literal private/reserved/Fake-IP addresses)
     literal_ip = None
     try:
         literal_ip = ipaddress.ip_address(host_lower)
@@ -298,6 +338,54 @@ def build_safe_async_client(**kwargs: Any) -> httpx.AsyncClient:
         if explicit_proxy:
             kwargs["proxy"] = explicit_proxy
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
+
+
+async def safe_session_get(
+    session: Any,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    allowed_cookie_domains: tuple[str, ...] = (),
+    validator: Any = None,
+    timeout: float = 15,
+    max_redirects: int = 6,
+) -> Any:
+    """Perform a curl_cffi GET with hop-by-hop SSRF validation and cross-domain Cookie stripping."""
+    from urllib.parse import urljoin
+
+    check_url = validator or validate_public_url
+    current = url
+    base_headers = dict(headers or {})
+    for _ in range(max_redirects + 1):
+        check_url(current)
+        host = (urlparse(current).hostname or "").lower().rstrip(".")
+        req_headers = dict(base_headers)
+        if allowed_cookie_domains:
+            if not any(host == d or host.endswith(f".{d}") for d in allowed_cookie_domains):
+                for k in list(req_headers.keys()):
+                    if k.lower() == "cookie":
+                        req_headers.pop(k, None)
+        resp = await session.get(
+            current,
+            headers=req_headers,
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        status = getattr(resp, "status_code", 200)
+        resp_headers = getattr(resp, "headers", None) or {}
+        loc = None
+        if hasattr(resp_headers, "get"):
+            loc = resp_headers.get("location") or resp_headers.get("Location")
+        if status in (301, 302, 303, 307, 308) and loc:
+            next_url = urljoin(current, str(loc).strip())
+            check_url(next_url)
+            current = next_url
+            continue
+        resp_url = str(getattr(resp, "url", "") or current)
+        if resp_url.startswith(("http://", "https://")):
+            check_url(resp_url)
+        return resp
+    raise RuntimeError("重定向次数过多")
 
 
 

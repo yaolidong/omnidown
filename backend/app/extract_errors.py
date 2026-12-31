@@ -36,9 +36,17 @@ def redact_error(message: str) -> str:
     def _strip(match: re.Match[str]) -> str:
         raw = match.group(0)
         trailing = ""
-        while raw and raw[-1] in "),.;]":
-            trailing = raw[-1] + trailing
-            raw = raw[:-1]
+        while raw:
+            last = raw[-1]
+            if last in "),.;":
+                trailing = last + trailing
+                raw = raw[:-1]
+            elif last == "]" and raw.count("[") < raw.count("]"):
+                # Strip only unmatched closing brackets, preserving IPv6 literals like "[::1]".
+                trailing = last + trailing
+                raw = raw[:-1]
+            else:
+                break
         try:
             parts = urlsplit(raw)
             host = parts.hostname or ""
@@ -54,7 +62,7 @@ def redact_error(message: str) -> str:
                 netloc = parts.netloc.rsplit("@", 1)[-1]
             return urlunsplit((parts.scheme, netloc, parts.path, "", "")) + trailing
         except ValueError:
-            cleaned = re.sub(r"://[^/@\s]+@", "://", raw).split("?", 1)[0].split("#", 1)[0]
+            cleaned = re.sub(r"://[^/\s]+@", "://", raw).split("?", 1)[0].split("#", 1)[0]
             return cleaned + trailing
 
     return _URL.sub(_strip, message or "")

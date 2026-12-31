@@ -582,6 +582,10 @@ async def _maybe_prefetch_for_socks(
         )
         if joined:
             return joined
+        raise MediaError(
+            "processing",
+            "当前 SOCKS5 代理模式暂不支持加密或复杂 HLS（.m3u8）流，请改用 HTTP 代理或直连模式。",
+        )
     dst = os.path.join(tmp_dir, filename)
     return await http_prefetch_file(url_or_path, dst, headers=headers)
 
@@ -655,11 +659,6 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
         validate_public_url(audio_mux_target)
 
     is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
-    if is_hls and not audio_mux_target:
-        joined = await concurrent_hls_prefetch_ts(entry.target_url, entry.headers, tmp_dir)
-        if joined:
-            input_target = joined
-
     if is_socks_proxy():
         input_target = await _maybe_prefetch_for_socks(
             input_target, entry.headers, tmp_dir, "socks_video.bin", is_hls=is_hls
@@ -668,6 +667,10 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
             audio_mux_target = await _maybe_prefetch_for_socks(
                 audio_mux_target, entry.headers, tmp_dir, "socks_audio.bin"
             )
+    elif is_hls and not audio_mux_target:
+        joined = await concurrent_hls_prefetch_ts(entry.target_url, entry.headers, tmp_dir)
+        if joined:
+            input_target = joined
 
     need_reencode = False
     if force_h264:
@@ -1243,8 +1246,10 @@ async def _process_job(
         is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
         is_audio_mode = mode in _AUDIO_FORMAT_META
 
-        # High-speed pre-fetch (Aria2 multi-connection or concurrent HLS) for full-stream jobs
-        if not is_clip and req.use_aria2:
+        # High-speed pre-fetch (Aria2 multi-connection or concurrent HLS) for full-stream jobs.
+        # Under SOCKS5 proxy, skip here and let the dedicated SOCKS5 prefetch block below handle
+        # both regular streams and HLS playlists once without redundant fetches.
+        if not is_clip and req.use_aria2 and not is_socks_proxy():
             if is_audio_mode and audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
                 job.stage = "Aria2 多线程高速预拉纯音频流…"
                 local_aud = await aria2_prefetch_file(

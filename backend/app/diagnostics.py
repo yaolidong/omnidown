@@ -35,6 +35,7 @@ def _dns_status() -> str:
 
 
 def _probe_deno(deno_bin: str) -> bool:
+    """Return True when Deno runs cleanly and meets yt-dlp's minimum version (>= 2.3.0)."""
     try:
         result = subprocess.run(
             [deno_bin, "--version"],
@@ -43,7 +44,13 @@ def _probe_deno(deno_bin: str) -> bool:
             timeout=3,
             check=False,
         )
-        return result.returncode == 0
+        if result.returncode != 0:
+            return False
+        m = re.search(r"\bdeno\s+(\d+)\.(\d+)(?:\.(\d+))?", result.stdout or "", re.IGNORECASE)
+        if not m:
+            return False
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+        return ver >= (2, 3, 0)
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -61,10 +68,17 @@ def js_solver_available() -> bool:
 
 
 def js_runtime_available() -> bool:
-    """True when Deno executes cleanly (--version rc=0), or Node reports major version >= 22."""
-    deno = resolve_deno() or shutil.which("deno")
-    if deno and _probe_deno(deno):
-        return True
+    """True when Deno executes cleanly (>= 2.3.0), or Node reports major version >= 22."""
+    candidates: list[str] = []
+    resolved = resolve_deno()
+    if resolved:
+        candidates.append(resolved)
+    which_deno = shutil.which("deno")
+    if which_deno and which_deno not in candidates:
+        candidates.append(which_deno)
+    for deno in candidates:
+        if _probe_deno(deno):
+            return True
     node = shutil.which("node")
     if not node:
         return False
