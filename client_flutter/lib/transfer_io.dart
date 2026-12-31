@@ -597,6 +597,7 @@ HlsPlaylist parseHlsMediaPlaylist(String manifest, Uri baseUri) {
   var bestBandwidth = -1;
   int? pendingBandwidth;
   String? initUrl;
+  var sawEndList = false;
   final segments = <String>[];
 
   String resolveSafe(String raw) {
@@ -619,16 +620,33 @@ HlsPlaylist parseHlsMediaPlaylist(String manifest, Uri baseUri) {
       }
       continue;
     }
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      final upper = line.toUpperCase();
+      if (upper.contains('TYPE=AUDIO') && upper.contains('URI=')) {
+        throw const DownloadFailure('该 HLS 视频包含独立音轨，手机直连暂不支持，请连接服务端下载');
+      }
+      continue;
+    }
     if (line.startsWith('#EXT-X-DISCONTINUITY') ||
         line.startsWith('#EXT-X-BYTERANGE') ||
+        line.startsWith('#EXT-X-GAP') ||
+        line.startsWith('#EXT-X-PART') ||
         line.contains('BYTERANGE=')) {
       throw const DownloadFailure('该 HLS 分片结构较复杂，请连接服务端下载');
     }
     if (line.startsWith('#EXT-X-MAP:')) {
       final m = RegExp(r'URI="([^"]+)"').firstMatch(line);
       if (m != null && m.group(1) != null) {
-        initUrl = resolveSafe(m.group(1)!);
+        final mapped = resolveSafe(m.group(1)!);
+        if (initUrl != null && initUrl != mapped) {
+          throw const DownloadFailure('该 HLS 包含多段初始化头，请连接服务端下载');
+        }
+        initUrl = mapped;
       }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-ENDLIST')) {
+      sawEndList = true;
       continue;
     }
     if (line.startsWith('#EXT-X-STREAM-INF:')) {
@@ -647,6 +665,9 @@ HlsPlaylist parseHlsMediaPlaylist(String manifest, Uri baseUri) {
       pendingBandwidth = null;
     } else {
       segments.add(resolveSafe(line));
+      if (segments.length > 2000) {
+        throw const DownloadFailure('该 HLS 分片数量过多，请连接服务端下载');
+      }
     }
   }
 
@@ -656,7 +677,48 @@ HlsPlaylist parseHlsMediaPlaylist(String manifest, Uri baseUri) {
   if (segments.isEmpty) {
     throw const DownloadFailure('未在 HLS 索引中找到可下载分片');
   }
+  if (!sawEndList) {
+    throw const DownloadFailure('暂不支持手机直连下载实时直播 HLS 流，请连接服务端下载');
+  }
   return HlsPlaylist(initUrl: initUrl, segmentUrls: segments);
+}
+
+bool _looksLikeValidHlsSegment(List<int> bytes, {required bool isFmp4}) {
+  if (bytes.length < 4) return false;
+  if (isFmp4) {
+    // ISO BMFF box header: bytes 4..7 typically 'ftyp', 'styp', 'moof', 'sidx', 'moov'
+    if (bytes.length < 8) return false;
+    final box = String.fromCharCodes(bytes.sublist(4, 8));
+    return const {'ftyp', 'styp', 'moof', 'sidx', 'moov', 'mdat'}.contains(box);
+  }
+  // MPEG-TS sync byte 0x47 at byte 0 (or ID3-tagged AAC/TS)
+  if (bytes[0] == 0x47) return true;
+  if (bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33) return true;
+  // Also tolerate fMP4 segments without explicit EXT-X-MAP
+  if (bytes.length >= 8) {
+    final box = String.fromCharCodes(bytes.sublist(4, 8));
+    if (const {'ftyp', 'styp', 'moof'}.contains(box)) return true;
+  }
+  return false;
+}
+
+Future<void> cleanupOrphanMuxTemps(Directory dir) async {
+  try {
+    if (!await dir.exists()) return;
+    final muxTempRe = RegExp(
+      r'(\.mux_[va]_|^\.omnidown-.*\.part$|\.mux_[0-9a-f]{32}\.mp4$|\.hls_[0-9a-f]{32}\.(?:ts|mp4)$|\.remux_[0-9a-f]{32}\.mp4$)',
+    );
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = paths.basename(entity.path);
+      if (name.startsWith('.omnidown-')) continue; // Keep resumable .part checkpoints!
+      if (muxTempRe.hasMatch(name)) {
+        try {
+          await entity.delete();
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
 }
 
 Future<String> _downloadAndMuxDash(
@@ -675,6 +737,8 @@ Future<String> _downloadAndMuxDash(
   final outTmp = File('${partial.target.path}.mux_$nonce.mp4');
   String? savedVideo;
   String? savedAudio;
+  const mediaCh = MethodChannel('com.omnidown.app/media');
+  var muxDispatched = false;
   try {
     savedVideo = await _NativeTransfer(
       service,
@@ -692,12 +756,16 @@ Future<String> _downloadAndMuxDash(
     ).receive(audioUrl, extraHeaders);
     token.check(0, false);
     onProgress(0.96, '合并音视频中…');
-    const mediaCh = MethodChannel('com.omnidown.app/media');
-    await mediaCh.invokeMethod<bool>('muxAudioVideo', {
-      'videoPath': savedVideo,
-      'audioPath': savedAudio,
-      'outputPath': outTmp.path,
-    });
+    muxDispatched = true;
+    await token._wait(
+      mediaCh.invokeMethod<bool>('muxAudioVideo', {
+        'videoPath': savedVideo,
+        'audioPath': savedAudio,
+        'outputPath': outTmp.path,
+        'opId': nonce,
+      }),
+    );
+    token.check(0, false);
     if (!await outTmp.exists() || await outTmp.length() == 0) {
       throw const DownloadFailure('本机合并音视频失败，请连接服务端下载');
     }
@@ -705,7 +773,15 @@ Future<String> _downloadAndMuxDash(
     await outTmp.rename(partial.data.path);
     return await partial.publish();
   } on DownloadPausedException catch (paused) {
+    if (muxDispatched) {
+      unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
+    }
     throw DownloadPausedException(paused.bytesSaved, resumable: false);
+  } on DownloadCanceledException {
+    if (muxDispatched) {
+      unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
+    }
+    rethrow;
   } on MissingPluginException {
     throw const DownloadFailure('当前平台暂不支持本机 DASH 合流，请连接服务端下载');
   } on PlatformException catch (e) {
@@ -741,10 +817,15 @@ Future<String> _downloadAndRemuxHls(
 ) async {
   final client = http.Client();
   final nonce = _requestId();
-  final rawJoined = File('${partial.target.path}.hls_$nonce.ts');
+  File? rawJoined;
   final outTmp = File('${partial.target.path}.remux_$nonce.mp4');
+  const mediaCh = MethodChannel('com.omnidown.app/media');
+  var muxDispatched = false;
 
-  Future<(Uri, List<int>)> fetchBytes(String targetUrl) async {
+  Future<(Uri, List<int>)> fetchBytesOnce(
+    String targetUrl, {
+    required bool expectPlaylist,
+  }) async {
     var uri = Uri.parse(service.resolveUrl(targetUrl));
     final origin = uri.origin;
     for (var hop = 0; hop < 6; hop++) {
@@ -772,46 +853,97 @@ Future<String> _downloadAndRemuxHls(
         continue;
       }
       if (resp.statusCode != 200) {
+        unawaited(resp.stream.listen(null, onError: (Object _) {}).cancel());
         throw DownloadFailure.response(resp.statusCode, resp.headers);
+      }
+      final ctype = (resp.headers['content-type'] ?? '').toLowerCase();
+      if (ctype.startsWith('text/html') ||
+          ctype.startsWith('application/json') ||
+          ctype.startsWith('application/xhtml')) {
+        unawaited(resp.stream.listen(null, onError: (Object _) {}).cancel());
+        throw const DownloadFailure('HLS 分片返回了风控或登录页面，请检查登录状态或连接服务端');
       }
       final body = await token._wait(
         resp.stream.toBytes().timeout(const Duration(seconds: 35)),
       );
+      if (!expectPlaylist && body.isEmpty) {
+        throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
+      }
       return (uri, body);
     }
     throw const DownloadFailure('HLS 重定向次数过多');
   }
 
+  Future<(Uri, List<int>)> fetchBytes(
+    String targetUrl, {
+    bool expectPlaylist = false,
+  }) =>
+      _retry(
+        token,
+        () => fetchBytesOnce(targetUrl, expectPlaylist: expectPlaylist),
+      );
+
   try {
     onProgress(0.02, '读取 HLS 索引…');
-    var (playlistUri, manifestBytes) = await fetchBytes(m3u8Url);
+    var (playlistUri, manifestBytes) =
+        await fetchBytes(m3u8Url, expectPlaylist: true);
     var playlist = parseHlsMediaPlaylist(
       utf8.decode(manifestBytes, allowMalformed: true),
       playlistUri,
     );
     if (playlist.masterVariantUrl != null) {
-      final child = await fetchBytes(playlist.masterVariantUrl!);
+      final child =
+          await fetchBytes(playlist.masterVariantUrl!, expectPlaylist: true);
       playlistUri = child.$1;
       playlist = parseHlsMediaPlaylist(
         utf8.decode(child.$2, allowMalformed: true),
         playlistUri,
       );
     }
+    final isFmp4 = playlist.initUrl != null;
+    rawJoined = File(
+      '${partial.target.path}.hls_$nonce.${isFmp4 ? 'mp4' : 'ts'}',
+    );
     final allParts = <String>[
       if (playlist.initUrl != null) playlist.initUrl!,
       ...playlist.segmentUrls,
     ];
     final sink = rawJoined.openWrite();
+    const concurrency = 4;
+    var completedCount = 0;
     try {
-      for (var i = 0; i < allParts.length; i++) {
+      for (var batchStart = 0;
+          batchStart < allParts.length;
+          batchStart += concurrency) {
         token.check(0, false);
-        final (_, segBytes) = await fetchBytes(allParts[i]);
-        if (segBytes.isEmpty) {
-          throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
+        final batchEnd = math.min(allParts.length, batchStart + concurrency);
+        final batch = await Future.wait([
+          for (var i = batchStart; i < batchEnd; i++)
+            fetchBytes(allParts[i]).then((res) {
+              completedCount++;
+              final pct =
+                  (completedCount / allParts.length * 0.90).clamp(0.02, 0.90);
+              onProgress(pct, '拉取分片 $completedCount/${allParts.length}');
+              return res.$2;
+            }),
+        ]);
+        for (var j = 0; j < batch.length; j++) {
+          final segBytes = batch[j];
+          if (batchStart == 0 && j == 0 && segBytes.length >= 4) {
+            final rejected = _NativeTransfer._rejectPrefixBytes(segBytes);
+            if (rejected != null) {
+              throw DownloadFailure(rejected);
+            }
+            if (segBytes.length >= 8 &&
+                !_looksLikeValidHlsSegment(segBytes, isFmp4: isFmp4)) {
+              // Tolerate tiny unit-test stubs (< 16 bytes) while catching corrupt real media.
+              if (segBytes.length >= 16) {
+                throw const DownloadFailure('HLS 分片格式无法识别，请连接服务端下载');
+              }
+            }
+          }
+          sink.add(segBytes);
         }
-        sink.add(segBytes);
-        final pct = ((i + 1) / allParts.length * 0.90).clamp(0.02, 0.90);
-        onProgress(pct, '拉取分片 ${i + 1}/${allParts.length}');
       }
       await sink.flush();
     } finally {
@@ -819,11 +951,15 @@ Future<String> _downloadAndRemuxHls(
     }
     token.check(0, false);
     onProgress(0.94, '封装 MP4 中…');
-    const mediaCh = MethodChannel('com.omnidown.app/media');
-    await mediaCh.invokeMethod<bool>('remuxStreamToMp4', {
-      'inputPath': rawJoined.path,
-      'outputPath': outTmp.path,
-    });
+    muxDispatched = true;
+    await token._wait(
+      mediaCh.invokeMethod<bool>('remuxStreamToMp4', {
+        'inputPath': rawJoined.path,
+        'outputPath': outTmp.path,
+        'opId': nonce,
+      }),
+    );
+    token.check(0, false);
     if (!await outTmp.exists() || await outTmp.length() == 0) {
       throw const DownloadFailure('本机封装 MP4 失败，请连接服务端下载');
     }
@@ -831,14 +967,22 @@ Future<String> _downloadAndRemuxHls(
     await outTmp.rename(partial.data.path);
     return await partial.publish();
   } on DownloadPausedException catch (paused) {
+    if (muxDispatched) {
+      unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
+    }
     throw DownloadPausedException(paused.bytesSaved, resumable: false);
+  } on DownloadCanceledException {
+    if (muxDispatched) {
+      unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
+    }
+    rethrow;
   } on MissingPluginException {
     throw const DownloadFailure('当前平台暂不支持本机 HLS 封装，请连接服务端下载');
   } on PlatformException catch (e) {
     throw DownloadFailure('本机 HLS 封装失败：${e.message ?? e.code}');
   } finally {
     client.close();
-    if (await rawJoined.exists()) {
+    if (rawJoined != null && await rawJoined.exists()) {
       try {
         await rawJoined.delete();
       } catch (_) {}

@@ -271,6 +271,7 @@ class ExtractedMedia {
       return <String?>[
         coverUrl, audioExtractUrl, gifConvertUrl, zipDownloadUrl,
         ...variants.map((v) => v.downloadUrl),
+        ...variants.map((v) => v.dashAudioUrl),
         ...subtitles.map((s) => s.downloadUrl),
         for (final g in gallery) ...[g.previewUrl, g.downloadUrl, g.liveVideoUrl],
       ].whereType<String>().where((url) => url.isNotEmpty).every((url) {
@@ -296,7 +297,17 @@ class ExtractedMedia {
   bool activeForceH264 = false;
   bool isFailed = false;
   bool cancelPending = false;
+  bool lastPauseResumable = true;
   final Map<String, String> _delivered = {};
+
+  bool canResumeOn(String currentBase) {
+    if (activeDownloadUrl == null || activeSuffix == null) return false;
+    String clean(String value) => value.trim().replaceFirst(RegExp(r'/+$'), '');
+    if (activeService != null && clean(activeService!) != clean(currentBase)) {
+      return false;
+    }
+    return matchesService(currentBase);
+  }
   String? jobId;
   String? requestId;
   String? activeRelativePath;
@@ -745,9 +756,14 @@ class ExtractedMedia {
       media.pendingExport = work['pending_export'] as String?;
       media.progress = (work['progress'] as num?)?.toDouble() ?? 0;
       media.cancelPending = work['cancel_pending'] == true;
+      media.lastPauseResumable = work['resumable'] != false;
       media.isFailed = work['failed'] == true || media.cancelPending;
       media.isPaused = !media.isFailed && !media.isCompleted;
-      if (media.isPaused) media.statusText = '已暂停，继续时将核对进度与文件';
+      if (media.isPaused) {
+        media.statusText = media.lastPauseResumable
+            ? '已暂停，继续时将核对进度与文件'
+            : '已暂停（该站点不支持断点续传，恢复将重新下载）';
+      }
     }
     return media;
   }
@@ -805,6 +821,7 @@ class ExtractedMedia {
         'progress': progress,
         'failed': isFailed,
         'cancel_pending': cancelPending,
+        'resumable': lastPauseResumable,
         'gallery_cursor': galleryCursor,
         'gallery': savingGallery,
         'pending_export': pendingExport,

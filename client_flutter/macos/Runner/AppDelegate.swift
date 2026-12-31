@@ -17,6 +17,12 @@ class AppDelegate: FlutterAppDelegate {
     return true
   }
 
+  override func applicationWillTerminate(_ notification: Notification) {
+    // Notify Flutter synchronously to stop the sidecar and persist queue before exit.
+    MainFlutterWindow.notifyWillTerminate()
+    super.applicationWillTerminate(notification)
+  }
+
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
   }

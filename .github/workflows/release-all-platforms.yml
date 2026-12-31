@@ -145,6 +145,7 @@ jobs:
             --collect-submodules uvicorn \
             --collect-all curl_cffi \
             --collect-all imageio_ffmpeg \
+            --collect-all yt_dlp_ejs \
             backend/sidecar_entry.py
       - uses: subosito/flutter-action@v2
         with:
@@ -155,13 +156,37 @@ jobs:
           flutter config --enable-macos-desktop
           flutter pub get
           flutter build macos --release
-      - name: Embed Sidecar & Package DMG
+      - name: Embed Sidecar, Bundle Deno, Re-Sign & Package DMG
         run: |
+          set -euo pipefail
           mkdir -p dmg_staging
           cp -R client_flutter/build/macos/Build/Products/Release/*.app dmg_staging/
           APP_BUNDLE=$(ls -d dmg_staging/*.app | head -n 1)
           cp dist/omnidown-server "$APP_BUNDLE/Contents/MacOS/omnidown-server"
           chmod +x "$APP_BUNDLE/Contents/MacOS/omnidown-server"
+
+          # Bundle single-binary Deno for out-of-the-box YouTube JS challenge support on macOS.
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ]; then
+            DENO_ZIP="deno-aarch64-apple-darwin.zip"
+          else
+            DENO_ZIP="deno-x86_64-apple-darwin.zip"
+          fi
+          curl -fsSL "https://github.com/denoland/deno/releases/latest/download/${DENO_ZIP}" -o /tmp/deno.zip
+          unzip -o /tmp/deno.zip -d /tmp/deno_bin
+          cp /tmp/deno_bin/deno "$APP_BUNDLE/Contents/MacOS/deno"
+          chmod +x "$APP_BUNDLE/Contents/MacOS/deno"
+          "$APP_BUNDLE/Contents/MacOS/deno" --version
+
+          # Re-sign embedded binaries and the full .app bundle so the code directory seal
+          # remains intact on Apple Silicon and macOS Keychain access stays valid.
+          codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/omnidown-server"
+          codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/deno"
+          codesign --force --deep --sign - \
+            --entitlements client_flutter/macos/Runner/Release.entitlements \
+            "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
           ln -s /Applications dmg_staging/Applications
           hdiutil create -volname "OmniDown" -srcfolder dmg_staging -ov -format UDZO OmniDown-macOS.dmg
       - uses: actions/upload-artifact@v4
@@ -189,6 +214,7 @@ jobs:
             --collect-submodules uvicorn `
             --collect-all curl_cffi `
             --collect-all imageio_ffmpeg `
+            --collect-all yt_dlp_ejs `
             backend/sidecar_entry.py
       - uses: subosito/flutter-action@v2
         with:
@@ -199,11 +225,17 @@ jobs:
           flutter config --enable-windows-desktop
           flutter pub get
           flutter build windows --release
-      - name: Embed Sidecar & Package ZIP
+      - name: Embed Sidecar, Bundle Deno & Package ZIP
         shell: pwsh
         run: |
-          Copy-Item dist/omnidown-server.exe -Destination client_flutter/build/windows/x64/runner/Release/omnidown-server.exe
-          Compress-Archive -Path client_flutter/build/windows/x64/runner/Release/* -DestinationPath OmniDown-Windows-x64.zip
+          $ErrorActionPreference = "Stop"
+          $releaseDir = "client_flutter/build/windows/x64/runner/Release"
+          Copy-Item dist/omnidown-server.exe -Destination "$releaseDir/omnidown-server.exe"
+          Invoke-WebRequest -Uri "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -OutFile "$env:TEMP/deno-win.zip"
+          Expand-Archive -Path "$env:TEMP/deno-win.zip" -DestinationPath "$env:TEMP/deno-win" -Force
+          Copy-Item "$env:TEMP/deno-win/deno.exe" -Destination "$releaseDir/deno.exe"
+          & "$releaseDir/deno.exe" --version
+          Compress-Archive -Path "$releaseDir/*" -DestinationPath OmniDown-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: OmniDown-Windows-x64

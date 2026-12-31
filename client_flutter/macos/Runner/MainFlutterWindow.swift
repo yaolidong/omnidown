@@ -3,10 +3,15 @@ import FlutterMacOS
 import Security
 
 class MainFlutterWindow: NSWindow, NSDraggingDestination {
+  private static weak var sharedDesktopChannel: FlutterMethodChannel?
   private var desktopChannel: FlutterMethodChannel?
   private var vaultChannel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
   private let keychainService = "com.omnidown.omnidownClient.vault"
+
+  static func notifyWillTerminate() {
+    sharedDesktopChannel?.invokeMethod("onAppWillTerminate", arguments: nil)
+  }
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -22,6 +27,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
     self.desktopChannel = channel
+    MainFlutterWindow.sharedDesktopChannel = channel
 
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
@@ -112,8 +118,8 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
       }
     }
 
-    // Enable Downie-style URL & text drag-and-drop onto the macOS window
-    self.registerForDraggedTypes([.URL, .string])
+    // Enable Downie-style URL, text, and .webloc/.url/.txt file drag-and-drop onto the macOS window
+    self.registerForDraggedTypes([.URL, .string, .fileURL])
     self.setupMenuBarStatusItem()
 
     super.awakeFromNib()
@@ -168,8 +174,42 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
     return .copy
   }
 
+  private func extractUrlFromDroppedFile(_ fileUrl: URL) -> String? {
+    let ext = fileUrl.pathExtension.lowercased()
+    if ext == "webloc" {
+      if let data = try? Data(contentsOf: fileUrl),
+         let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+         let raw = plist["URL"] as? String, !raw.isEmpty {
+        return raw
+      }
+    } else if ext == "url" || ext == "txt" {
+      if let content = try? String(contentsOf: fileUrl, encoding: .utf8) {
+        if ext == "url" {
+          for line in content.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("url=") {
+              return String(trimmed.dropFirst(4))
+            }
+          }
+        } else {
+          let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty { return String(trimmed.prefix(4096)) }
+        }
+      }
+    }
+    return nil
+  }
+
   @objc func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     let pb = sender.draggingPasteboard
+    if let fileUrls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+       !fileUrls.isEmpty {
+      let extracted = fileUrls.compactMap { extractUrlFromDroppedFile($0) }
+      if !extracted.isEmpty {
+        self.desktopChannel?.invokeMethod("onDroppedText", arguments: extracted.joined(separator: "\n"))
+        return true
+      }
+    }
     if let urlStr = pb.string(forType: .URL), !urlStr.isEmpty {
       self.desktopChannel?.invokeMethod("onDroppedText", arguments: urlStr)
       return true

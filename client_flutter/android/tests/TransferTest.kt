@@ -31,6 +31,26 @@ private fun vaultAndCookieTests() {
     check(!CookieMerger.hostMatchesAllowed("accounts.google.com", listOf("https://www.youtube.com")))
     check(!CookieMerger.hasAnyAuthCookie("guest_id=1; ct0=abc", listOf("auth_token")))
     check(CookieMerger.hasAnyAuthCookie("guest_id=1; auth_token=tok; ct0=abc", listOf("auth_token")))
+
+    // B-frame PTS order (I=0, P=100ms, B=33ms, B=66ms) must be preserved for valid MP4 ctts boxes.
+    val base = MuxTiming.computeBaseOffsetUs(listOf(10_000_000L, 10_020_000L))
+    check(base == 10_000_000L)
+    var prevV = Long.MIN_VALUE
+    val videoOut = listOf(10_000_000L, 10_100_000L, 10_033_333L, 10_066_666L).map { raw ->
+        val p = MuxTiming.normalizeVideoPts(raw, base, prevV)
+        prevV = p
+        p
+    }
+    check(videoOut == listOf(0L, 100_000L, 33_333L, 66_666L)) { "B-frame PTS corrupted: $videoOut" }
+    // Audio stays monotonic and preserves initial 20ms offset relative to video.
+    val a1 = MuxTiming.normalizeAudioPts(10_020_000L, base, -1L)
+    val a2 = MuxTiming.normalizeAudioPts(10_020_000L, base, a1)
+    check(a1 == 20_000L && a2 == 20_001L)
+    // Negative elst offset shifts both tracks cleanly above 0.
+    val negBase = MuxTiming.computeBaseOffsetUs(listOf(-40_000L, 0L))
+    check(negBase == -40_000L)
+    check(MuxTiming.normalizeVideoPts(-40_000L, negBase, Long.MIN_VALUE) == 0L)
+    check(MuxTiming.normalizeAudioPts(0L, negBase, -1L) == 40_000L)
 }
 
 private fun fails(block: () -> Unit) = check(runCatching(block).isFailure)

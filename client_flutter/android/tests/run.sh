@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 out=$(mktemp -d ./transfer-test.XXXXXX)
 trap 'rm -rf "$out"' EXIT
 src=app/src/main/kotlin/com/omnidown/omnidown_client
-sources=("$src/Transfers.kt" "$src/VaultCrypto.kt" tests/TransferTest.kt)
+sources=("$src/Transfers.kt" "$src/VaultCrypto.kt" "$src/MuxTiming.kt" tests/TransferTest.kt)
 args=()
 if [[ -n "${ANDROID_JAR:-}" ]]; then
     sources+=("$src/DownloadService.kt" "$src/MediaFiles.kt")

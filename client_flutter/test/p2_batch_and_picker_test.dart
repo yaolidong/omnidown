@@ -174,4 +174,50 @@ void main() {
     expect(pickedCalled, isTrue);
     expect(find.text('/Users/demo/OmniVideos'), findsOneWidget);
   });
+
+  testWidgets('retry-all-failed cancels cancelPending items instead of re-downloading them', (tester) async {
+    tester.view.physicalSize = const Size(1200, 2200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final cancelPendingCard = _mediaJson('BVcancel1', '待确认取消视频', failed: true);
+    (cancelPendingCard['transfer'] as Map<String, dynamic>)['cancel_pending'] = true;
+    (cancelPendingCard['transfer'] as Map<String, dynamic>)['job_id'] = 'job_cancel_1';
+
+    final methods = <String>[];
+    SharedPreferences.setMockInitialValues({
+      'omnidown_server_url': _server,
+      'omnidown_history_v2': jsonEncode([cancelPendingCard]),
+    });
+
+    await http.runWithClient(
+      () async {
+        await tester.pumpWidget(const OmniDownApp());
+        await tester.pump();
+        await tester.pump();
+
+        expect(find.text('重试失败'), findsOneWidget);
+        await tester.tap(find.text('重试失败'));
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 30));
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+        }
+        await tester.pump();
+
+        expect(methods, contains('DELETE /api/v1/jobs/job_cancel_1'));
+        expect(methods.any((m) => m.contains('/api/v1/stream')), isFalse);
+      },
+      () => MockClient.streaming((req, _) async {
+        methods.add('${req.method} ${req.url.path}');
+        return http.StreamedResponse(
+          Stream.value(utf8.encode(jsonEncode({'ok': true, 'version': '3.6.0'}))),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }),
+    );
+  });
 }

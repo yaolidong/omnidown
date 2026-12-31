@@ -112,17 +112,26 @@ class MainActivity : FlutterActivity() {
                         }
                     }.start()
                 }
+                "getAndroidSdkInt" -> {
+                    result.success(Build.VERSION.SDK_INT)
+                }
+                "cancelMux" -> {
+                    val opId = call.argument<String>("opId")
+                    NativeMuxer.cancel(opId)
+                    result.success(true)
+                }
                 "muxAudioVideo" -> {
                     val videoPath = call.argument<String>("videoPath")
                     val audioPath = call.argument<String>("audioPath")
                     val outputPath = call.argument<String>("outputPath")
+                    val opId = call.argument<String>("opId")
                     if (videoPath.isNullOrBlank() || audioPath.isNullOrBlank() || outputPath.isNullOrBlank()) {
                         result.error("invalid_mux_args", "Missing mux path", null)
                         return@setMethodCallHandler
                     }
                     Thread {
                         val outcome = runCatching {
-                            NativeMuxer.muxAudioVideo(videoPath, audioPath, outputPath)
+                            NativeMuxer.muxAudioVideo(videoPath, audioPath, outputPath, opId)
                             true
                         }
                         runOnUiThread {
@@ -135,13 +144,14 @@ class MainActivity : FlutterActivity() {
                 "remuxStreamToMp4" -> {
                     val inputPath = call.argument<String>("inputPath")
                     val outputPath = call.argument<String>("outputPath")
+                    val opId = call.argument<String>("opId")
                     if (inputPath.isNullOrBlank() || outputPath.isNullOrBlank()) {
                         result.error("invalid_mux_args", "Missing remux path", null)
                         return@setMethodCallHandler
                     }
                     Thread {
                         val outcome = runCatching {
-                            NativeMuxer.remuxStreamToMp4(inputPath, outputPath)
+                            NativeMuxer.remuxStreamToMp4(inputPath, outputPath, opId)
                             true
                         }
                         runOnUiThread {

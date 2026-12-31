@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -103,6 +104,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final FocusNode _inputFocus = FocusNode();
   final OmniDownSidecarManager _sidecar = OmniDownSidecarManager();
   final CredentialVault _vault = const CredentialVault();
+  late final AppLifecycleListener _lifecycleListener;
   late OmniDownApiService _api;
 
   final List<_QueueEntry> _queue = [];
@@ -137,6 +139,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lifecycleListener = AppLifecycleListener(
+      onExitRequested: () async {
+        await _shutdownGracefully();
+        return AppExitResponse.exit;
+      },
+    );
     _inputFocus.addListener(() {
       if (mounted) setState(() => _inputFocused = _inputFocus.hasFocus);
     });
@@ -144,8 +152,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _initStateAsync();
   }
 
+  Future<void> _shutdownGracefully() async {
+    for (final tok in _activeTokens.values) {
+      tok.pause();
+    }
+    try {
+      await _persistHistory().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    await _sidecar.stopGracefully();
+  }
+
   @override
   void dispose() {
+    _lifecycleListener.dispose();
     WidgetsBinding.instance.removeObserver(this);
     for (final tok in _activeTokens.values) {
       tok.pause();
@@ -281,6 +300,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _setupDesktopChannel();
 
     await _sidecar.ensureLocalBackendIfNeeded(_api.baseUrl);
+    if (_isAndroid &&
+        _runningDownloads == 0 &&
+        !Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(
+        _api.resolveDownloadDirectory().then((dir) => cleanupOrphanMuxTemps(dir)).catchError((_) {}),
+      );
+    }
     await _refreshHealth();
     await _checkClipboardForLinks();
   }
@@ -343,6 +369,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (text.isNotEmpty) {
           _handleIncomingExternalText(text, '菜单栏剪贴板极速解析中…');
         }
+      } else if (call.method == 'onAppWillTerminate') {
+        for (final tok in _activeTokens.values) {
+          tok.pause();
+        }
+        unawaited(_persistHistory());
+        _sidecar.dispose();
       }
     });
   }
@@ -681,31 +713,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void _downloadDefault(ExtractedMedia item) {
+  bool _downloadDefault(ExtractedMedia item) {
     final selected = item.selectedIndex;
     final choice = item.selectedOutput(_preset, selected);
     if (selected == null && _preset != 'audio' &&
         item.mediaKind == 'gallery' && item.gallery.isNotEmpty) {
       if (_isAndroid || item.zipDownloadUrl == null) {
-        _saveAllGalleryToAlbum(item);
-        return;
+        return _saveAllGalleryToAlbum(item);
       }
       if (item.zipDownloadUrl != null) {
-        _enqueueDownload(
+        return _enqueueDownload(
           item,
           item.zipDownloadUrl!,
           '_gallery.zip',
           quality: 'ZIP',
           isVideo: false,
         );
-        return;
       }
     }
     if (choice == null) {
       _showSnack('没有可用音轨，请手动选择其他格式', isError: true);
-      return;
+      return false;
     }
-    _enqueueDownload(item, choice.url, choice.suffix,
+    return _enqueueDownload(item, choice.url, choice.suffix,
         quality: choice.quality, isVideo: choice.isVideo);
   }
 
@@ -718,10 +748,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void _saveAllGalleryToAlbum(ExtractedMedia item) {
-    if (item.gallery.isEmpty) return;
+  bool _saveAllGalleryToAlbum(ExtractedMedia item) {
+    if (item.gallery.isEmpty) return false;
     final first = item.albumOutputs.first;
-    _enqueueDownload(
+    return _enqueueDownload(
       item,
       first.url,
       first.suffix,
@@ -731,7 +761,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  void _enqueueDownload(
+  bool _enqueueDownload(
     ExtractedMedia item,
     String relativeUrl,
     String suffix, {
@@ -742,20 +772,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }) {
     if (!item.matchesService(_api.baseUrl)) {
       _showSnack(_sourceWarning(item), isError: true);
-      return;
+      return false;
     }
     if (kIsWeb) {
       _showSnack('Web 版请直接使用内置 Web/PWA 界面下载');
-      return;
+      return false;
     }
     if (item.hasPendingWork) {
       _showSnack('请先继续或取消当前任务，再下载其他规格');
-      return;
+      return false;
     }
     final convert = !album && isVideo && _forceH264 && jobPayload == null;
     if (convert && !_canProcessVideo(item, relativeUrl)) {
       _showSnack('此直链不支持 H.264 转码，请连接服务端重新解析或关闭 H.264 保存原片', isError: true);
-      return;
+      return false;
     }
     item
       ..activeIsVideo = isVideo
@@ -772,6 +802,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ..savingGallery = album
       ..galleryCursor = 0;
     _schedule(item);
+    return true;
   }
 
   void _schedule(ExtractedMedia item) {
@@ -1027,6 +1058,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     } on DownloadPausedException catch (paused) {
       item.isPaused = true;
+      item.lastPauseResumable = paused.resumable;
       item.statusText = paused.resumable
           ? '已暂停，继续时将核对文件'
           : '已暂停（该站点不支持断点续传，恢复将重新下载）';
@@ -1064,11 +1096,31 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  bool _canPauseItem(ExtractedMedia m) =>
+      m.isQueued || (m.isDownloading && _activeTokens.containsKey(m.queueId));
+
+  bool _canStartPendingItem(ExtractedMedia m) {
+    if (m.isCompleted || m.isDownloading || m.isQueued || m.isFailed) {
+      return false;
+    }
+    if (m.isPaused) return m.canResumeOn(_api.baseUrl);
+    return !m.hasPendingWork && m.matchesService(_api.baseUrl);
+  }
+
+  bool _canRetryFailedMedia(ExtractedMedia m) {
+    if (!m.isFailed) return false;
+    if (m.cancelPending) return true;
+    if (m.activeDownloadUrl != null && m.activeSuffix != null) {
+      return m.canResumeOn(_api.baseUrl);
+    }
+    return m.matchesService(_api.baseUrl);
+  }
+
   void _pauseAllActive() {
     final active = _queue
         .map((e) => e.media)
         .whereType<ExtractedMedia>()
-        .where((m) => m.isDownloading || m.isQueued)
+        .where(_canPauseItem)
         .toList();
     for (final m in active) {
       _pauseItem(m);
@@ -1082,20 +1134,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     var started = 0;
     for (final entry in List<_QueueEntry>.from(_queue)) {
       final m = entry.media;
-      if (m == null ||
-          m.isCompleted ||
-          m.isDownloading ||
-          m.isQueued ||
-          m.isFailed ||
-          !m.matchesService(_api.baseUrl)) {
+      if (m == null || !_canStartPendingItem(m)) {
         continue;
       }
-      if (m.isPaused && m.activeDownloadUrl != null && m.activeSuffix != null) {
+      if (m.isPaused && m.canResumeOn(_api.baseUrl)) {
         _resumeItem(m);
         started++;
       } else if (!m.isPaused && !m.hasPendingWork) {
-        _downloadDefault(m);
-        started++;
+        if (_downloadDefault(m)) started++;
       }
     }
     if (started > 0) {
@@ -1105,36 +1151,52 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _retryAllFailed() async {
     final failedEntries = _queue
-        .where((e) => e.error != null || (e.media?.isFailed ?? false))
+        .where((e) =>
+            e.error != null ||
+            (e.media != null && _canRetryFailedMedia(e.media!)))
         .toList();
     if (failedEntries.isEmpty) return;
+    final errorEntries = <_QueueEntry>[];
     final errorUrls = <String>[];
     var mediaRetried = 0;
+    var cancelsRetried = 0;
     for (final entry in failedEntries) {
       if (entry.error != null) {
+        errorEntries.add(entry);
         final u = entry.error!.url;
         if (!errorUrls.contains(u)) errorUrls.add(u);
       } else if (entry.media != null) {
         final m = entry.media!;
-        if (m.activeDownloadUrl != null &&
-            m.activeSuffix != null &&
-            m.matchesService(_api.baseUrl)) {
+        if (m.cancelPending) {
+          // Never re-download a task waiting for cancel confirmation.
+          await _cancelItem(m);
+          cancelsRetried++;
+        } else if (m.canResumeOn(_api.baseUrl)) {
           _resumeItem(m);
           mediaRetried++;
         } else if (m.matchesService(_api.baseUrl)) {
-          _downloadDefault(m);
-          mediaRetried++;
+          if (_downloadDefault(m)) mediaRetried++;
         }
       }
     }
+    if (mediaRetried > 0 || cancelsRetried > 0) {
+      final parts = <String>[
+        if (mediaRetried > 0) '重试 $mediaRetried 个失败下载',
+        if (cancelsRetried > 0) '重试 $cancelsRetried 个取消确认',
+      ];
+      _showSnack('正在${parts.join('，')}');
+    }
     if (errorUrls.isNotEmpty) {
-      setState(() {
-        _queue.removeWhere(
-            (e) => e.error != null && errorUrls.contains(e.error!.url));
-      });
-      await _runExtract(errorUrls.join('\n'));
-    } else if (mediaRetried > 0) {
-      _showSnack('正在重试 $mediaRetried 个失败任务');
+      // Keep original error cards intact until extraction actually succeeds so
+      // timeouts/network drops never lose failed URLs; also don't wipe user input.
+      final ok = await _runExtract(errorUrls.join('\n'), false, false);
+      if (ok && mounted) {
+        setState(() {
+          for (final old in errorEntries) {
+            _queue.remove(old);
+          }
+        });
+      }
     }
   }
 
@@ -3054,19 +3116,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           if (_queue.isNotEmpty)
                             Builder(builder: (context) {
                               final hasFailed = _queue.any((e) =>
-                                  e.error != null || (e.media?.isFailed ?? false));
+                                  e.error != null ||
+                                  (e.media != null &&
+                                      _canRetryFailedMedia(e.media!)));
                               final hasActive = _queue.any((e) =>
-                                  (e.media?.isDownloading ?? false) ||
-                                  (e.media?.isQueued ?? false));
-                              final hasPending = _queue.any((e) {
-                                final m = e.media;
-                                return m != null &&
-                                    !m.isCompleted &&
-                                    !m.isDownloading &&
-                                    !m.isQueued &&
-                                    !m.isFailed &&
-                                    m.matchesService(_api.baseUrl);
-                              });
+                                  e.media != null && _canPauseItem(e.media!));
+                              final hasPending = _queue.any((e) =>
+                                  e.media != null &&
+                                  _canStartPendingItem(e.media!));
                               return Wrap(
                                 spacing: 4,
                                 crossAxisAlignment: WrapCrossAlignment.center,

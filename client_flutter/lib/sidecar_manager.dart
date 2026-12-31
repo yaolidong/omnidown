@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 class OmniDownSidecarManager {
   Process? _process;
   bool _startedByUs = false;
+  bool _stopping = false;
 
   bool get isRunning => _startedByUs && _process != null;
 
@@ -96,7 +97,15 @@ class OmniDownSidecarManager {
     if (uri.host != '127.0.0.1' && uri.host != 'localhost') return false;
 
     if (await _isBackendAlive(baseUrl)) {
-      return true;
+      if (_startedByUs && _process != null) {
+        return true;
+      }
+      // Guard against fast-restart race: an old sidecar's parent-watchdog can exit
+      // within ~2s. Recheck shortly if we don't own the listening process.
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (await _isBackendAlive(baseUrl)) {
+        return true;
+      }
     }
 
     final port = uri.hasPort ? uri.port : 8080;
@@ -115,6 +124,10 @@ class OmniDownSidecarManager {
         var exitedEarly = false;
         unawaited(proc.exitCode.then((_) {
           exitedEarly = true;
+          if (identical(_process, proc)) {
+            _process = null;
+            _startedByUs = false;
+          }
         }));
 
         // Allow up to 18 seconds for PyInstaller --onefile first-run unpack (e.g. Windows Defender scan)
@@ -139,13 +152,68 @@ class OmniDownSidecarManager {
     return false;
   }
 
-  void dispose() {
-    if (_startedByUs && _process != null) {
+  /// Gracefully terminates our managed sidecar (including child FFmpeg/aria2c/PyInstaller processes)
+  /// so app exit leaves no orphan processes or stale port locks.
+  Future<void> stopGracefully() async {
+    final proc = _process;
+    if (!_startedByUs || proc == null || _stopping) return;
+    _stopping = true;
+    final childPid = proc.pid;
+    try {
+      if (Platform.isWindows) {
+        // Kill the entire process tree (PyInstaller bootloader + inner Python + FFmpeg/aria2c)
+        // cleanly so _MEI temp unpack dir & child workers are not orphaned.
+        await Process.run(
+          'taskkill',
+          ['/T', '/PID', '$childPid'],
+        ).timeout(const Duration(seconds: 2)).catchError(
+            (_) => ProcessResult(0, 1, '', ''));
+        final exited = await proc.exitCode
+            .then((_) => true)
+            .timeout(const Duration(milliseconds: 800), onTimeout: () => false);
+        if (!exited) {
+          await Process.run(
+            'taskkill',
+            ['/F', '/T', '/PID', '$childPid'],
+          ).timeout(const Duration(seconds: 2)).catchError(
+              (_) => ProcessResult(0, 1, '', ''));
+        }
+      } else {
+        proc.kill(ProcessSignal.sigterm);
+        final exited = await proc.exitCode
+            .then((_) => true)
+            .timeout(const Duration(milliseconds: 2200), onTimeout: () => false);
+        if (!exited) {
+          proc.kill(ProcessSignal.sigkill);
+        }
+      }
+    } catch (_) {
       try {
-        _process!.kill();
+        proc.kill();
       } catch (_) {}
+    } finally {
       _process = null;
       _startedByUs = false;
+      _stopping = false;
+    }
+  }
+
+  void dispose() {
+    final proc = _process;
+    if (!_startedByUs || proc == null) return;
+    final childPid = proc.pid;
+    _process = null;
+    _startedByUs = false;
+    try {
+      if (Platform.isWindows) {
+        Process.runSync('taskkill', ['/F', '/T', '/PID', '$childPid']);
+      } else {
+        proc.kill(ProcessSignal.sigterm);
+      }
+    } catch (_) {
+      try {
+        proc.kill();
+      } catch (_) {}
     }
   }
 }

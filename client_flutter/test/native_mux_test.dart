@@ -164,10 +164,111 @@ void main() {
 
     expect(
       () => parseHlsMediaPlaylist(
-        '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:2.0,\nseg0.ts\n',
+        '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n',
         base,
       ),
       throwsA(isA<DownloadFailure>().having((e) => e.message, 'msg', contains('加密'))),
+    );
+
+    // Live HLS (no #EXT-X-ENDLIST) and separate audio renditions must be rejected cleanly.
+    expect(
+      () => parseHlsMediaPlaylist('#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n', base),
+      throwsA(isA<DownloadFailure>().having((e) => e.message, 'msg', contains('直播'))),
+    );
+    expect(
+      () => parseHlsMediaPlaylist(
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8\n',
+        base,
+      ),
+      throwsA(isA<DownloadFailure>().having((e) => e.message, 'msg', contains('独立音轨'))),
+    );
+  });
+
+  test('Bilibili DASH excludes AV1 on Android < 34 and sorts H.264 before HEVC at same height', () async {
+    OfflineExtractor.nativeMuxOverrideForTest = true;
+    OfflineExtractor.androidSdkIntOverrideForTest = 33;
+    addTearDown(() => OfflineExtractor.androidSdkIntOverrideForTest = null);
+    await http.runWithClient(
+      () async {
+        final res = await OfflineExtractor.extractBatchOffline(
+          'https://www.bilibili.com/video/BV1234567890?p=1',
+        );
+        expect(res.errors, isEmpty);
+        final labels = res.items.single.variants.map((v) => v.label).toList();
+        expect(labels.any((l) => l.contains('AV1')), isFalse);
+        expect(labels.first, contains('H.264'));
+      },
+      () => MockClient((req) async {
+        const jsonHdr = {'content-type': 'application/json; charset=utf-8'};
+        if (req.url.path.endsWith('/view')) {
+          return http.Response(
+            jsonEncode({
+              'code': 0,
+              'data': {
+                'bvid': 'BV1234567890',
+                'title': 'B站编码排序',
+                'duration': 60,
+                'owner': {'name': 'UP主'},
+                'pages': [
+                  {'page': 1, 'cid': 101, 'duration': 60, 'part': 'P1'},
+                ],
+              },
+            }),
+            200,
+            headers: jsonHdr,
+          );
+        }
+        if (req.url.path.contains('playurl')) {
+          return http.Response(
+            jsonEncode({
+              'code': 0,
+              'data': {
+                'bvid': 'BV1234567890',
+                'cid': 101,
+                'dash': {
+                  'video': [
+                    {
+                      'id': 80,
+                      'width': 1920,
+                      'height': 1080,
+                      'bandwidth': 4000000,
+                      'codecs': 'av01.0.08M.08',
+                      'baseUrl': 'https://cdn.example/1080_av1.m4s',
+                    },
+                    {
+                      'id': 80,
+                      'width': 1920,
+                      'height': 1080,
+                      'bandwidth': 3000000,
+                      'codecs': 'hev1.1.6.L120.90',
+                      'baseUrl': 'https://cdn.example/1080_hevc.m4s',
+                    },
+                    {
+                      'id': 80,
+                      'width': 1920,
+                      'height': 1080,
+                      'bandwidth': 2000000,
+                      'codecs': 'avc1.640032',
+                      'baseUrl': 'https://cdn.example/1080_h264.m4s',
+                    },
+                  ],
+                  'audio': [
+                    {
+                      'id': 30280,
+                      'bandwidth': 192000,
+                      'codecs': 'mp4a.40.2',
+                      'baseUrl': 'https://cdn.example/audio.m4s',
+                    },
+                  ],
+                },
+              },
+            }),
+            200,
+            headers: jsonHdr,
+          );
+        }
+        return http.Response(jsonEncode({'code': -404}), 200, headers: jsonHdr);
+      }),
     );
   });
 

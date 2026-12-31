@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <flutter/standard_method_codec.h>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -44,6 +45,183 @@ std::wstring Utf8ToWide(const std::string& utf8) {
                       out.data(), needed);
   return out;
 }
+
+std::string ExtractUrlFromDroppedFile(const std::wstring& path_str) {
+  std::filesystem::path p(path_str);
+  auto ext = p.extension().wstring();
+  for (auto& ch : ext) {
+    if (ch >= L'A' && ch <= L'Z') {
+      ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+  }
+  if (ext == L".url" || ext == L".txt") {
+    std::ifstream ifs(p, std::ios::binary);
+    if (ifs) {
+      std::string line;
+      std::string joined;
+      while (std::getline(ifs, line) && joined.size() < 4096) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (ext == L".url") {
+          if (line.rfind("URL=", 0) == 0 || line.rfind("url=", 0) == 0) {
+            return line.substr(4);
+          }
+        } else if (!line.empty()) {
+          if (!joined.empty()) joined.push_back('\n');
+          joined += line;
+        }
+      }
+      if (!joined.empty()) return joined;
+    }
+  }
+  return "";
+}
+
+std::string CollectUrlsFromHdrop(HDROP hdrop) {
+  if (!hdrop) return "";
+  UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+  std::string collected;
+  for (UINT i = 0; i < count; ++i) {
+    UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+    if (len == 0) continue;
+    std::wstring buf(len + 1, L'\0');
+    DragQueryFileW(hdrop, i, buf.data(), len + 1);
+    buf.resize(len);
+    std::string extracted = ExtractUrlFromDroppedFile(buf);
+    if (!extracted.empty()) {
+      if (!collected.empty()) collected.push_back('\n');
+      collected += extracted;
+    }
+  }
+  return collected;
+}
+
+// COM IDropTarget supporting browser address-bar URL drags (CF_UNICODETEXT /
+// UniformResourceLocatorW) as well as Explorer .url/.txt file drops (CF_HDROP).
+class UrlDropTarget final : public IDropTarget {
+ public:
+  explicit UrlDropTarget(FlutterWindow* owner)
+      : ref_count_(1),
+        owner_(owner),
+        inet_url_w_fmt_(
+            static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"UniformResourceLocatorW"))) {}
+
+  void Detach() { owner_ = nullptr; }
+
+  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IDropTarget)) {
+      *ppv = static_cast<IDropTarget*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  STDMETHODIMP_(ULONG) AddRef() override {
+    return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
+  }
+
+  STDMETHODIMP_(ULONG) Release() override {
+    ULONG count = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
+    if (count == 0) {
+      delete this;
+    }
+    return count;
+  }
+
+  STDMETHODIMP DragEnter(IDataObject* data_obj, DWORD key_state, POINTL pt,
+                         DWORD* effect) override {
+    if (!effect) return E_INVALIDARG;
+    can_accept_ = SupportsData(data_obj);
+    *effect = can_accept_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    return S_OK;
+  }
+
+  STDMETHODIMP DragOver(DWORD key_state, POINTL pt, DWORD* effect) override {
+    if (!effect) return E_INVALIDARG;
+    *effect = can_accept_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    return S_OK;
+  }
+
+  STDMETHODIMP DragLeave() override {
+    can_accept_ = false;
+    return S_OK;
+  }
+
+  STDMETHODIMP Drop(IDataObject* data_obj, DWORD key_state, POINTL pt,
+                    DWORD* effect) override {
+    if (!effect) return E_INVALIDARG;
+    can_accept_ = false;
+    if (!data_obj || !owner_) {
+      *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
+    std::string dropped = ExtractString(data_obj, inet_url_w_fmt_);
+    if (dropped.empty()) {
+      dropped = ExtractString(data_obj, CF_UNICODETEXT);
+    }
+    if (dropped.empty()) {
+      FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+      STGMEDIUM stg{};
+      if (SUCCEEDED(data_obj->GetData(&fmt, &stg))) {
+        if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal != nullptr) {
+          HDROP hdrop = static_cast<HDROP>(GlobalLock(stg.hGlobal));
+          if (hdrop != nullptr) {
+            dropped = CollectUrlsFromHdrop(hdrop);
+            GlobalUnlock(stg.hGlobal);
+          }
+        }
+        ReleaseStgMedium(&stg);
+      }
+    }
+    if (!dropped.empty()) {
+      owner_->OnOleDroppedText(dropped);
+      *effect = DROPEFFECT_COPY;
+    } else {
+      *effect = DROPEFFECT_NONE;
+    }
+    return S_OK;
+  }
+
+ private:
+  bool HasFormat(IDataObject* data_obj, CLIPFORMAT cf) const {
+    if (!data_obj || cf == 0) return false;
+    FORMATETC fmt{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    return data_obj->QueryGetData(&fmt) == S_OK;
+  }
+
+  bool SupportsData(IDataObject* data_obj) const {
+    return HasFormat(data_obj, inet_url_w_fmt_) ||
+           HasFormat(data_obj, CF_UNICODETEXT) ||
+           HasFormat(data_obj, CF_HDROP);
+  }
+
+  std::string ExtractString(IDataObject* data_obj, CLIPFORMAT cf) const {
+    if (!data_obj || cf == 0) return "";
+    FORMATETC fmt{cf, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM stg{};
+    if (FAILED(data_obj->GetData(&fmt, &stg))) return "";
+    std::string result;
+    if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal != nullptr) {
+      const wchar_t* raw = static_cast<const wchar_t*>(GlobalLock(stg.hGlobal));
+      if (raw != nullptr) {
+        SIZE_T max_chars = GlobalSize(stg.hGlobal) / sizeof(wchar_t);
+        size_t len = wcsnlen(raw, max_chars);
+        if (len > 4096) len = 4096;
+        result = WideToUtf8(std::wstring(raw, len));
+        GlobalUnlock(stg.hGlobal);
+      }
+    }
+    ReleaseStgMedium(&stg);
+    return result;
+  }
+
+  volatile LONG ref_count_;
+  FlutterWindow* owner_;
+  CLIPFORMAT inet_url_w_fmt_;
+  bool can_accept_ = false;
+};
 
 std::optional<std::string> PickDirectoryDialog(HWND owner,
                                                const std::string& initial_dir) {
@@ -130,6 +308,7 @@ std::optional<std::string> DpapiRead(const std::string& key) {
   }
   std::string plain(reinterpret_cast<const char*>(out_blob.pbData),
                     out_blob.cbData);
+  SecureZeroMemory(out_blob.pbData, out_blob.cbData);
   LocalFree(out_blob.pbData);
   return plain;
 }
@@ -145,7 +324,8 @@ bool DpapiWrite(const std::string& key, const std::string& value) {
     return false;
   }
   auto dir = GetVaultDir();
-  auto tmp = dir / (key + ".tmp");
+  auto tmp = dir / (key + "." + std::to_string(GetCurrentProcessId()) + "." +
+                    std::to_string(GetTickCount64()) + ".tmp");
   auto target = dir / (key + ".bin");
   bool ok = false;
   {
@@ -156,8 +336,8 @@ bool DpapiWrite(const std::string& key, const std::string& value) {
     }
   }
   LocalFree(out_blob.pbData);
+  std::error_code ec;
   if (ok) {
-    std::error_code ec;
     std::filesystem::rename(tmp, target, ec);
     if (ec) {
       std::filesystem::copy_file(
@@ -165,6 +345,8 @@ bool DpapiWrite(const std::string& key, const std::string& value) {
       ok = !ec;
       std::filesystem::remove(tmp, ec);
     }
+  } else {
+    std::filesystem::remove(tmp, ec);
   }
   return ok;
 }
@@ -173,48 +355,21 @@ bool DpapiDelete(const std::string& key) {
   if (!IsSafeVaultKey(key)) return false;
   std::error_code ec;
   std::filesystem::remove(GetVaultDir() / (key + ".bin"), ec);
-  return true;
+  return !ec;
 }
 
 bool DpapiDeleteAll() {
   std::error_code ec;
   auto dir = GetVaultDir();
+  bool all_ok = true;
   for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
     if (entry.is_regular_file(ec)) {
-      std::filesystem::remove(entry.path(), ec);
+      std::error_code rm_ec;
+      std::filesystem::remove(entry.path(), rm_ec);
+      if (rm_ec) all_ok = false;
     }
   }
-  return true;
-}
-
-std::string ExtractUrlFromDroppedFile(const std::wstring& path_str) {
-  std::filesystem::path p(path_str);
-  auto ext = p.extension().wstring();
-  for (auto& ch : ext) {
-    if (ch >= L'A' && ch <= L'Z') {
-      ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    }
-  }
-  if (ext == L".url" || ext == L".txt") {
-    std::ifstream ifs(p, std::ios::binary);
-    if (ifs) {
-      std::string line;
-      std::string joined;
-      while (std::getline(ifs, line) && joined.size() < 4096) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (ext == L".url") {
-          if (line.rfind("URL=", 0) == 0 || line.rfind("url=", 0) == 0) {
-            return line.substr(4);
-          }
-        } else if (!line.empty()) {
-          if (!joined.empty()) joined.push_back('\n');
-          joined += line;
-        }
-      }
-      if (!joined.empty()) return joined;
-    }
-  }
-  return "";
+  return all_ok && !ec;
 }
 
 }  // namespace
@@ -223,6 +378,24 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
 FlutterWindow::~FlutterWindow() { RemoveTrayIcon(); }
+
+void FlutterWindow::OnOleDroppedText(const std::string& text) {
+  if (desktop_channel_ && !text.empty()) {
+    desktop_channel_->InvokeMethod(
+        "onDroppedText",
+        std::make_unique<flutter::EncodableValue>(text));
+  }
+}
+
+void FlutterWindow::RestoreAndFocusWindow(HWND hwnd) {
+  if (!hwnd) return;
+  if (IsIconic(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  } else {
+    ShowWindow(hwnd, SW_SHOW);
+  }
+  SetForegroundWindow(hwnd);
+}
 
 void FlutterWindow::SetupTrayIcon(HWND hwnd) {
   if (!hwnd || tray_installed_) return;
@@ -266,26 +439,9 @@ void FlutterWindow::ShowTrayContextMenu(HWND hwnd) {
 
 void FlutterWindow::HandleDropFiles(HDROP hdrop) {
   if (!hdrop) return;
-  if (!desktop_channel_) {
-    DragFinish(hdrop);
-    return;
-  }
-  UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
-  std::string collected;
-  for (UINT i = 0; i < count; ++i) {
-    UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
-    if (len == 0) continue;
-    std::wstring buf(len + 1, L'\0');
-    DragQueryFileW(hdrop, i, buf.data(), len + 1);
-    buf.resize(len);
-    std::string extracted = ExtractUrlFromDroppedFile(buf);
-    if (!extracted.empty()) {
-      if (!collected.empty()) collected.push_back('\n');
-      collected += extracted;
-    }
-  }
+  std::string collected = CollectUrlsFromHdrop(hdrop);
   DragFinish(hdrop);
-  if (!collected.empty()) {
+  if (desktop_channel_ && !collected.empty()) {
     desktop_channel_->InvokeMethod(
         "onDroppedText",
         std::make_unique<flutter::EncodableValue>(collected));
@@ -305,12 +461,27 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  HWND flutter_hwnd = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(flutter_hwnd);
+
+  taskbar_created_msg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
   HWND hwnd = this->GetHandle();
   if (hwnd) {
-    DragAcceptFiles(hwnd, TRUE);
     SetupTrayIcon(hwnd);
+    auto* target = new UrlDropTarget(this);
+    // Register OLE IDropTarget on the Flutter child surface so browser URL drags
+    // work everywhere across the client area; fall back to top-level HWND.
+    if (flutter_hwnd && SUCCEEDED(RegisterDragDrop(flutter_hwnd, target))) {
+      drop_target_ = target;
+      drop_hwnd_ = flutter_hwnd;
+    } else if (SUCCEEDED(RegisterDragDrop(hwnd, target))) {
+      drop_target_ = target;
+      drop_hwnd_ = hwnd;
+    } else {
+      target->Release();
+      DragAcceptFiles(hwnd, TRUE);
+    }
   }
 
   desktop_channel_ =
@@ -340,8 +511,11 @@ bool FlutterWindow::OnCreate() {
             compact = *b;
           }
           if (win) {
-            SetWindowPos(win, nullptr, 0, 0, compact ? 480 : 1024,
-                         compact ? 580 : 740, SWP_NOMOVE | SWP_NOZORDER);
+            UINT dpi = GetDpiForWindow(win);
+            if (dpi == 0) dpi = 96;
+            int w = MulDiv(compact ? 480 : 1024, static_cast<int>(dpi), 96);
+            int h = MulDiv(compact ? 580 : 740, static_cast<int>(dpi), 96);
+            SetWindowPos(win, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
           }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "pickDirectory") {
@@ -409,6 +583,15 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (drop_hwnd_) {
+    RevokeDragDrop(drop_hwnd_);
+    drop_hwnd_ = nullptr;
+  }
+  if (drop_target_) {
+    static_cast<UrlDropTarget*>(drop_target_)->Detach();
+    drop_target_->Release();
+    drop_target_ = nullptr;
+  }
   RemoveTrayIcon();
   vault_channel_ = nullptr;
   desktop_channel_ = nullptr;
@@ -417,6 +600,7 @@ void FlutterWindow::OnDestroy() {
   }
 
   Win32Window::OnDestroy();
+  PostQuitMessage(0);
 }
 
 LRESULT
@@ -432,17 +616,31 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    tray_installed_ = false;
+    SetupTrayIcon(hwnd);
+    return 0;
+  }
+
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+    case WM_CLOSE:
+      if (!allow_quit_ && tray_installed_) {
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+      }
+      if (desktop_channel_) {
+        desktop_channel_->InvokeMethod("onAppWillTerminate", nullptr);
+      }
       break;
     case WM_DROPFILES:
       HandleDropFiles(reinterpret_cast<HDROP>(wparam));
       return 0;
     case kTrayCallbackMsg:
       if (lparam == WM_LBUTTONDBLCLK || lparam == WM_LBUTTONUP) {
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
+        RestoreAndFocusWindow(hwnd);
       } else if (lparam == WM_RBUTTONUP) {
         ShowTrayContextMenu(hwnd);
       }
@@ -450,12 +648,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_COMMAND:
       switch (LOWORD(wparam)) {
         case kMenuShow:
-          ShowWindow(hwnd, SW_RESTORE);
-          SetForegroundWindow(hwnd);
+          RestoreAndFocusWindow(hwnd);
           return 0;
         case kMenuPaste:
-          ShowWindow(hwnd, SW_RESTORE);
-          SetForegroundWindow(hwnd);
+          RestoreAndFocusWindow(hwnd);
           if (desktop_channel_) {
             desktop_channel_->InvokeMethod("onMenuPasteExtract", nullptr);
           }
@@ -464,6 +660,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           ShowWindow(hwnd, SW_HIDE);
           return 0;
         case kMenuQuit:
+          allow_quit_ = true;
+          if (desktop_channel_) {
+            desktop_channel_->InvokeMethod("onAppWillTerminate", nullptr);
+          }
           RemoveTrayIcon();
           DestroyWindow(hwnd);
           return 0;
