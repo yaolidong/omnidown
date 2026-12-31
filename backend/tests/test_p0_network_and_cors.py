@@ -15,12 +15,24 @@ from app.main import app
 client = TestClient(app)
 
 
+def _clear_proxy_env_and_dns_cache(monkeypatch) -> None:
+    for key in (
+        "OMNIDOWN_ALLOW_FAKE_IP",
+        "OMNIDOWN_HTTP_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    with sanitizer._DNS_CACHE_LOCK:
+        sanitizer._DNS_OK_CACHE.clear()
+
+
 def test_validate_public_url_fake_ip_flag_and_literal_guard(monkeypatch):
-    monkeypatch.delenv("OMNIDOWN_ALLOW_FAKE_IP", raising=False)
-    monkeypatch.delenv("OMNIDOWN_HTTP_PROXY", raising=False)
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
-    monkeypatch.delenv("HTTP_PROXY", raising=False)
-    monkeypatch.delenv("ALL_PROXY", raising=False)
+    _clear_proxy_env_and_dns_cache(monkeypatch)
 
     fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.19.196.0", 443))]
     with patch("socket.getaddrinfo", return_value=fake_dns):
@@ -53,15 +65,17 @@ def test_validate_public_url_fake_ip_flag_and_literal_guard(monkeypatch):
 
 
 def test_validate_public_url_with_explicit_proxy(monkeypatch):
-    monkeypatch.delenv("OMNIDOWN_ALLOW_FAKE_IP", raising=False)
+    _clear_proxy_env_and_dns_cache(monkeypatch)
     monkeypatch.setenv("OMNIDOWN_HTTP_PROXY", "http://127.0.0.1:6152")
 
     with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.5.7", 443))]):
         assert sanitizer.validate_public_url("https://www.youtube.com/watch?v=abc")
 
     # Local DNS resolution failure is tolerated when an outbound proxy resolves remotely.
+    with sanitizer._DNS_CACHE_LOCK:
+        sanitizer._DNS_OK_CACHE.clear()
     with patch("socket.getaddrinfo", side_effect=socket.gaierror(-2, "Name or service not known")):
-        assert sanitizer.validate_public_url("https://www.youtube.com/watch?v=def")
+        assert sanitizer.validate_public_url("https://proxy-only.youtube.com/watch?v=def")
 
     # Real private DNS targets and literal private IPs remain blocked even behind a proxy.
     with patch("socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.2", 443))]):
@@ -73,11 +87,7 @@ def test_validate_public_url_with_explicit_proxy(monkeypatch):
 
 
 def test_outbound_proxy_helpers_and_diagnostics_redaction(monkeypatch):
-    monkeypatch.delenv("OMNIDOWN_HTTP_PROXY", raising=False)
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
-    monkeypatch.delenv("HTTP_PROXY", raising=False)
-    monkeypatch.delenv("ALL_PROXY", raising=False)
-    monkeypatch.delenv("OMNIDOWN_ALLOW_FAKE_IP", raising=False)
+    _clear_proxy_env_and_dns_cache(monkeypatch)
     assert sanitizer.get_outbound_proxy() is None
     assert sanitizer.playwright_proxy_config() is None
     assert sanitizer.is_fake_ip_allowed() is False
