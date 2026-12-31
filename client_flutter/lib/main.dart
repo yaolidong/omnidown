@@ -1583,7 +1583,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               final cookieCount = configuredCookieCount();
               final pendingServerText = serverCtrl.text.trim();
               final supportsNativeFolderPicker =
-                  !kIsWeb && (Platform.isMacOS || Platform.isWindows);
+                  !kIsWeb &&
+                  (defaultTargetPlatform == TargetPlatform.macOS ||
+                      defaultTargetPlatform == TargetPlatform.windows);
               return Padding(
               padding: EdgeInsets.only(
                 left: 20,

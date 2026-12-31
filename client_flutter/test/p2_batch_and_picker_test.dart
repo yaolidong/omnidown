@@ -143,37 +143,61 @@ void main() {
     );
   });
 
-  testWidgets('desktop settings sheet offers native folder picker and fills save path', (tester) async {
-    const desktopChannel = MethodChannel('com.omnidown.app/desktop');
-    var pickedCalled = false;
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(desktopChannel, (call) async {
-      if (call.method == 'pickDirectory') {
-        pickedCalled = true;
-        return '/Users/demo/OmniVideos';
-      }
-      return true;
-    });
-    addTearDown(() {
+  testWidgets(
+    'desktop settings sheet offers native folder picker and fills save path',
+    (tester) async {
+      const desktopChannel = MethodChannel('com.omnidown.app/desktop');
+      var pickedCalled = false;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(desktopChannel, null);
-    });
+          .setMockMethodCallHandler(desktopChannel, (call) async {
+        if (call.method == 'pickDirectory') {
+          pickedCalled = true;
+          return '/Users/demo/OmniVideos';
+        }
+        return true;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(desktopChannel, null);
+      });
 
-    SharedPreferences.setMockInitialValues({'omnidown_server_url': ''});
-    await tester.pumpWidget(const OmniDownApp());
-    await tester.pump();
-    await tester.pump();
+      SharedPreferences.setMockInitialValues({'omnidown_server_url': ''});
+      await tester.pumpWidget(const OmniDownApp());
+      await tester.pump();
+      await tester.pump();
 
-    await tester.tap(find.byTooltip('偏好与引擎设置'));
-    await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('偏好与引擎设置'));
+      await tester.pumpAndSettle();
 
-    expect(find.text('选择文件夹'), findsOneWidget);
-    await tester.tap(find.text('选择文件夹'));
-    await tester.pumpAndSettle();
+      expect(find.text('选择文件夹'), findsOneWidget);
+      await tester.tap(find.text('选择文件夹'));
+      await tester.pumpAndSettle();
 
-    expect(pickedCalled, isTrue);
-    expect(find.text('/Users/demo/OmniVideos'), findsOneWidget);
-  });
+      expect(pickedCalled, isTrue);
+      expect(find.text('/Users/demo/OmniVideos'), findsOneWidget);
+    },
+    variant: TargetPlatformVariant(
+      {TargetPlatform.macOS, TargetPlatform.windows},
+    ),
+  );
+
+  testWidgets(
+    'settings sheet hides native folder picker on platforms without desktop picker',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({'omnidown_server_url': ''});
+      await tester.pumpWidget(const OmniDownApp());
+      await tester.pump();
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('偏好与引擎设置'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('选择文件夹'), findsNothing);
+    },
+    variant: TargetPlatformVariant(
+      {TargetPlatform.android, TargetPlatform.linux},
+    ),
+  );
 
   testWidgets('retry-all-failed cancels cancelPending items instead of re-downloading them', (tester) async {
     tester.view.physicalSize = const Size(1200, 2200);
