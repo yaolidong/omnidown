@@ -919,6 +919,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         for (var refreshes = 0; item.pendingExport == null; refreshes++) {
           token.check();
           try {
+            final activeVariant = item.savingGallery
+                ? null
+                : item.variants
+                    .where((v) => v.downloadUrl == item.activeDownloadUrl)
+                    .firstOrNull;
             item.pendingExport = await api.downloadToDevice(
               relativeOrFullUrl: item.activeDownloadUrl!,
               relativeTargetPath: relative,
@@ -928,6 +933,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               cancelToken: token,
               forceH264: item.activeForceH264,
               isVideo: item.activeIsVideo,
+              dashAudioUrl: activeVariant?.dashAudioUrl,
+              isHls: activeVariant?.isHls ?? false,
               extraHeaders: item.directHeaders,
               customJobPayload: item.activeJobPayload,
               onProgress: (progress, label) {

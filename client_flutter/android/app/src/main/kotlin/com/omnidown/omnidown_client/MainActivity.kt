@@ -108,6 +108,45 @@ class MainActivity : FlutterActivity() {
                         }
                     }.start()
                 }
+                "muxAudioVideo" -> {
+                    val videoPath = call.argument<String>("videoPath")
+                    val audioPath = call.argument<String>("audioPath")
+                    val outputPath = call.argument<String>("outputPath")
+                    if (videoPath.isNullOrBlank() || audioPath.isNullOrBlank() || outputPath.isNullOrBlank()) {
+                        result.error("invalid_mux_args", "Missing mux path", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        val outcome = runCatching {
+                            NativeMuxer.muxAudioVideo(videoPath, audioPath, outputPath)
+                            true
+                        }
+                        runOnUiThread {
+                            if (mediaChannel == null) return@runOnUiThread
+                            outcome.onSuccess { result.success(it) }
+                                .onFailure { result.error("mux_failed", it.message ?: it.toString(), null) }
+                        }
+                    }.start()
+                }
+                "remuxStreamToMp4" -> {
+                    val inputPath = call.argument<String>("inputPath")
+                    val outputPath = call.argument<String>("outputPath")
+                    if (inputPath.isNullOrBlank() || outputPath.isNullOrBlank()) {
+                        result.error("invalid_mux_args", "Missing remux path", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        val outcome = runCatching {
+                            NativeMuxer.remuxStreamToMp4(inputPath, outputPath)
+                            true
+                        }
+                        runOnUiThread {
+                            if (mediaChannel == null) return@runOnUiThread
+                            outcome.onSuccess { result.success(it) }
+                                .onFailure { result.error("remux_failed", it.message ?: it.toString(), null) }
+                        }
+                    }.start()
+                }
                 "requestNotificationPermission" -> {
                     if (Build.VERSION.SDK_INT >= 33) {
                         if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {

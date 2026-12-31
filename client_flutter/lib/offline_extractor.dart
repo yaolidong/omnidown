@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
@@ -29,6 +30,12 @@ class _OfflineFailure implements Exception {
 /// LivePhoto, and multi-photo galleries directly on 5G/Wi-Fi with ZERO PC backend.
 /// Supports Douyin, Xiaohongshu, Kuaishou, Weibo, Bilibili (b23.tv / BV), and X/Twitter.
 class OfflineExtractor {
+  /// Test hook to simulate Android native MediaMuxer availability on desktop test runners.
+  static bool? nativeMuxOverrideForTest;
+
+  static bool get supportsNativeMux =>
+      nativeMuxOverrideForTest ?? (!kIsWeb && Platform.isAndroid);
+
   static const _mobileUa =
       'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) '
       'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1';
@@ -1180,8 +1187,10 @@ class OfflineExtractor {
         : (authorNode?['name'] ?? '快手创作者').toString();
 
     final variants = <MediaVariant>[];
+    final hlsCandidates = <MediaVariant>[];
     final gallery = <GalleryItem>[];
     final seenUrls = <String>{};
+    final seenHlsUrls = <String>{};
     var sawManifest = false;
 
     String? cover = _normHttps(photoNode['coverUrl']?.toString());
@@ -1218,16 +1227,24 @@ class OfflineExtractor {
             b.toString(),
         ];
         String? chosen;
+        String? chosenHls;
         for (final c in candidates) {
           if (acceptDirectVideoUrl(c)) {
             chosen = c.trim();
             break;
           }
+          final t = c.trim();
+          final pathLow = (Uri.tryParse(t)?.path ?? '').toLowerCase();
+          if (chosenHls == null &&
+              t.startsWith('http') &&
+              (pathLow.endsWith('.m3u8') || pathLow.endsWith('.m3u'))) {
+            chosenHls = t;
+          }
         }
+        final h = r['height'] is int ? r['height'] as int : null;
+        final w = r['width'] is int ? r['width'] as int : null;
+        final q = (r['qualityLabel'] ?? (h != null ? '${h}p' : 'HD')).toString();
         if (chosen != null) {
-          final h = r['height'] is int ? r['height'] as int : null;
-          final w = r['width'] is int ? r['width'] as int : null;
-          final q = (r['qualityLabel'] ?? (h != null ? '${h}p' : 'HD')).toString();
           variants.add(MediaVariant(
             id: 'off_ks_${variants.length + 1}',
             label: '$q 无水印 MP4',
@@ -1237,6 +1254,18 @@ class OfflineExtractor {
             height: h,
             isAudioOnly: false,
             downloadUrl: chosen,
+          ));
+        } else if (chosenHls != null && seenHlsUrls.add(chosenHls)) {
+          hlsCandidates.add(MediaVariant(
+            id: 'off_ks_hls_${hlsCandidates.length + 1}',
+            label: '$q 无水印 MP4 · 本机 HLS 合流',
+            format: 'mp4',
+            quality: q,
+            width: w,
+            height: h,
+            isAudioOnly: false,
+            downloadUrl: chosenHls,
+            isHls: true,
           ));
         }
       }
@@ -1306,10 +1335,13 @@ class OfflineExtractor {
     }
 
     if (variants.isEmpty && gallery.isEmpty) {
-      if (sawManifest) {
+      if (supportsNativeMux && hlsCandidates.isNotEmpty) {
+        variants.addAll(hlsCandidates);
+      } else if (sawManifest) {
         throw Exception('快手该作品仅提供 HLS（.m3u8）流媒体，手机直连不支持合并，请连接服务端下载');
+      } else {
+        return null;
       }
-      return null;
     }
 
     return ExtractedMedia(
@@ -1631,9 +1663,85 @@ class OfflineExtractor {
       return file;
     }
 
+    String codecFamily(String raw) {
+      final low = raw.toLowerCase();
+      if (low.startsWith('avc') || low.contains('h264')) return 'H.264';
+      if (low.startsWith('hev') || low.startsWith('hvc') || low.contains('h265')) return 'HEVC';
+      if (low.startsWith('av01') || low.contains('av1')) return 'AV1';
+      return raw.isNotEmpty ? raw : 'MP4';
+    }
+
+    final dashVariants = <MediaVariant>[];
+    if (supportsNativeMux) {
+      try {
+        final dashData = await play('fnval=16&fourk=1&otype=json');
+        final dash = dashData?['dash'];
+        if (dash is Map) {
+          final audios = (dash['audio'] as List? ?? const [])
+              .whereType<Map>()
+              .where((a) {
+                final u = (a['baseUrl'] ?? a['base_url'] ?? '').toString();
+                return u.startsWith('http');
+              })
+              .toList()
+            ..sort((a, b) =>
+                ((b['bandwidth'] as num?) ?? 0).compareTo((a['bandwidth'] as num?) ?? 0));
+          final bestAudio = audios.isNotEmpty
+              ? (audios.first['baseUrl'] ?? audios.first['base_url']).toString()
+              : null;
+          if (bestAudio != null) {
+            final bestByKey = <String, Map>{};
+            for (final v in (dash['video'] as List? ?? const []).whereType<Map>()) {
+              final vUrl = (v['baseUrl'] ?? v['base_url'] ?? '').toString();
+              if (!vUrl.startsWith('http')) continue;
+              final h = v['height'] is int ? v['height'] as int : 0;
+              final fam = codecFamily((v['codecs'] ?? '').toString());
+              final key = '${h}_$fam';
+              final prev = bestByKey[key];
+              final bw = (v['bandwidth'] as num?) ?? 0;
+              final prevBw = (prev?['bandwidth'] as num?) ?? -1;
+              if (prev == null || bw > prevBw) {
+                bestByKey[key] = v;
+              }
+            }
+            final sortedVideos = bestByKey.values.toList()
+              ..sort((a, b) {
+                final hCmp = ((b['height'] as int?) ?? 0)
+                    .compareTo((a['height'] as int?) ?? 0);
+                if (hCmp != 0) return hCmp;
+                return ((b['bandwidth'] as num?) ?? 0)
+                    .compareTo((a['bandwidth'] as num?) ?? 0);
+              });
+            for (final v in sortedVideos) {
+              final vUrl = (v['baseUrl'] ?? v['base_url']).toString();
+              final h = v['height'] is int ? v['height'] as int : null;
+              final w = v['width'] is int ? v['width'] as int : null;
+              final rawCodec = (v['codecs'] ?? '').toString();
+              final fam = codecFamily(rawCodec);
+              final q = h != null ? '${h}p' : 'HD';
+              dashVariants.add(MediaVariant(
+                id: 'off_bili_dash_${dashVariants.length + 1}',
+                label: '$q $fam · 本机 DASH 合流',
+                format: 'mp4',
+                quality: q,
+                width: w,
+                height: h,
+                vcodec: rawCodec.isNotEmpty ? rawCodec : null,
+                isAudioOnly: false,
+                downloadUrl: vUrl,
+                dashAudioUrl: bestAudio,
+              ));
+            }
+          }
+        }
+      } on Exception {
+        // Fall through to progressive MP4 check below.
+      }
+    }
+
     var stream = initial;
     var file = completeMp4(stream);
-    if (file == null) {
+    if (file == null && dashVariants.isEmpty) {
       // fnval=1 requests a progressive MP4 for the same page, never DASH fragments.
       try {
         stream = await play('platform=pc&fnval=1&fnver=0&otype=json');
@@ -1642,12 +1750,27 @@ class OfflineExtractor {
         file = null;
       }
     }
-    if (file == null) {
+    final allVariants = <MediaVariant>[...dashVariants];
+    if (file != null) {
+      final mp4Url = file['url'] as String;
+      final fsize = file['size'] is int ? file['size'] as int : null;
+      final quality =
+          stream?['quality'] == null ? 'MP4' : 'QN${stream!['quality']}';
+      allVariants.add(
+        MediaVariant(
+          id: 'off_bili_mp4',
+          label: '$quality · MP4 直链',
+          format: 'mp4',
+          quality: quality,
+          filesize: fsize,
+          isAudioOnly: false,
+          downloadUrl: mp4Url,
+        ),
+      );
+    }
+    if (allVariants.isEmpty) {
       throw Exception('B站第 $pageParam P 为分段或无法确认完整 MP4，请连接服务端下载');
     }
-    final mp4Url = file['url'] as String;
-    final fsize = file['size'] is int ? file['size'] as int : null;
-    final quality = stream?['quality'] == null ? 'MP4' : 'QN${stream!['quality']}';
     final part = page['part']?.toString().trim() ?? '';
     final title = '${vData['title'] ?? 'Bilibili_$bvid'}${pages.length > 1 ? ' · P$pageParam $part' : ''}';
     final owner = (vData['owner'] as Map<String, dynamic>? ?? {});
@@ -1666,17 +1789,7 @@ class OfflineExtractor {
       coverUrl: cover,
       durationSeconds: dur,
       mediaKind: 'video',
-      variants: [
-        MediaVariant(
-          id: 'off_bili_mp4',
-          label: '$quality · MP4 直链',
-          format: 'mp4',
-          quality: quality,
-          filesize: fsize,
-          isAudioOnly: false,
-          downloadUrl: mp4Url,
-        ),
-      ],
+      variants: allVariants,
       subtitles: const [],
       gallery: const [],
       extractorEngine: 'offline_dart_bilibili',

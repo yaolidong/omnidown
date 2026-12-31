@@ -24,6 +24,8 @@ class MediaVariant {
   final bool isAudioOnly;
   final bool isGifSource;
   final String downloadUrl;
+  final String? dashAudioUrl;
+  final bool isHls;
 
   const MediaVariant({
     this.memberId,
@@ -38,6 +40,8 @@ class MediaVariant {
     required this.isAudioOnly,
     this.isGifSource = false,
     required this.downloadUrl,
+    this.dashAudioUrl,
+    this.isHls = false,
   });
 
   factory MediaVariant.fromJson(Map<String, dynamic> json) {
@@ -54,6 +58,8 @@ class MediaVariant {
       isAudioOnly: json['is_audio_only'] == true,
       isGifSource: json['is_gif_source'] == true,
       downloadUrl: (json['download_url'] ?? '').toString(),
+      dashAudioUrl: json['dash_audio_url'] as String?,
+      isHls: json['is_hls'] == true,
     );
   }
 
@@ -70,6 +76,8 @@ class MediaVariant {
     'is_audio_only': isAudioOnly,
     'is_gif_source': isGifSource,
     'download_url': downloadUrl,
+    if (dashAudioUrl != null) 'dash_audio_url': dashAudioUrl,
+    if (isHls) 'is_hls': true,
   };
 }
 

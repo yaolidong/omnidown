@@ -6,7 +6,8 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as paths;
 import 'package:path_provider/path_provider.dart';
@@ -483,6 +484,8 @@ class OmniDownApiService {
     required void Function(double progress, String label) onProgress,
     bool forceH264 = false,
     bool isVideo = true,
+    String? dashAudioUrl,
+    bool isHls = false,
     Map<String, String>? extraHeaders,
     Map<String, dynamic>? customJobPayload,
     String? transferKey,
@@ -620,12 +623,34 @@ class OmniDownApiService {
           state = null;
         }
       }
-      final saved = await _NativeTransfer(
-        this,
-        partial,
-        cancelToken,
-        onProgress,
-      ).receive(url, extraHeaders);
+      final String saved;
+      if (dashAudioUrl != null && dashAudioUrl.isNotEmpty && payload == null) {
+        saved = await _downloadAndMuxDash(
+          this,
+          partial,
+          url,
+          dashAudioUrl,
+          extraHeaders,
+          cancelToken,
+          onProgress,
+        );
+      } else if (isHls && payload == null) {
+        saved = await _downloadAndRemuxHls(
+          this,
+          partial,
+          url,
+          extraHeaders,
+          cancelToken,
+          onProgress,
+        );
+      } else {
+        saved = await _NativeTransfer(
+          this,
+          partial,
+          cancelToken,
+          onProgress,
+        ).receive(url, extraHeaders);
+      }
       // The caller checkpoints the published path before advancing to the next gallery entry.
       if (item?.savingGallery == true) {
         item?.jobId = null;

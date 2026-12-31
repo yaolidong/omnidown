@@ -1,0 +1,249 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:omnidown_client/api_service.dart';
+import 'package:omnidown_client/offline_extractor.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  tearDown(() {
+    OfflineExtractor.nativeMuxOverrideForTest = null;
+  });
+
+  test('Bilibili standalone DASH extraction emits H.264 & HEVC variants with dashAudioUrl when nativeMux enabled', () async {
+    OfflineExtractor.nativeMuxOverrideForTest = true;
+    await http.runWithClient(
+      () async {
+        final res = await OfflineExtractor.extractBatchOffline(
+          'https://www.bilibili.com/video/BV1234567890?p=1',
+        );
+        expect(res.errors, isEmpty);
+        final media = res.items.single;
+        expect(media.platform, 'bilibili');
+        final dashVariants =
+            media.variants.where((v) => v.dashAudioUrl != null).toList();
+        expect(dashVariants.length, greaterThanOrEqualTo(2));
+        expect(dashVariants.any((v) => v.label.contains('1080p') && v.label.contains('H.264')), isTrue);
+        expect(dashVariants.any((v) => v.label.contains('1080p') && v.label.contains('HEVC')), isTrue);
+        expect(
+          dashVariants.every((v) => v.dashAudioUrl == 'https://cdn.example/audio_high.m4s'),
+          isTrue,
+        );
+      },
+      () => MockClient((req) async {
+        const jsonHdr = {'content-type': 'application/json; charset=utf-8'};
+        if (req.url.path.endsWith('/view')) {
+          return http.Response(
+            jsonEncode({
+              'code': 0,
+              'data': {
+                'bvid': 'BV1234567890',
+                'title': 'B站 1080P 测试',
+                'duration': 60,
+                'owner': {'name': 'UP主'},
+                'pages': [
+                  {'page': 1, 'cid': 101, 'duration': 60, 'part': 'P1'},
+                ],
+              },
+            }),
+            200,
+            headers: jsonHdr,
+          );
+        }
+        if (req.url.queryParameters['fnval'] == '16') {
+          return http.Response(
+            jsonEncode({
+              'code': 0,
+              'data': {
+                'bvid': 'BV1234567890',
+                'cid': 101,
+                'dash': {
+                  'video': [
+                    {
+                      'id': 80,
+                      'width': 1920,
+                      'height': 1080,
+                      'bandwidth': 2500000,
+                      'codecs': 'avc1.640032',
+                      'baseUrl': 'https://cdn.example/1080_h264.m4s',
+                    },
+                    {
+                      'id': 80,
+                      'width': 1920,
+                      'height': 1080,
+                      'bandwidth': 1800000,
+                      'codecs': 'hev1.1.6.L120.90',
+                      'baseUrl': 'https://cdn.example/1080_hevc.m4s',
+                    },
+                  ],
+                  'audio': [
+                    {
+                      'id': 30216,
+                      'bandwidth': 64000,
+                      'codecs': 'mp4a.40.2',
+                      'baseUrl': 'https://cdn.example/audio_low.m4s',
+                    },
+                    {
+                      'id': 30280,
+                      'bandwidth': 192000,
+                      'codecs': 'mp4a.40.2',
+                      'baseUrl': 'https://cdn.example/audio_high.m4s',
+                    },
+                  ],
+                },
+              },
+            }),
+            200,
+            headers: jsonHdr,
+          );
+        }
+        return http.Response(jsonEncode({'code': -404}), 200, headers: jsonHdr);
+      }),
+    );
+  });
+
+  test('Kuaishou HLS-only page emits isHls variant when nativeMux enabled', () {
+    final state = {
+      'defaultClient': {
+        'Photo:hls1': {
+          'id': 'hls1',
+          'caption': '仅 HLS 作品',
+          'userName': '测试作者',
+          'manifest': {
+            'adaptationSet': [
+              {
+                'representation': [
+                  {
+                    'url': 'https://v23-vod-3.kwaicdn.com/bs3/video-hls/only_stream.m3u8?pkey=1',
+                    'height': 720,
+                    'qualityLabel': '高清',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    };
+    final html = '<script>window.__APOLLO_STATE__ = ${jsonEncode(state)};</script>';
+
+    OfflineExtractor.nativeMuxOverrideForTest = true;
+    final parsed = OfflineExtractor.parseKuaishouHtml(
+      html,
+      'https://www.kuaishou.com/short-video/hls1',
+      'https://www.kuaishou.com/short-video/hls1',
+    );
+    expect(parsed, isNotNull);
+    expect(parsed!.variants.single.isHls, isTrue);
+    expect(parsed.variants.single.downloadUrl, contains('.m3u8'));
+  });
+
+  test('parseHlsMediaPlaylist resolves segments, master best variant, and rejects encrypted HLS', () {
+    final base = Uri.parse('https://cdn.example/hls/index.m3u8');
+    final vod = parseHlsMediaPlaylist(
+      '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n',
+      base,
+    );
+    expect(vod.masterVariantUrl, isNull);
+    expect(vod.initUrl, 'https://cdn.example/hls/init.mp4');
+    expect(vod.segmentUrls, [
+      'https://cdn.example/hls/seg0.ts',
+      'https://cdn.example/hls/seg1.ts',
+    ]);
+
+    final master = parseHlsMediaPlaylist(
+      '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2400000\nhigh.m3u8\n',
+      base,
+    );
+    expect(master.masterVariantUrl, 'https://cdn.example/hls/high.m3u8');
+
+    expect(
+      () => parseHlsMediaPlaylist(
+        '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:2.0,\nseg0.ts\n',
+        base,
+      ),
+      throwsA(isA<DownloadFailure>().having((e) => e.message, 'msg', contains('加密'))),
+    );
+  });
+
+  test('downloadToDevice handles native DASH muxAudioVideo and HLS remuxStreamToMp4', () async {
+    final dir = await Directory.systemTemp.createTemp('omnidown-mux-test');
+    addTearDown(() => dir.delete(recursive: true));
+    final api = OmniDownApiService('', customSaveDir: dir.path);
+
+    const mediaCh = MethodChannel('com.omnidown.app/media');
+    final calls = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(mediaCh, (call) async {
+      calls.add(call.method);
+      final args = (call.arguments as Map).cast<String, dynamic>();
+      if (call.method == 'muxAudioVideo') {
+        final v = await File(args['videoPath'] as String).readAsBytes();
+        final a = await File(args['audioPath'] as String).readAsBytes();
+        await File(args['outputPath'] as String).writeAsBytes([...v, ...a]);
+        return true;
+      }
+      if (call.method == 'remuxStreamToMp4') {
+        final raw = await File(args['inputPath'] as String).readAsBytes();
+        await File(args['outputPath'] as String).writeAsBytes(raw);
+        return true;
+      }
+      return true;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mediaCh, null);
+    });
+
+    await http.runWithClient(
+      () async {
+        final dashOut = await api.downloadToDevice(
+          relativeOrFullUrl: 'https://cdn.example/video.m4s',
+          dashAudioUrl: 'https://cdn.example/audio.m4s',
+          relativeTargetPath: 'dash_out.mp4',
+          transferKey: 'dash1',
+          cancelToken: DownloadCancelToken(),
+          onProgress: (_, _) {},
+        );
+        expect(await File(dashOut).readAsString(), 'VIDAUD');
+
+        final hlsOut = await api.downloadToDevice(
+          relativeOrFullUrl: 'https://cdn.example/hls/play.m3u8',
+          isHls: true,
+          relativeTargetPath: 'hls_out.mp4',
+          transferKey: 'hls1',
+          cancelToken: DownloadCancelToken(),
+          onProgress: (_, _) {},
+        );
+        expect(await File(hlsOut).readAsString(), 'SEG0SEG1');
+      },
+      () => MockClient((req) async {
+        switch (req.url.path) {
+          case '/video.m4s':
+            return http.Response('VID', 200, headers: {'content-type': 'video/mp4'});
+          case '/audio.m4s':
+            return http.Response('AUD', 200, headers: {'content-type': 'audio/mp4'});
+          case '/hls/play.m3u8':
+            return http.Response(
+              '#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n',
+              200,
+              headers: {'content-type': 'application/vnd.apple.mpegurl'},
+            );
+          case '/hls/seg0.ts':
+            return http.Response('SEG0', 200, headers: {'content-type': 'video/mp2t'});
+          case '/hls/seg1.ts':
+            return http.Response('SEG1', 200, headers: {'content-type': 'video/mp2t'});
+          default:
+            return http.Response('not found', 404);
+        }
+      }),
+    );
+
+    expect(calls, containsAll(['muxAudioVideo', 'remuxStreamToMp4']));
+  });
+}

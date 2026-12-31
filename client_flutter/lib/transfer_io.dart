@@ -574,3 +574,279 @@ class _NativeTransfer {
     }
   }
 }
+
+class HlsPlaylist {
+  const HlsPlaylist({
+    this.masterVariantUrl,
+    this.initUrl,
+    this.segmentUrls = const [],
+  });
+
+  final String? masterVariantUrl;
+  final String? initUrl;
+  final List<String> segmentUrls;
+}
+
+HlsPlaylist parseHlsMediaPlaylist(String manifest, Uri baseUri) {
+  final trimmed = manifest.trimLeft();
+  if (!trimmed.startsWith('#EXTM3U')) {
+    throw const DownloadFailure('无效的 HLS 索引文件（缺少 #EXTM3U）');
+  }
+  final lines = trimmed.split(RegExp(r'\r?\n'));
+  String? bestMasterUrl;
+  var bestBandwidth = -1;
+  int? pendingBandwidth;
+  String? initUrl;
+  final segments = <String>[];
+
+  String resolveSafe(String raw) {
+    final resolved = baseUri.resolve(raw.trim());
+    if (!const {'http', 'https'}.contains(resolved.scheme.toLowerCase()) ||
+        resolved.host.isEmpty ||
+        (baseUri.scheme == 'https' && resolved.scheme != 'https')) {
+      throw const DownloadFailure('HLS 分片地址不安全或无效');
+    }
+    return resolved.toString();
+  }
+
+  for (final rawLine in lines) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#EXT-X-KEY:')) {
+      final upper = line.toUpperCase();
+      if (!upper.contains('METHOD=NONE')) {
+        throw const DownloadFailure('该 HLS 视频已加密，手机直连无法解密，请连接服务端下载');
+      }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-DISCONTINUITY') ||
+        line.startsWith('#EXT-X-BYTERANGE') ||
+        line.contains('BYTERANGE=')) {
+      throw const DownloadFailure('该 HLS 分片结构较复杂，请连接服务端下载');
+    }
+    if (line.startsWith('#EXT-X-MAP:')) {
+      final m = RegExp(r'URI="([^"]+)"').firstMatch(line);
+      if (m != null && m.group(1) != null) {
+        initUrl = resolveSafe(m.group(1)!);
+      }
+      continue;
+    }
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      final bwMatch = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+      pendingBandwidth = int.tryParse(bwMatch?.group(1) ?? '') ?? 0;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    if (pendingBandwidth != null) {
+      final candidate = resolveSafe(line);
+      if (pendingBandwidth > bestBandwidth) {
+        bestBandwidth = pendingBandwidth;
+        bestMasterUrl = candidate;
+      }
+      pendingBandwidth = null;
+    } else {
+      segments.add(resolveSafe(line));
+    }
+  }
+
+  if (bestMasterUrl != null && segments.isEmpty) {
+    return HlsPlaylist(masterVariantUrl: bestMasterUrl);
+  }
+  if (segments.isEmpty) {
+    throw const DownloadFailure('未在 HLS 索引中找到可下载分片');
+  }
+  return HlsPlaylist(initUrl: initUrl, segmentUrls: segments);
+}
+
+Future<String> _downloadAndMuxDash(
+  OmniDownApiService service,
+  _PartialFile partial,
+  String videoUrl,
+  String audioUrl,
+  Map<String, String>? extraHeaders,
+  DownloadCancelToken token,
+  _Progress onProgress,
+) async {
+  final dir = partial.target.parent;
+  final nonce = _requestId();
+  final videoPartial = _PartialFile(dir, '.mux_v_$nonce.mp4', 'v_$nonce');
+  final audioPartial = _PartialFile(dir, '.mux_a_$nonce.m4a', 'a_$nonce');
+  final outTmp = File('${partial.target.path}.mux_$nonce.mp4');
+  String? savedVideo;
+  String? savedAudio;
+  try {
+    savedVideo = await _NativeTransfer(
+      service,
+      videoPartial,
+      token,
+      (p, label) => onProgress((p * 0.78).clamp(0.0, 0.78), '视频轨 · $label'),
+    ).receive(videoUrl, extraHeaders);
+    token.check();
+    savedAudio = await _NativeTransfer(
+      service,
+      audioPartial,
+      token,
+      (p, label) =>
+          onProgress((0.78 + p * 0.16).clamp(0.78, 0.94), '音频轨 · $label'),
+    ).receive(audioUrl, extraHeaders);
+    token.check();
+    onProgress(0.96, '合并音视频中…');
+    const mediaCh = MethodChannel('com.omnidown.app/media');
+    await mediaCh.invokeMethod<bool>('muxAudioVideo', {
+      'videoPath': savedVideo,
+      'audioPath': savedAudio,
+      'outputPath': outTmp.path,
+    });
+    if (!await outTmp.exists() || await outTmp.length() == 0) {
+      throw const DownloadFailure('本机合并音视频失败，请连接服务端下载');
+    }
+    if (await partial.target.exists()) {
+      await partial.target.delete();
+    }
+    await outTmp.rename(partial.target.path);
+    return partial.target.path;
+  } on MissingPluginException {
+    throw const DownloadFailure('当前平台暂不支持本机 DASH 合流，请连接服务端下载');
+  } on PlatformException catch (e) {
+    throw DownloadFailure('本机合流失败：${e.message ?? e.code}');
+  } finally {
+    if (savedVideo != null) {
+      try {
+        await File(savedVideo).delete();
+      } catch (_) {}
+    }
+    if (savedAudio != null) {
+      try {
+        await File(savedAudio).delete();
+      } catch (_) {}
+    }
+    await videoPartial.reset();
+    await audioPartial.reset();
+    if (await outTmp.exists()) {
+      try {
+        await outTmp.delete();
+      } catch (_) {}
+    }
+  }
+}
+
+Future<String> _downloadAndRemuxHls(
+  OmniDownApiService service,
+  _PartialFile partial,
+  String m3u8Url,
+  Map<String, String>? extraHeaders,
+  DownloadCancelToken token,
+  _Progress onProgress,
+) async {
+  final client = http.Client();
+  final nonce = _requestId();
+  final rawJoined = File('${partial.target.path}.hls_$nonce.ts');
+  final outTmp = File('${partial.target.path}.remux_$nonce.mp4');
+
+  Future<(Uri, List<int>)> fetchBytes(String targetUrl) async {
+    var uri = Uri.parse(service.resolveUrl(targetUrl));
+    final origin = uri.origin;
+    for (var hop = 0; hop < 6; hop++) {
+      token.check();
+      final req = http.Request('GET', uri)..followRedirects = false;
+      if (uri.origin == origin) {
+        for (final h in (extraHeaders ?? const <String, String>{}).entries) {
+          if (const {'referer', 'origin', 'user-agent', 'accept'}
+              .contains(h.key.toLowerCase())) {
+            req.headers[h.key] = h.value;
+          }
+        }
+      }
+      final resp = await token._wait(
+        client.send(req).timeout(const Duration(seconds: 25)),
+      );
+      if (const {301, 302, 303, 307, 308}.contains(resp.statusCode) &&
+          resp.headers['location'] != null) {
+        await resp.stream.listen(null).cancel();
+        final next = uri.resolve(resp.headers['location']!);
+        if (uri.scheme == 'https' && next.scheme != 'https') {
+          throw const DownloadFailure('拒绝不安全的 HLS 重定向');
+        }
+        uri = next;
+        continue;
+      }
+      if (resp.statusCode != 200) {
+        throw DownloadFailure.response(resp.statusCode, resp.headers);
+      }
+      final body = await token._wait(
+        resp.stream.toBytes().timeout(const Duration(seconds: 35)),
+      );
+      return (uri, body);
+    }
+    throw const DownloadFailure('HLS 重定向次数过多');
+  }
+
+  try {
+    onProgress(0.02, '读取 HLS 索引…');
+    var (playlistUri, manifestBytes) = await fetchBytes(m3u8Url);
+    var playlist = parseHlsMediaPlaylist(
+      utf8.decode(manifestBytes, allowMalformed: true),
+      playlistUri,
+    );
+    if (playlist.masterVariantUrl != null) {
+      final child = await fetchBytes(playlist.masterVariantUrl!);
+      playlistUri = child.$1;
+      playlist = parseHlsMediaPlaylist(
+        utf8.decode(child.$2, allowMalformed: true),
+        playlistUri,
+      );
+    }
+    final allParts = <String>[
+      if (playlist.initUrl != null) playlist.initUrl!,
+      ...playlist.segmentUrls,
+    ];
+    final sink = rawJoined.openWrite();
+    try {
+      for (var i = 0; i < allParts.length; i++) {
+        token.check();
+        final (_, segBytes) = await fetchBytes(allParts[i]);
+        if (segBytes.isEmpty) {
+          throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
+        }
+        sink.add(segBytes);
+        final pct = ((i + 1) / allParts.length * 0.90).clamp(0.02, 0.90);
+        onProgress(pct, '拉取分片 ${i + 1}/${allParts.length}');
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+    token.check();
+    onProgress(0.94, '封装 MP4 中…');
+    const mediaCh = MethodChannel('com.omnidown.app/media');
+    await mediaCh.invokeMethod<bool>('remuxStreamToMp4', {
+      'inputPath': rawJoined.path,
+      'outputPath': outTmp.path,
+    });
+    if (!await outTmp.exists() || await outTmp.length() == 0) {
+      throw const DownloadFailure('本机封装 MP4 失败，请连接服务端下载');
+    }
+    if (await partial.target.exists()) {
+      await partial.target.delete();
+    }
+    await outTmp.rename(partial.target.path);
+    return partial.target.path;
+  } on MissingPluginException {
+    throw const DownloadFailure('当前平台暂不支持本机 HLS 封装，请连接服务端下载');
+  } on PlatformException catch (e) {
+    throw DownloadFailure('本机 HLS 封装失败：${e.message ?? e.code}');
+  } finally {
+    client.close();
+    if (await rawJoined.exists()) {
+      try {
+        await rawJoined.delete();
+      } catch (_) {}
+    }
+    if (await outTmp.exists()) {
+      try {
+        await outTmp.delete();
+      } catch (_) {}
+    }
+  }
+}
