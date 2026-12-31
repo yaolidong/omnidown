@@ -58,3 +58,36 @@ def test_diagnostics_identify_fake_ip_without_leaking_details():
     assert result.status_code == 200
     assert result.json()["dns"] == "reserved"
     assert "198.18." not in result.text and "chromium_available" in result.json()
+
+
+def test_diagnostics_reports_js_runtime_without_paths(monkeypatch):
+    monkeypatch.setattr("app.diagnostics.js_runtime_available", lambda: False)
+    result = client.get("/api/v1/system/diagnostics")
+    assert result.status_code == 200
+    assert result.json()["js_runtime_available"] is False
+    assert "/" not in result.text
+
+
+def test_js_runtime_accepts_deno_or_node_22(monkeypatch):
+    from app import diagnostics
+
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "/opt/deno" if name == "deno" else None)
+    assert diagnostics.js_runtime_available() is True
+
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
+    monkeypatch.setattr(
+        diagnostics.subprocess,
+        "run",
+        lambda *args, **kwargs: type("R", (), {"stdout": "v22.1.0\n", "returncode": 0})(),
+    )
+    assert diagnostics.js_runtime_available() is True
+
+    monkeypatch.setattr(
+        diagnostics.subprocess,
+        "run",
+        lambda *args, **kwargs: type("R", (), {"stdout": "v21.7.0\n", "returncode": 0})(),
+    )
+    assert diagnostics.js_runtime_available() is False
+
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda name: None)
+    assert diagnostics.js_runtime_available() is False

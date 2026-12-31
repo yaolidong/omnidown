@@ -1164,6 +1164,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         'DNS · $dns',
         for (final name in ['FFmpeg', 'FFprobe', 'aria2', 'Chromium'])
           '$name · ${info['${name.toLowerCase()}_available'] == true ? '可用' : '未检测到'}',
+        info['js_runtime_available'] == true
+            ? '脚本运行环境 · 可用'
+            : '缺少脚本运行环境，YouTube 可能无法解析',
       ].join('\n');
     } catch (_) {
       text = '无法连接诊断接口，请检查已保存的服务地址、密钥和服务端版本。';

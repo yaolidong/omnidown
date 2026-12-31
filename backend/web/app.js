@@ -1539,6 +1539,7 @@
           diag.ffprobe_available ? "FFprobe 可用" : "使用 FFmpeg 检查成片",
           diag.aria2_available ? "aria2 可用" : "未安装 aria2",
           diag.chromium_available ? "Chromium 已安装" : "缺少 Chromium，可使用浏览器扩展",
+          diag.js_runtime_available ? "脚本运行环境 · 可用" : "缺少脚本运行环境，YouTube 可能无法解析",
         ].join(" · ");
       }
     } catch (_) {

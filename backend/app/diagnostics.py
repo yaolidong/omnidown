@@ -2,7 +2,10 @@
 import asyncio
 import ipaddress
 import os
+import re
+import shutil
 import socket
+import subprocess
 from pathlib import Path
 
 from app.binaries import resolve_aria2c, resolve_ffmpeg, resolve_ffprobe
@@ -16,6 +19,27 @@ def _dns_status() -> str:
         return "ok" if answers else "unavailable"
     except (ValueError, OSError):
         return "unavailable"
+
+
+def js_runtime_available() -> bool:
+    """True when Deno is on PATH, or Node reports a major version of at least 22."""
+    if shutil.which("deno"):
+        return True
+    node = shutil.which("node")
+    if not node:
+        return False
+    try:
+        result = subprocess.run(
+            [node, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    match = re.search(r"v?(\d+)", result.stdout or "")
+    return bool(match and int(match.group(1)) >= 22)
 
 
 async def _has_chromium() -> bool:
@@ -40,4 +64,5 @@ async def diagnostics() -> dict:
         "ffmpeg_available": bool(resolve_ffmpeg()),
         "ffprobe_available": bool(resolve_ffprobe()),
         "aria2_available": bool(resolve_aria2c()),
+        "js_runtime_available": js_runtime_available(),
     }
