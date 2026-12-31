@@ -162,3 +162,113 @@ def test_active_temp_files_survive_cache_maintenance(tmp_path):
         assert folder.is_dir()
     storage.enforce_temp_cache_quota(0, 0)
     assert not folder.exists()
+
+
+def test_same_height_keeps_h264_and_hevc():
+    from app.extractors.universal_ytdlp import _build_variants_from_info
+
+    info = {
+        "formats": [
+            {
+                "url": "https://93.184.216.34/a.mp4",
+                "height": 1080,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "ext": "mp4",
+                "tbr": 2000,
+                "protocol": "https",
+            },
+            {
+                "url": "https://93.184.216.34/b.mp4",
+                "height": 1080,
+                "vcodec": "hev1",
+                "acodec": "none",
+                "ext": "mp4",
+                "tbr": 1800,
+                "protocol": "https",
+            },
+            {
+                "url": "https://93.184.216.34/audio.m4a",
+                "height": None,
+                "vcodec": "none",
+                "acodec": "mp4a",
+                "ext": "m4a",
+                "abr": 128,
+                "protocol": "https",
+            },
+        ]
+    }
+    variants, _ = _build_variants_from_info(info, safe_base="clip", default_headers={})
+    labels = " ".join(v.label for v in variants if not v.is_audio_only)
+    assert "H.264" in labels and "HEVC" in labels
+
+
+def test_same_height_same_codec_keeps_only_the_higher_bitrate():
+    from app.extractors.universal_ytdlp import _build_variants_from_info
+
+    info = {
+        "formats": [
+            {
+                "url": "https://93.184.216.34/low.mp4",
+                "height": 720,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "ext": "mp4",
+                "tbr": 800,
+                "protocol": "https",
+            },
+            {
+                "url": "https://93.184.216.34/high.mp4",
+                "height": 720,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "ext": "mp4",
+                "tbr": 1600,
+                "protocol": "https",
+            },
+        ]
+    }
+    variants, _ = _build_variants_from_info(info, safe_base="clip", default_headers={})
+    video = [v for v in variants if not v.is_audio_only]
+    assert len(video) == 1
+    assert video[0].bitrate == 1600
+
+
+def test_same_height_same_codec_keeps_progressive_and_mux():
+    from app.extractors.universal_ytdlp import _build_variants_from_info
+
+    info = {
+        "formats": [
+            {
+                "url": "https://93.184.216.34/both.mp4",
+                "height": 1080,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "ext": "mp4",
+                "tbr": 2000,
+                "protocol": "https",
+            },
+            {
+                "url": "https://93.184.216.34/video.mp4",
+                "height": 1080,
+                "vcodec": "avc1",
+                "acodec": "none",
+                "ext": "mp4",
+                "tbr": 2500,
+                "protocol": "https",
+            },
+            {
+                "url": "https://93.184.216.34/audio.m4a",
+                "vcodec": "none",
+                "acodec": "mp4a",
+                "ext": "m4a",
+                "abr": 128,
+                "protocol": "https",
+            },
+        ]
+    }
+    variants, _ = _build_variants_from_info(info, safe_base="clip", default_headers={})
+    video = [v for v in variants if not v.is_audio_only]
+    assert len(video) == 2
+    assert any("音视频合并" in v.label for v in video)
+    assert any("音视频合并" not in v.label for v in video)

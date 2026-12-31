@@ -32,6 +32,20 @@ _LANG_LABELS: dict[str, str] = {
 _PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "en", "en-US", "ja", "ko")
 
 
+def _codec_family(vcodec: Any) -> str:
+    raw = str(vcodec or "").strip()
+    low = raw.lower()
+    if not raw or low == "none":
+        return ""
+    if "av01" in low or low == "av1" or low.startswith("av1."):
+        return "AV1"
+    if "avc" in low or "h264" in low or low.startswith("h.264"):
+        return "H.264"
+    if "hev" in low or "h265" in low or "hvc" in low or low.startswith("h.265"):
+        return "HEVC"
+    return raw
+
+
 def _format_label(fmt: dict[str, Any], *, needs_mux: bool = False, clip_prefix: str = "") -> str:
     height = fmt.get("height")
     ext = (fmt.get("ext") or "mp4").upper()
@@ -41,8 +55,10 @@ def _format_label(fmt: dict[str, Any], *, needs_mux: bool = False, clip_prefix: 
         abr = int(fmt["abr"]) if fmt.get("abr") else None
         return f"{clip_prefix}纯音频 {ext}" + (f" ({abr}kbps)" if abr else "")
     q = f"{height}p" if height else (fmt.get("format_note") or "HD")
+    family = _codec_family(vcodec)
+    codec = f" {family}" if family else ""
     suffix = " (音视频合并)" if needs_mux else ""
-    return f"{clip_prefix}{q} {ext}{suffix}"
+    return f"{clip_prefix}{q}{codec} {ext}{suffix}"
 
 
 def _build_subtitles_from_info(
@@ -163,13 +179,14 @@ def _build_variants_from_info(
     ]
     prog.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
 
-    seen_heights: set[tuple[int, str]] = set()
+    seen_progressive: set[tuple[int, str]] = set()
+    progressive_count = 0
     for f in prog:
         ext = (f.get("ext") or "mp4").lower()
-        key = (int(f.get("height") or 0), ext)
-        if key in seen_heights and len(variants) >= 4:
+        key = (int(f.get("height") or 0), _codec_family(f.get("vcodec")))
+        if key in seen_progressive:
             continue
-        seen_heights.add(key)
+        seen_progressive.add(key)
         hdrs = dict(default_headers)
         if isinstance(f.get("http_headers"), dict):
             hdrs.update(f["http_headers"])
@@ -204,10 +221,12 @@ def _build_variants_from_info(
         )
         if audio_extract_url is None:
             audio_extract_url = f"/api/v1/audio?token={tok}"
-        if len(variants) >= 6:
+        progressive_count += 1
+        if progressive_count >= 16:
             break
 
-    # Offer one muxable DASH option per missing height, highest bitrate first.
+    # Offer one muxable option per height and codec. A progressive stream at the
+    # same height does not hide a stream that still needs its audio merged.
     video_only = [
         f
         for f in formats
@@ -217,14 +236,19 @@ def _build_variants_from_info(
         and str(f.get("url")).startswith("http")
     ]
     video_only.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-    offered = {v.height or 0 for v in variants}
+    mux_heights: set[int] = set()
+    seen_mux: set[tuple[int, str]] = set()
     for vf in video_only:
-        if not best_audio or len(offered) >= 16:
+        if not best_audio:
             break
         height = vf.get("height") or 0
-        if height in offered:
+        key = (height, _codec_family(vf.get("vcodec")))
+        if key in seen_mux:
             continue
-        offered.add(height)
+        if height not in mux_heights and len(mux_heights) >= 16:
+            continue
+        seen_mux.add(key)
+        mux_heights.add(height)
         hdrs = dict(default_headers)
         if isinstance(vf.get("http_headers"), dict):
             hdrs.update(vf["http_headers"])
