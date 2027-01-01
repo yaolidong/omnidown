@@ -1,5 +1,7 @@
 """Offline subscription contract. Never use the installed profile or service database."""
 import asyncio
+import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -266,8 +268,13 @@ def test_offline_panel(monkeypatch):
     with TemporaryDirectory(dir=Path.cwd()) as tmp:
         monkeypatch.setenv('TMPDIR', tmp)
         with sync_playwright() as pw:
-            chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-            browser = pw.chromium.launch(executable_path=chrome if Path(chrome).exists() else None)
+            mac_chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+            exe = (
+                os.getenv('CHROME_BIN')
+                or shutil.which('google-chrome')
+                or (mac_chrome if Path(mac_chrome).exists() else None)
+            )
+            browser = pw.chromium.launch(executable_path=exe)
             page = browser.new_page(offline=True, viewport={'width': 360, 'height': 740})
             page.set_default_timeout(3000)
             page.set_content('<main></main>')

@@ -3964,7 +3964,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           child: ListView.separated(
                             shrinkWrap: true,
                             itemCount: items.length,
-                            separatorBuilder: (_, __) =>
+                            separatorBuilder: (_, _) =>
                                 const SizedBox(height: 8),
                             itemBuilder: (_, idx) {
                               final t = items[idx];

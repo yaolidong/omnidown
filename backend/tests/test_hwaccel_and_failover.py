@@ -47,6 +47,8 @@ def sample_media_bytes(tmp_path_factory):
             "mpeg4",
             "-c:a",
             "aac",
+            "-movflags",
+            "+faststart",
             "-shortest",
             str(mp4_path),
         ],
@@ -171,6 +173,11 @@ def test_hwaccel_runtime_failure_falls_back_to_libx264(monkeypatch, failover_ser
     # verifying the fallback path retries cleanly with libx264.
     monkeypatch.setattr(
         hwaccel,
+        "detect_best_h264_encoder",
+        lambda *a, **kw: {"encoder": "h264_nvenc", "hardware": True, "probed": True},
+    )
+    monkeypatch.setattr(
+        proxy_mod,
         "detect_best_h264_encoder",
         lambda *a, **kw: {"encoder": "h264_nvenc", "hardware": True, "probed": True},
     )

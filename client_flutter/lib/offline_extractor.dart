@@ -1753,7 +1753,6 @@ class OfflineExtractor {
         final resp = await _platformApi(
           apiUri,
           headers: hdrs,
-          allowedCookieDomains: const ['mp.weixin.qq.com', 'weixin.qq.com'],
         );
         if (resp.statusCode >= 400) continue;
         final data = jsonDecode(resp.body);

@@ -20,9 +20,9 @@ def test_health_endpoint():
     assert data["status"] == "ok"
     assert data["ffmpeg_available"] is True
     assert data["yt_dlp_version"].split(".")[0].isdigit()
-    assert len(data["supported_platforms"]) == 8
+    assert len(data["supported_platforms"]) == 9
     ids = {p["id"] for p in data["supported_platforms"]}
-    assert {"bilibili", "youtube"}.issubset(ids)
+    assert {"bilibili", "youtube", "weixin"}.issubset(ids)
 
 
 def test_cookie_settings_lifecycle():
