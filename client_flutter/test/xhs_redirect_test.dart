@@ -7,7 +7,7 @@ import 'package:omnidown_client/offline_extractor.dart';
 Future<({String error, String? hint})> failure(String path, String html,
     {int status = 200, bool kuaishou = false}) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-  final clients = List.generate(kuaishou ? 2 : 1, (_) => HttpClient()
+  final clients = List.generate(2, (_) => HttpClient()
     ..findProxy = (_) => 'PROXY 127.0.0.1:${server.port}');
   var index = 0;
   final domain = kuaishou ? 'www.kuaishou.com' : 'www.xiaohongshu.com';
@@ -75,5 +75,46 @@ void main() {
     expect(gate.error, contains('验证'));
     final gone = await failure('/explore/123', empty, status: 404);
     expect(gone.error, contains('失效'));
+  });
+  test('mobile login gate falls back to desktop user-agent and extracts note', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final clients = List.generate(2, (_) => HttpClient()
+      ..findProxy = (_) => 'PROXY 127.0.0.1:${server.port}');
+    var index = 0;
+    server.listen((request) async {
+      final ua = request.headers.value(HttpHeaders.userAgentHeader) ?? '';
+      if (request.uri.path == '/o/demo') {
+        request.response.statusCode = 302;
+        request.response.headers.set(
+          'location',
+          ua.contains('iPhone')
+              ? 'http://www.xiaohongshu.com/login?redirect=example'
+              : 'http://www.xiaohongshu.com/explore/676abc?xsec_token=example',
+        );
+      } else {
+        request.response.statusCode = 200;
+        request.response.headers.contentType = ContentType.html;
+        request.response.write(
+          ua.contains('iPhone')
+              ? empty
+              : '<script>window.__INITIAL_STATE__={"note":{"noteDetailMap":{"676abc":{"note":{"noteId":"676abc","title":"fallback ok","imageList":[{"url":"https://cdn.example.org/ok.jpg"}]}}}}}</script>',
+        );
+      }
+      await request.response.close();
+    });
+    try {
+      final result = await HttpOverrides.runZoned(
+        () => OfflineExtractor.extractBatchOffline('http://xhslink.com/o/demo'),
+        createHttpClient: (_) => clients[index++],
+      );
+      expect(result.errors, isEmpty);
+      expect(result.items.single.gallery.single.downloadUrl,
+          'https://cdn.example.org/ok.jpg');
+    } finally {
+      for (final client in clients) {
+        client.close(force: true);
+      }
+      await server.close(force: true);
+    }
   });
 }

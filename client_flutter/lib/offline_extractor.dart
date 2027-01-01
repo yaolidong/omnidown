@@ -1081,7 +1081,7 @@ class OfflineExtractor {
     var sawCaptcha = false;
     String? filterReason;
 
-    if (awemeId == null) {
+    try {
       final (resolved, html, initialCode) = await _fetchHtmlFollowRedirects(
         url,
         headers: hdrs,
@@ -1089,16 +1089,22 @@ class OfflineExtractor {
       );
       effectiveResolved = resolved;
       lastCode = initialCode;
-      awemeId = _extractDouyinAwemeId(resolved);
+      awemeId ??= _extractDouyinAwemeId(resolved);
       sawCaptcha = html.contains('验证码') || html.toLowerCase().contains('captcha');
-      item = _parseDouyinItem(html, awemeId);
-      filterReason ??= _extractDouyinFilterReason(html, awemeId);
+      if (initialCode < 400) {
+        item = _parseDouyinItem(html, awemeId);
+        filterReason ??= _extractDouyinFilterReason(html, awemeId);
+      }
+    } catch (e) {
+      if (awemeId == null) rethrow;
+      lastError = e;
     }
 
     // Key Douyin real-device fallback: iesdouyin mobile share endpoints bypass www.douyin.com desktop WAF
     if (item == null && awemeId != null) {
       for (final kind in const ['video', 'note']) {
         final shareUrl = 'https://www.iesdouyin.com/share/$kind/$awemeId/';
+        if (effectiveResolved == shareUrl) continue;
         try {
           final (_, shareHtml, code) = await _fetchHtmlFollowRedirects(
             shareUrl,
@@ -1392,6 +1398,15 @@ class OfflineExtractor {
     Map<String, dynamic>? note;
     String resolved = url;
     _OfflineFailure? lastFailure;
+    void recordFailure(_OfflineFailure f) {
+      final prev = lastFailure;
+      if (prev == null ||
+          f.htmlHint != null ||
+          f.statusCode != null ||
+          (prev.htmlHint == null && prev.statusCode == null)) {
+        lastFailure = f;
+      }
+    }
 
     for (final hdrs in profiles) {
       final (candUrl, html, statusCode) = await _fetchHtmlFollowRedirects(
@@ -1401,11 +1416,11 @@ class OfflineExtractor {
       );
       resolved = candUrl;
       if (statusCode >= 400) {
-        lastFailure = _OfflineFailure(
+        recordFailure(_OfflineFailure(
           'HTTP $statusCode',
           statusCode: statusCode,
           resolvedUrl: candUrl,
-        );
+        ));
         continue;
       }
       final page = Uri.parse(candUrl);
@@ -1417,19 +1432,19 @@ class OfflineExtractor {
         throw _OfflineFailure('小红书用户主页', resolvedUrl: candUrl, htmlHint: 'profile');
       }
       if (page.path == '/404' || page.path.startsWith('/404/')) {
-        lastFailure = _OfflineFailure('小红书返回了错误页', resolvedUrl: candUrl, htmlHint: 'error_page');
+        recordFailure(_OfflineFailure('小红书返回了错误页', resolvedUrl: candUrl, htmlHint: 'error_page'));
         continue;
       }
       if (RegExp(r'^/(?:website-login/)?login/?$').hasMatch(page.path)) {
         final sentLogin = page.scheme == 'https' && page.port == 443 &&
             _matchesDomain(page.host, const ['xiaohongshu.com', 'rednote.com']) &&
             (cookie?.trim().isNotEmpty ?? false);
-        lastFailure = _OfflineFailure('小红书需要登录', resolvedUrl: candUrl,
-            htmlHint: sentLogin ? 'auth_rejected' : 'login');
+        recordFailure(_OfflineFailure('小红书需要登录', resolvedUrl: candUrl,
+            htmlHint: sentLogin ? 'auth_rejected' : 'login'));
         continue;
       }
       if (page.path == '/website-login/captcha' || page.path == '/website-login/error') {
-        lastFailure = _OfflineFailure('小红书触发了验证', resolvedUrl: candUrl, htmlHint: 'captcha');
+        recordFailure(_OfflineFailure('小红书触发了验证', resolvedUrl: candUrl, htmlHint: 'captcha'));
         continue;
       }
       final state = _extractBalancedJson(html, 'window.__INITIAL_STATE__');
@@ -1442,11 +1457,11 @@ class OfflineExtractor {
           html.toLowerCase().contains('captcha');
       final login = html.contains('登录探索更多') || html.contains('登录后查看') ||
           html.contains('请先登录');
-      lastFailure = _OfflineFailure(
+      recordFailure(_OfflineFailure(
         '小红书页面中未找到笔记内容',
         resolvedUrl: candUrl,
         htmlHint: captcha ? 'captcha' : login ? 'login' : null,
-      );
+      ));
     }
 
     if (note == null) {
