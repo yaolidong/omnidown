@@ -7,12 +7,19 @@
   const SAMPLE_SHARE_TEXT =
     "https://x.com/CTVJLaidlaw/status/1600649710662213632";
 
+  const sites = {douyin: '抖音', xiaohongshu: '小红书', kuaishou: '快手', bilibili: '哔哩哔哩',
+    weibo: '微博', twitter_x: 'X / Twitter', youtube: 'YouTube', weixin: '微信 / 公众号'};
+  const presetLabels = {best: '最佳视频', audio: '仅音频', manual: '手动'};
+  const presetFor = item => state.sitePresets[item.platform] ?? state.preset;
+
   const state = {
+    sitePresets: Object.create(null),
     items: [],
     filter: "all",
     preset: "best",
     autoDownload: false,
     forceH264: false,
+    autoUgeFallback: true,
     namingTemplate: "{author}_{title}",
     maxConcurrency: 2,
     largeFileMb: 80,
@@ -48,9 +55,14 @@
       if (!raw) return;
       const p = JSON.parse(raw);
       if (p.theme === "light" || p.theme === "dark") state.theme = p.theme;
-      if (["best", "audio", "manual"].includes(p.preset)) state.preset = p.preset;
+      if (typeof p.preset === 'string' && Object.hasOwn(presetLabels, p.preset)) state.preset = p.preset;
+      for (const site of Object.keys(sites)) {
+        const value = p.sitePresets?.[site];
+        if (typeof value === 'string' && Object.hasOwn(presetLabels, value)) state.sitePresets[site] = value;
+      }
       state.autoDownload = Boolean(p.autoDownload);
       state.forceH264 = Boolean(p.forceH264);
+      if (typeof p.autoUgeFallback === "boolean") state.autoUgeFallback = p.autoUgeFallback;
       if (p.namingTemplate && typeof p.namingTemplate === "string") {
         state.namingTemplate = p.namingTemplate;
       }
@@ -75,8 +87,10 @@
         JSON.stringify({
           theme: state.theme,
           preset: state.preset,
+          sitePresets: state.sitePresets,
           autoDownload: state.autoDownload,
           forceH264: state.forceH264,
+          autoUgeFallback: state.autoUgeFallback,
           namingTemplate: state.namingTemplate,
           maxConcurrency: state.maxConcurrency,
           largeFileMb: state.largeFileMb,
@@ -169,11 +183,32 @@
     return Array.isArray(list) ? list.filter(it => it?.task_id && !it._skeleton) : [];
   }
 
+  function historySource(raw) {
+    if (typeof raw !== 'string') return raw;
+    // A signed note URL is useful only for the current extraction. Preserve
+    // its identity across restarts, including notes linked via a creator page.
+    try {
+      const u = new URL(raw);
+      if (!/(^|\.)(xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))$/i.test(u.hostname)) return raw;
+      const pathId = u.pathname.match(/^\/(?:explore|item|discovery\/item|user\/profile\/[^/]+)\/([a-f0-9]{16,32})\/?$/i);
+      const queryIds = [...u.searchParams.getAll('note_id'), ...u.searchParams.getAll('noteId')];
+      const id = pathId?.[1] || (/^\/user\/profile\/[^/]+\/?$/.test(u.pathname) && queryIds.length === 1 && queryIds[0]);
+      if (id && /^[a-f0-9]{16,32}$/i.test(id)) return `https://www.xiaohongshu.com/explore/${id.toLowerCase()}`;
+      return u.origin + u.pathname;
+    } catch (_) { return /xsec_token/i.test(raw) ? '' : raw; }
+  }
+
   function queueRecord(item) {
-    const copy = { ...item };
+    const copy = { ...item, source_url: historySource(item.source_url), resolved_url: historySource(item.resolved_url) };
     delete copy._chunks;
-    delete copy.raw_metadata;
+    const count = window.OmniTransfer.clipCount(item);
+    if (count) copy.raw_metadata = {clip_count: count};
+    else delete copy.raw_metadata;
     delete copy.direct_headers;
+    // Older services can echo a signed link in a diagnostic. Do not copy
+    // those messages into history even if the source URL was already clean.
+    if (/xsec_token/i.test(copy.error)) copy.error = '上次解析失败，请重新分享笔记';
+    if (/xsec_token/i.test(copy.hint)) delete copy.hint;
     delete copy._receivedBytes;
     delete copy._totalBytes;
     return copy;
@@ -414,7 +449,7 @@
 
     let activeIdx = item._selectedChoiceIdx;
     if (!Number.isInteger(activeIdx) || !choices[activeIdx]) {
-      if (state.preset === "audio") {
+      if (presetFor(item) === "audio") {
         activeIdx = choices.findIndex((c) => c.isAudio && c.ext === ".mp3");
         if (activeIdx < 0) activeIdx = choices.findIndex((c) => c.isAudio);
       } else {
@@ -430,7 +465,7 @@
     const { choices, activeIdx } = downloadChoices(item);
     const target = choices[activeIdx];
     if (!target) return null;
-    if (item._completed || (item._selectedChoiceIdx == null && !item._playlistSelected)) {
+    if (item._completed || (presetFor(item) !== "manual" && item._selectedChoiceIdx == null && !item._playlistSelected)) {
       const { outputKey } = confirmedOutputs({ ...item, _dlTargetUrl: target.url,
         _dlOpts: { isVideo: target.isVideo, forceH264: state.forceH264 } });
       if (item._completed && outputKey && outputKey === JSON.stringify(item._savedOutputs)) return null;
@@ -457,23 +492,30 @@
     const saved = new Map(item._savedOutputs || []);
     const required = new Set();
     // Legacy single-video responses describe alternate qualities without member IDs.
-    const ambiguous = videos.length > 1 && videos.some(v => !v.member_id) &&
-      (videos.some(v => v.member_id) || item.platform === "twitter_x" ||
-       new Set(videos.map(v => v.quality)).size !== videos.length);
+    const ambiguous = videos.some(v => !v.member_id) &&
+      (videos.some(v => /^#/.test(v.id)) || (videos.length > 1 &&
+        (videos.some(v => v.member_id) || item.platform === "twitter_x" ||
+         new Set(videos.map(v => v.quality)).size !== videos.length)));
     const key = v => `media:${v.member_id || (ambiguous ? v.id : "main")}`;
     for (const v of videos) required.add(key(v));
+    const missingClips = window.OmniTransfer.clipCount(item) > required.size;
     if (gallery.length || item.media_kind === "gallery") required.add("gallery");
-    const variant = videos.find(v => v.download_url === url);
+    const candidate = window.OmniTransfer.targetVariant(item, url);
+    const variant = videos.includes(candidate) ? candidate : null;
     let primary = false;
     if (!item._dlOpts?.jobPayload && variant && item.media_kind !== "gallery") {
       const h264 = item._dlOpts?.forceH264 && item._dlOpts.isVideo;
-      saved.set(key(variant), [h264 ? "mp4" : variant.format, variant.quality, h264 ? "h264" : "source"]);
+      const spec = [h264 ? "mp4" : variant.format, variant.quality, h264 ? "h264" : "source"];
+      const codec = h264 ? "" : (variant.vcodec || "").trim().toLowerCase();
+      if (codec || variant.audio_id != null) spec.push(codec);
+      if (variant.audio_id != null) spec.push(variant.audio_id);
+      saved.set(key(variant), spec);
       primary = true;
     } else if (gallery.length && url && url === item.zip_download_url) {
       saved.set("gallery", ["zip", gallery.map(g => [g.member_id || g.index, !!g.live_video_url]).sort()]);
       primary = true;
     }
-    const whole = primary && !ambiguous && (videos.length || item.media_kind === "gallery") &&
+    const whole = primary && !ambiguous && !missingClips && (videos.length || item.media_kind === "gallery") &&
       [...required].every(k => saved.has(k));
     const outputs = [...saved].sort();
     return {outputs, outputKey: whole ? JSON.stringify(outputs) : null};
@@ -490,7 +532,7 @@
         const response = await apiFetch("/api/v1/archive/mark", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ platform, source_url, title, author, output_key: outputKey }),
+          body: JSON.stringify({ platform, source_url: historySource(source_url), title, author, output_key: outputKey }),
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
       }
@@ -555,12 +597,17 @@
     }
 
     opts.forceH264 ??= state.forceH264;
+    if (!Number.isInteger(opts.choiceIndex)) {
+      const { choices, activeIdx } = downloadChoices(item);
+      if (choices[activeIdx]?.url === rawUrl) opts.choiceIndex = activeIdx;
+    }
     if (opts.isVideo && opts.forceH264 && !opts.jobPayload && rawUrl.includes("/api/v1/stream")) {
       filename = filename.replace(/\.[^.]+$/, ".mp4");
     }
     const jobSig = opts.jobPayload ? JSON.stringify(opts.jobPayload) : "";
     if (item._dlTargetUrl !== rawUrl || (item._dlJobSig || "") !== jobSig ||
-        item._dlFilename !== filename || item._dlOpts?.forceH264 !== opts.forceH264) {
+        item._dlOpts?.choiceIndex !== opts.choiceIndex || item._dlFilename !== filename ||
+        item._dlOpts?.forceH264 !== opts.forceH264) {
       if ((item._jobId || item._requestId) && !await cancelServerJob(item)) return;
       item._refreshRequested = false;
       transfers.discard(item);
@@ -731,7 +778,7 @@
     if (label) label.textContent = item._progress.label;
   }
 
-  async function runExtract(rawText, reselected = new Set()) {
+  async function runExtract(rawText, reselected = new Set(), { fromSubscription = false } = {}) {
     const text = (rawText || "").trim();
     if (!text) {
       toast("请先粘贴视频链接或分享口令", "error");
@@ -754,6 +801,7 @@
           text,
           quality_preset: state.preset,
           force_h264: false,
+          auto_uge_fallback: state.autoUgeFallback,
         }),
       });
       const data = await readJsonSafe(resp);
@@ -771,13 +819,19 @@
           task_id: `err_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
           _error: true,
           platform: err.platform || "universal",
-          source_url: err.url,
+          source_url: historySource(err.url),
           error: err.error,
           hint: err.hint,
         });
       }
 
       for (const media of addedItems) {
+        for (const previous of state.items) {
+          if (media.source_url && previous.source_url === media.source_url &&
+              previous.platform === media.platform && previous.media_kind === media.media_kind) {
+            window.OmniTransfer.retainClipCount(media, previous);
+          }
+        }
         media._serverArchive = true;
         media._playlistSelected = reselected.has(media.source_url);
         state.items.unshift(media);
@@ -788,10 +842,13 @@
 
       if (addedItems.length > 0) {
         toast(`成功解析 ${addedItems.length} 个任务`, "success");
-        urlInput.value = "";
-        btnClearInput.hidden = true;
-        if (state.autoDownload && state.preset !== "manual") {
+        if (!fromSubscription && urlInput.value.trim() === text) {
+          urlInput.value = "";
+          btnClearInput.hidden = true;
+        }
+        if (!fromSubscription && state.autoDownload && state.preset !== "manual") {
           for (const media of addedItems) {
+            if (presetFor(media) === 'manual') continue;
             const target = pickDefaultDownload(media);
             if (target) {
               enqueueDownload(media, target.url, target.name, {
@@ -810,7 +867,7 @@
         task_id: `err_${Date.now()}`,
         _error: true,
         platform: "universal",
-        source_url: text.slice(0, 200),
+        source_url: historySource(text.split(/\s+/)[0]).slice(0, 200),
         error: err.message,
         hint: "请检查链接格式或点击下方「UGE 深度嗅探」尝试捕获网页媒体流。",
       });
@@ -931,7 +988,15 @@
   }
 
   function filteredItems() {
+    const terms = $("queue-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return state.items.filter((item) => {
+      if (terms.length) {
+        let host = "";
+        try { host = new URL(item.source_url).hostname; } catch (_) {}
+        const fields = [item.title, item.author, item.author_handle, item.platform, item.platform_label, host]
+          .filter(Boolean).join(" ").toLowerCase();
+        if (!terms.every(term => fields.includes(term))) return false;
+      }
       if (item._skeleton || item._error) return state.filter === "all";
       if (state.filter === "video") return item.media_kind === "video";
       if (state.filter === "gallery") return item.media_kind === "gallery";
@@ -983,6 +1048,9 @@
 
     const list = filteredItems();
     queueEmpty.style.display = list.length === 0 ? "block" : "none";
+    const searching = Boolean($("queue-search").value.trim());
+    queueEmpty.querySelector(".empty-title").textContent = searching ? "未找到匹配的任务" : "等待链接输入";
+    queueEmpty.querySelector(".empty-desc").hidden = searching;
 
     for (const item of list) {
       if (item._skeleton) {
@@ -1065,6 +1133,13 @@
 
       const primaryVideoVar = choices[activeIdx]?.isVideo ? choices[activeIdx] : null;
       const primaryToken = primaryVideoVar ? extractTokenFromUrl(primaryVideoVar.url) : null;
+      const activeChoiceToken = activeIdx >= 0 ? extractTokenFromUrl(choices[activeIdx].url) : null;
+
+      if (activeChoiceToken || (item.media_kind === "gallery" && galleryLen > 0)) {
+        actionControls.push(
+          `<button type="button" class="variant-btn" data-action="save-nas" title="离线保存到 NAS 媒体库（自动生成 NFO、封面与字幕）">存到 NAS</button>`
+        );
+      }
 
       const moreMenuItems = [];
       if (primaryToken) {
@@ -1086,7 +1161,26 @@
         );
       }
 
-      (item.subtitles || []).forEach((sub) => {
+      const subTracks = item.subtitles || [];
+      if (subTracks.length >= 2 && subTracks[0].token && subTracks[1].token) {
+        const biUrl = `/api/v1/subtitle?token=${encodeURIComponent(subTracks[0].token)}&secondary_token=${encodeURIComponent(subTracks[1].token)}&format=srt`;
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(biUrl)}" data-dl-ext=".bilingual.srt" data-dl-q="bilingual" data-dl-video="false">合并双语字幕 · ${escapeHtml(subTracks[0].lang)}+${escapeHtml(subTracks[1].lang)} (.SRT)</button>`
+        );
+      }
+      if (subTracks.length >= 1 && subTracks[0].token) {
+        const mdUrl = `/api/v1/subtitle?token=${encodeURIComponent(subTracks[0].token)}&format=md`;
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(mdUrl)}" data-dl-ext=".transcript.md" data-dl-q="transcript" data-dl-video="false">导出带时间戳逐字稿 (.MD)</button>`
+        );
+      }
+      if (item.danmaku_url) {
+        moreMenuItems.push(
+          `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(item.danmaku_url)}" data-dl-ext=".danmaku.ass" data-dl-q="danmaku" data-dl-video="false">下载 B 站原生弹幕 (.ASS)</button>`
+        );
+      }
+
+      subTracks.forEach((sub) => {
         moreMenuItems.push(
           `<button type="button" class="variant-btn is-menu-item" data-dl-url="${escapeHtml(sub.download_url)}" data-dl-ext=".${escapeHtml(sub.lang)}.srt" data-dl-q="${escapeHtml(sub.lang)}" data-dl-video="false">下载字幕 · ${escapeHtml(sub.label)}</button>`
         );
@@ -1157,8 +1251,10 @@
                 </select>
               </label>
               ${subOpts ? `<label class="studio-field"><select class="studio-sub"><option value="">不内封字幕</option>${subOpts}</select></label>` : ""}
+              ${(item.subtitles || []).filter((s) => s.token).length >= 2 ? `<label class="studio-field"><select class="studio-sub-secondary"><option value="">双语副字幕（可选）</option>${subOpts}</select></label>` : ""}
               ${sbHtml}
               <button type="button" class="primary-btn studio-run-btn" data-action="run-studio">开始处理并下载</button>
+              <button type="button" class="secondary-btn studio-run-btn" data-action="run-studio-nas">交由 NAS 离线处理</button>
             </div>
           </div>`;
       }
@@ -1291,6 +1387,43 @@
         });
       }
 
+      const saveNasBtn = card.querySelector('[data-action="save-nas"]');
+      if (saveNasBtn) {
+        saveNasBtn.addEventListener("click", async () => {
+          saveNasBtn.disabled = true;
+          try {
+            const isGalleryOnly = item.media_kind === "gallery" && !activeChoiceToken;
+            const nasMode = isGalleryOnly
+              ? "gallery"
+              : (state.forceH264 && choices[activeIdx]?.isVideo ? "h264_mp4" : "direct");
+            const resp = await apiFetch("/api/v1/nas/save", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                token: activeChoiceToken || null,
+                task_id: item.task_id,
+                url: activeChoiceToken ? null : item.source_url,
+                mode: nasMode,
+                naming_template: state.namingTemplate.includes("/")
+                  ? state.namingTemplate
+                  : `{platform}/{author}/${state.namingTemplate}`,
+                include_nfo: true,
+                include_cover: true,
+                include_subtitles: true,
+                include_danmaku: true,
+              }),
+            });
+            const data = await readJsonSafe(resp);
+            if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+            toast(`已加入 NAS 离线归档队列：${item.title}`, "success");
+          } catch (err) {
+            toast(`NAS 入队失败：${err.message}`, "error");
+          } finally {
+            saveNasBtn.disabled = false;
+          }
+        });
+      }
+
       const toggleStudioBtn = card.querySelector('[data-action="toggle-studio"]');
       if (toggleStudioBtn) {
         toggleStudioBtn.addEventListener("click", () => {
@@ -1312,57 +1445,105 @@
 
       const studioMode = card.querySelector(".studio-mode");
       const studioSub = card.querySelector(".studio-sub");
+      const studioSubSec = card.querySelector(".studio-sub-secondary");
       studioMode?.addEventListener("change", () => {
         if (!studioSub) return;
-        studioSub.disabled = !MODE_EXT_MAP[studioMode.value]?.endsWith(".mp4");
-        if (studioSub.disabled) studioSub.value = "";
+        const disabled = !MODE_EXT_MAP[studioMode.value]?.endsWith(".mp4");
+        studioSub.disabled = disabled;
+        if (disabled) studioSub.value = "";
+        if (studioSubSec) {
+          studioSubSec.disabled = disabled;
+          if (disabled) studioSubSec.value = "";
+        }
       });
-      const runStudioBtn = card.querySelector('[data-action="run-studio"]');
-      if (runStudioBtn && primaryToken) {
-        runStudioBtn.addEventListener("click", () => {
-          const stVal = (card.querySelector(".studio-start")?.value || "").trim();
-          const edVal = (card.querySelector(".studio-end")?.value || "").trim();
-          const modeVal = card.querySelector(".studio-mode")?.value || "h264_mp4";
-          const subTok = MODE_EXT_MAP[modeVal]?.endsWith(".mp4") ? studioSub?.value : null;
-          const rmSb = Boolean(card.querySelector(".studio-sb")?.checked);
+      const collectStudioPayload = () => {
+        const stVal = (card.querySelector(".studio-start")?.value || "").trim();
+        const edVal = (card.querySelector(".studio-end")?.value || "").trim();
+        const modeVal = card.querySelector(".studio-mode")?.value || "h264_mp4";
+        const subTok = MODE_EXT_MAP[modeVal]?.endsWith(".mp4") ? studioSub?.value : null;
+        const subSecTok = MODE_EXT_MAP[modeVal]?.endsWith(".mp4") && subTok ? studioSubSec?.value : null;
+        const rmSb = Boolean(card.querySelector(".studio-sb")?.checked);
 
-          const parseTimeSec = (t) => {
-            if (!t) return null;
-            if (!/^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$/.test(t)) return NaN;
-            return t.split(":").reduce((acc, part) => acc * 60 + Number(part), 0);
-          };
-          const stSec = parseTimeSec(stVal);
-          const edSec = parseTimeSec(edVal);
-          if (Number.isNaN(stSec) || Number.isNaN(edSec)) {
-            toast("时间格式无效，请使用 MM:SS 或 HH:MM:SS（如 00:10 ~ 00:35）", "error");
-            return;
-          }
-          if (stSec !== null && edSec !== null && edSec <= stSec) {
-            toast("截取结束时间必须大于开始时间", "error");
-            return;
-          }
+        const parseTimeSec = (t) => {
+          if (!t) return null;
+          if (!/^\d+(?::\d{1,2}){0,2}(?:\.\d{1,3})?$/.test(t)) return NaN;
+          return t.split(":").reduce((acc, part) => acc * 60 + Number(part), 0);
+        };
+        const stSec = parseTimeSec(stVal);
+        const edSec = parseTimeSec(edVal);
+        if (Number.isNaN(stSec) || Number.isNaN(edSec)) {
+          toast("时间格式无效，请使用 MM:SS 或 HH:MM:SS（如 00:10 ~ 00:35）", "error");
+          return null;
+        }
+        if (stSec !== null && edSec !== null && edSec <= stSec) {
+          toast("截取结束时间必须大于开始时间", "error");
+          return null;
+        }
 
-          item._clipStart = stVal;
-          item._clipEnd = edVal;
+        item._clipStart = stVal;
+        item._clipEnd = edVal;
 
-          const ext = MODE_EXT_MAP[modeVal] || ".mp4";
-          const clipLabel = stVal || edVal ? `${stVal || "0"}_${edVal || "end"}` : modeVal.toUpperCase();
-          const fname = formatFilename(item, ext, clipLabel);
-          const jobPayload = {
+        const ext = MODE_EXT_MAP[modeVal] || ".mp4";
+        const clipLabel = stVal || edVal ? `${stVal || "0"}_${edVal || "end"}` : modeVal.toUpperCase();
+        const fname = formatFilename(item, ext, clipLabel);
+        return {
+          modeVal,
+          fname,
+          jobPayload: {
             token: primaryToken,
             mode: modeVal,
             filename: fname,
             start_time: stVal || null,
             end_time: edVal || null,
             subtitle_token: subTok || null,
+            secondary_subtitle_token: subSecTok && subSecTok !== subTok ? subSecTok : null,
             remove_sponsor: rmSb,
             sponsor_segments: rmSb ? item.sponsor_segments || [] : [],
             use_aria2: true,
-          };
-          enqueueDownload(item, primaryVideoVar.url, fname, {
-            isVideo: !["mp3", "m4a", "flac", "wav", "opus", "gif"].includes(modeVal),
-            jobPayload,
+          },
+        };
+      };
+      const runStudioBtn = card.querySelector('[data-action="run-studio"]');
+      if (runStudioBtn && primaryToken) {
+        runStudioBtn.addEventListener("click", () => {
+          const built = collectStudioPayload();
+          if (!built) return;
+          enqueueDownload(item, primaryVideoVar.url, built.fname, {
+            isVideo: !["mp3", "m4a", "flac", "wav", "opus", "gif"].includes(built.modeVal),
+            jobPayload: built.jobPayload,
           });
+        });
+      }
+      const runStudioNasBtn = card.querySelector('[data-action="run-studio-nas"]');
+      if (runStudioNasBtn && primaryToken) {
+        runStudioNasBtn.addEventListener("click", async () => {
+          const built = collectStudioPayload();
+          if (!built) return;
+          runStudioNasBtn.disabled = true;
+          try {
+            const r = await apiFetch("/api/v1/nas/save", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ...built.jobPayload,
+                task_id: item.task_id,
+                naming_template: state.namingTemplate.includes("/")
+                  ? state.namingTemplate
+                  : `{platform}/{author}/${state.namingTemplate}`,
+                include_nfo: true,
+                include_cover: true,
+                include_subtitles: true,
+                include_danmaku: true,
+              }),
+            });
+            const d = await readJsonSafe(r);
+            if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+            toast(`已交由 NAS 离线转码归档：${item.title}`, "success");
+          } catch (err) {
+            toast(`NAS 入队失败：${err.message}`, "error");
+          } finally {
+            runStudioNasBtn.disabled = false;
+          }
         });
       }
 
@@ -1395,7 +1576,8 @@
       const resp = await fetch("/api/v1/health");
       const data = await resp.json();
       state.lastHealth = data;
-      engineStatus.textContent = data.auth_required ? "服务已连接 · 密钥保护" : "服务已连接";
+      const hwBit = data.hwaccel_available && data.hwaccel_encoder ? ` · 硬件加速 ${data.hwaccel_encoder}` : "";
+      engineStatus.textContent = (data.auth_required ? "服务已连接 · 密钥保护" : "服务已连接") + hwBit;
     } catch (_) {
       engineStatus.textContent = "解析引擎离线";
     }
@@ -1544,11 +1726,11 @@
           diag.proxy_configured ? { text: "出站代理已配置", cls: "diag-ok" } : null,
           diag.fake_ip_allowed && diag.dns !== "fake_ip" ? { text: "Fake-IP 已允许", cls: "diag-ok" } : null,
           diag.ffmpeg_available
-            ? { text: "FFmpeg 可用", cls: "diag-ok" }
+            ? { text: diag.hwaccel_available ? `FFmpeg + ${diag.hwaccel_encoder}` : "FFmpeg 可用", cls: "diag-ok" }
             : { text: "缺少 FFmpeg，无法转码", cls: "diag-warn" },
           { text: diag.ffprobe_available ? "FFprobe 可用" : "使用 FFmpeg 检查成片", cls: "" },
           { text: diag.aria2_available ? "aria2 可用" : "未安装 aria2", cls: "" },
-          { text: diag.chromium_available ? "Chromium 已安装" : "缺少 Chromium，可使用浏览器扩展", cls: "" },
+          { text: diag.chromium_available ? "深度嗅探浏览器可用" : "深度嗅探浏览器不可用，可安装 Chrome 或 Edge，也可使用扩展", cls: diag.chromium_available ? "diag-ok" : "diag-warn" },
           diag.js_runtime_available
             ? (diag.js_solver_available === false
                 ? { text: "脚本运行环境可用（缺少 yt-dlp-ejs 求解器）", cls: "diag-warn" }
@@ -1573,8 +1755,21 @@
   }
 
   function openPrefsModal() {
+    const fields = $("site-preset-fields");
+    fields.replaceChildren();
+    for (const [site, title] of Object.entries(sites)) {
+      const row = document.createElement('label');
+      const select = document.createElement('select');
+      select.dataset.sitePreset = site;
+      select.add(new Option('跟随全局', ''));
+      for (const [value, label] of Object.entries(presetLabels)) select.add(new Option(label, value));
+      select.value = state.sitePresets[site] ?? '';
+      row.append(title, select);
+      fields.append(row);
+    }
     $("input-naming-tpl").value = state.namingTemplate;
     $("input-api-key").value = state.apiKey;
+    if ($("chk-auto-uge")) $("chk-auto-uge").checked = Boolean(state.autoUgeFallback);
     updateNamingPreview();
     document.querySelectorAll("#concurrency-group .seg-btn").forEach((b) => {
       b.classList.toggle("active", Number(b.dataset.conc) === state.maxConcurrency);
@@ -1622,6 +1817,7 @@
         kuaishou: "快手 (kuaishou.com)",
         weibo: "微博 (weibo.com / m.weibo.cn)",
         youtube: "YouTube (youtube.com)",
+        weixin: "微信 / 公众号 (mp.weixin.qq.com)",
       };
 
       const slotsHtml = Object.entries(labels)
@@ -1742,6 +1938,20 @@
     });
 
     $("btn-playlist").addEventListener("click", openPlaylistInspector);
+    $("queue-search").addEventListener("input", renderQueue);
+    $("btn-subscriptions").addEventListener("click", () => {
+      if (!window.OmniSubscriptions) return toast("订阅面板未加载，请刷新页面", "error");
+      const modal = $("modal-subscriptions");
+      modal.hidden = false;
+      window.OmniSubscriptions.mount({
+        root: $("subscriptions-root"), apiFetch, toast,
+        onExtract: async urls => {
+          modal.hidden = true;
+          await runExtract(urls.join("\n"), new Set(urls), {fromSubscription: true});
+        },
+      });
+      modal.querySelector("input")?.focus();
+    });
     $("btn-uge").addEventListener("click", () => runUgeSniff(urlInput.value));
 
     $("btn-sample").addEventListener("click", () => {
@@ -1828,6 +2038,7 @@
     $("btn-open-clients").addEventListener("click", openClientsModal);
     $("btn-open-prefs").addEventListener("click", openPrefsModal);
     $("btn-open-cookies").addEventListener("click", openCookiesModal);
+    $("btn-open-nas")?.addEventListener("click", openNasModal);
 
     // Preferences & Engine Hot-Update interactions
     $("input-naming-tpl").addEventListener("input", updateNamingPreview);
@@ -1896,8 +2107,17 @@
     });
 
     $("btn-save-prefs").addEventListener("click", () => {
+      for (const select of $("site-preset-fields").querySelectorAll('select')) {
+        const site = select.dataset.sitePreset;
+        if (Object.hasOwn(sites, site) && Object.hasOwn(presetLabels, select.value)) {
+          state.sitePresets[site] = select.value;
+        } else {
+          delete state.sitePresets[site];
+        }
+      }
       state.namingTemplate = ($("input-naming-tpl").value || "{author}_{title}").trim();
       state.apiKey = ($("input-api-key").value || "").trim();
+      if ($("chk-auto-uge")) state.autoUgeFallback = Boolean($("chk-auto-uge").checked);
       renderQueue();
       const activeConc = document.querySelector("#concurrency-group .seg-btn.active");
       if (activeConc) state.maxConcurrency = Number(activeConc.dataset.conc);
@@ -1906,7 +2126,7 @@
       savePrefs();
       $("modal-prefs").hidden = true;
       pumpWaitQueue();
-      refreshHealth();
+      refreshHealth().finally(() => connectEventStream());
       toast("偏好设置与访问密钥已生效", "success");
     });
 
@@ -1940,15 +2160,25 @@
       }
     });
 
+    function closeModalById(id) {
+      const target = $(id);
+      if (!target) return;
+      target.hidden = true;
+      if (id === "modal-nas" && nasController) {
+        nasController.destroy?.();
+        nasController = null;
+      }
+    }
+
     document.querySelectorAll("[data-close]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        $(btn.dataset.close).hidden = true;
+        closeModalById(btn.dataset.close);
       });
     });
 
     document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
       backdrop.addEventListener("click", (e) => {
-        if (e.target === backdrop) backdrop.hidden = true;
+        if (e.target === backdrop) closeModalById(backdrop.id);
       });
     });
 
@@ -2053,6 +2283,127 @@
     }
   }
 
+  let nasController = null;
+  let sseController = null;
+  let sseReconnectTimer = null;
+  let sseBackoffMs = 2000;
+
+  function openNasModal() {
+    const modal = $("modal-nas");
+    const root = $("nas-root");
+    if (!modal || !root || !window.OmniNas) return;
+    if (nasController) {
+      nasController.destroy?.();
+      nasController = null;
+    }
+    modal.hidden = false;
+    nasController = window.OmniNas.mount({
+      root,
+      apiFetch,
+      nativeHandoff,
+      getApiKey: () => state.apiKey,
+      getNamingTemplate: () =>
+        state.namingTemplate.includes("/")
+          ? state.namingTemplate
+          : `{platform}/{author}/${state.namingTemplate}`,
+      toast,
+    });
+  }
+
+  async function handleSseMessage(eventType, rawData) {
+    try {
+      const data = JSON.parse(rawData || "{}");
+      if (eventType === "ready") {
+        sseBackoffMs = 2000;
+      } else if (eventType === "queue_push") {
+        const item = data.item;
+        if (!item || !item.task_id) return;
+        if (!state.items.some((x) => x.task_id === item.task_id)) {
+          item._serverArchive = true;
+          state.items.unshift(item);
+          await saveQueue(item);
+          renderQueue();
+          toast(`收到推送任务：${item.title || item.task_id}`, "success");
+        }
+      } else if (eventType === "nas_update") {
+        nasController?.onNasEvent?.(data);
+        if (data.status === "completed") {
+          toast(`NAS 归档完成：${data.title}`, "success");
+        }
+      } else if (eventType === "nas_deleted") {
+        nasController?.onNasDeleted?.(data.id);
+      } else if (eventType === "subscription_update") {
+        if (data.added > 0) {
+          toast(`订阅发现 ${data.added} 个新作品${data.auto_nas ? "（已自动加入 NAS 离线队列）" : ""}`, "info");
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function connectEventStream() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (sseController) {
+      sseController.abort();
+      sseController = null;
+    }
+    if (state.lastHealth?.auth_required && !state.apiKey) return;
+    const controller = new AbortController();
+    sseController = controller;
+    let shouldRetry = true;
+    try {
+      const hdrs = { Accept: "text/event-stream" };
+      if (state.apiKey) hdrs["X-OmniDown-Key"] = state.apiKey;
+      const resp = await fetch("/api/v1/events", {
+        headers: hdrs,
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        shouldRetry = false;
+        return;
+      }
+      if (!resp.ok || !resp.body) return;
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let splitIdx;
+        while ((splitIdx = buffer.indexOf("\n\n")) !== -1) {
+          const frame = buffer.slice(0, splitIdx);
+          buffer = buffer.slice(splitIdx + 2);
+          let evName = "message";
+          const dataLines = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) evName = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length) {
+            await handleSseMessage(evName, dataLines.join("\n"));
+          }
+        }
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") shouldRetry = false;
+    } finally {
+      if (sseController === controller) {
+        sseController = null;
+        if (shouldRetry && !controller.signal.aborted) {
+          const delay = sseBackoffMs;
+          sseBackoffMs = Math.min(30000, Math.round(sseBackoffMs * 1.8));
+          sseReconnectTimer = setTimeout(() => {
+            if (!sseController) connectEventStream();
+          }, delay);
+        }
+      }
+    }
+  }
+
   function registerSW() {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -2065,7 +2416,7 @@
   applyPresetUI();
   renderQueue();
   wireEvents();
-  refreshHealth();
+  refreshHealth().finally(() => connectEventStream());
   handleShareTargetParams();
   registerSW();
 })();

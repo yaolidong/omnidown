@@ -46,6 +46,7 @@ class WebLoginActivity : Activity() {
         const val EXTRA_DESKTOP_MODE = "desktop_mode"
         const val RESULT_COOKIE = "cookie"
         const val RESULT_COUNT = "count"
+        const val RESULT_PENDING_SAVED = "pending_saved"
 
         private const val MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 15; 25019PNF3C) AppleWebKit/537.36 " +
@@ -332,17 +333,16 @@ class WebLoginActivity : Activity() {
         val appCtx = applicationContext
         val pid = platformId
         Thread {
-            if (pid.isNotBlank()) {
+            val pendingSaved = pid.isNotBlank() && runCatching {
                 // Persist immediately into SecureVault off the main thread so HyperOS/MIUI
                 // killing MainActivity cannot drop the login without blocking UI rendering.
-                runCatching {
-                    SecureVault(appCtx).savePendingLogin(pid, merged, count)
-                }
-            }
+                SecureVault(appCtx).savePendingLogin(pid, merged, count)
+            }.isSuccess
             runOnUiThread {
                 val out = Intent().apply {
                     putExtra(RESULT_COOKIE, merged)
                     putExtra(RESULT_COUNT, count)
+                    putExtra(RESULT_PENDING_SAVED, pendingSaved)
                 }
                 setResult(RESULT_OK, out)
                 finish()
@@ -372,6 +372,14 @@ class WebLoginActivity : Activity() {
             Toast.makeText(
                 this,
                 "尚未读取到该站点的登录凭证，请先登录成功后再点击「完成并提取」",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        if (!CookieMerger.isCompleteLogin(platformId, merged)) {
+            Toast.makeText(
+                this,
+                "登录还没完成。请等 X 主页加载后再点「完成并提取」，已保存的账号不会被覆盖。",
                 Toast.LENGTH_LONG
             ).show()
             return

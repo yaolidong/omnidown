@@ -107,6 +107,7 @@ def build_media_from_vxtwitter(
                 content_type="video/mp4",
                 meta_title=title,
                 meta_author=user_name,
+                meta_description=(text or "")[:2000] or None,
                 cover_target_url=thumb if thumb.startswith("http") else None,
                 duration_seconds=clip_duration,
                 platform="twitter_x",

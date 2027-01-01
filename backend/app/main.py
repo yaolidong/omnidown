@@ -26,12 +26,18 @@ ensure_runtime_path()
 prepend_hot_plugin_path()
 
 from app.diagnostics import diagnostics
+from app.events import router as events_router
+from app.hwaccel import detect_best_h264_encoder
+from app.nas_library import get_download_dir, router as nas_router
+from app.notifications import router as notifications_router
 from app.browser_cookies import detect_local_browsers, import_cookies_from_local_browser
 from app.cookies import delete_cookie, list_cookie_status, set_cookie
 from app.extract_errors import redact_error
 from app.extractors import dispatch_extract
 from app.extractors.playlist import inspect_playlist
-from app.extractors.uge_sniffer import import_uge_streams, sniff_webpage_media
+from app.extractors.uge_sniffer import NoStreamsFound, import_uge_streams, sniff_webpage_media
+from app.uge_browser import BrowserUnavailable
+from app.subscriptions import router as subscriptions_router
 from app.models import (
     ArchiveMarkRequest,
     BatchExtractResponse,
@@ -100,6 +106,10 @@ app.add_middleware(
 app.add_middleware(OmniDownSecurityMiddleware)
 
 app.include_router(proxy_router)
+app.include_router(subscriptions_router)
+app.include_router(events_router)
+app.include_router(notifications_router)
+app.include_router(nas_router)
 
 
 @app.get("/api/v1/health")
@@ -108,6 +118,7 @@ async def health() -> dict[str, Any]:
     ext_ready = (_BROWSER_EXT_DIR / "manifest.json").exists()
     ffmpeg_bin = resolve_ffmpeg()
     aria2_bin = resolve_aria2c()
+    hw_info = await asyncio.to_thread(detect_best_h264_encoder, ffmpeg_bin)
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -116,6 +127,8 @@ async def health() -> dict[str, Any]:
         "ffmpeg_available": bool(ffmpeg_bin),
         "ffmpeg_bundled": bool(ffmpeg_bin and "imageio_ffmpeg" in ffmpeg_bin),
         "aria2_available": bool(aria2_bin),
+        "hwaccel_encoder": hw_info.get("encoder", "libx264"),
+        "hwaccel_available": bool(hw_info.get("hardware", False)),
         "yt_dlp_version": current_ytdlp_version(),
         "yt_dlp_hot_patched": is_hot_patched(),
         "archive_count": count_archived(),
@@ -123,12 +136,13 @@ async def health() -> dict[str, Any]:
         "supported_platforms": [
             {"id": "twitter_x", "label": "X / Twitter", "features": ["HD MP4", "多视频推文", "真 GIF 转换", "Multi-Photo", "ID3 MP3/FLAC"]},
             {"id": "douyin", "label": "抖音", "features": ["无水印 MP4", "博主主页/合集", "图文原图", "LivePhoto", "原声 BGM"]},
-            {"id": "xiaohongshu", "label": "小红书", "features": ["无水印 MP4", "博主主页", "多图 ZIP", "LivePhoto", "xsec_token"]},
+            {"id": "xiaohongshu", "label": "小红书", "features": ["4K/1080p 原画 MP4", "原生 SRT 字幕", "博主主页", "多图 ZIP", "LivePhoto"]},
             {"id": "kuaishou", "label": "快手", "features": ["无水印 MP4", "多码率原画", "图集 ZIP", "博主主页"]},
             {"id": "weibo", "label": "微博", "features": ["1080P/4K 视频", "九宫格原图", "LivePhoto", "博主主页追更"]},
-            {"id": "bilibili", "label": "哔哩哔哩", "features": ["1080P/4K DASH", "分 P 选集", "SponsorBlock", "多编码保留"]},
-            {"id": "youtube", "label": "YouTube", "features": ["4K/8K 多编码", "内封多语字幕", "章节/跳过广告", "音频提取"]},
-            {"id": "universal", "label": "通用站点 (1000+)", "features": ["长尾公开站点", "片段裁剪", "内封字幕", "Aria2加速/UGE"]},
+            {"id": "bilibili", "label": "哔哩哔哩", "features": ["1080P/4K DASH", "原生弹幕 ASS", "分 P 选集", "SponsorBlock", "多编码保留"]},
+            {"id": "youtube", "label": "YouTube", "features": ["4K/8K 多编码", "双语字幕/逐字稿", "章节/跳过广告", "音频提取"]},
+            {"id": "weixin", "label": "微信 / 公众号", "features": ["公众号原生多清晰度视频", "内嵌腾讯视频", "MP3 语音", "高清图文 ZIP"]},
+            {"id": "universal", "label": "通用站点 (1000+)", "features": ["长尾公开站点", "自动 UGE 嗅探", "片段裁剪", "Aria2/硬件加速"]},
         ],
         "android_apk_ready": apk_ready,
         "browser_extension_ready": ext_ready,
@@ -156,13 +170,18 @@ async def check_runtime() -> dict:
 @app.get("/api/v1/system/engine")
 async def system_engine_status(request: Request) -> dict[str, Any]:
     show_full = is_auth_required() or is_loopback_request(request)
+    ffmpeg_bin = resolve_ffmpeg()
+    hw_info = await asyncio.to_thread(detect_best_h264_encoder, ffmpeg_bin)
     return {
         "version": APP_VERSION,
         "yt_dlp_version": current_ytdlp_version(),
         "yt_dlp_hot_patched": is_hot_patched(),
-        "ffmpeg_path": _redact_path(resolve_ffmpeg(), show_full),
+        "ffmpeg_path": _redact_path(ffmpeg_bin, show_full),
         "ffprobe_path": _redact_path(resolve_ffprobe(), show_full),
         "aria2c_path": _redact_path(resolve_aria2c(), show_full),
+        "hwaccel_encoder": hw_info.get("encoder", "libx264"),
+        "hwaccel_available": bool(hw_info.get("hardware", False)),
+        "nas_download_dir": _redact_path(get_download_dir(), show_full),
         "data_dir": _redact_path(get_data_dir(), show_full),
         "hot_plugins_dir": _redact_path(get_hot_plugins_dir(), show_full),
         "archive_count": count_archived(),
@@ -237,6 +256,8 @@ def _platform_hint(platform: PlatformType, error_msg: str, resolved_url: str = "
         return "公开视频可直接解析；1080P+/大会员画质或遇 412 风控时，请导入/登录 B 站账号。"
     if platform == "youtube":
         return "请确认服务端已安装 Deno 或 Node 22+；若遇登录/机器人验证，请导入 YouTube 登录态。"
+    if platform == "weixin":
+        return "支持微信公众号文章（mp.weixin.qq.com）原生视频、音频与高清图文；微信视频号受加密保护，无法匿名直下。"
     return "确认链接可公开播放，或安装 OmniDown 浏览器扩展一键带 Cookie 解析 / 点击卡片「UGE 引导嗅探」兜底。"
 
 
@@ -278,7 +299,12 @@ async def extract_links(req: ExtractRequest) -> BatchExtractResponse:
                 scoped = None
                 if req.cookies and platform in req.cookies and (platform != "universal" or len(urls) == 1):
                     scoped = {platform: req.cookies[platform]}
-                media = await dispatch_extract(url, platform, cookies=scoped)
+                media = await dispatch_extract(
+                    url,
+                    platform,
+                    cookies=scoped,
+                    auto_uge_fallback=req.auto_uge_fallback,
+                )
                 if req.check_sponsorblock and media.media_kind == "video":
                     segs = await fetch_sponsor_segments(media.resolved_url or url)
                     if segs:
@@ -314,9 +340,9 @@ async def inspect_playlist_route(req: PlaylistInspectRequest) -> PlaylistInspect
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_error(str(exc))) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=502, detail=f"播放列表/博主主页解析失败：{redact_error(str(exc))}"
-        ) from exc
+        if isinstance(exc, BrowserUnavailable):
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        raise HTTPException(status_code=502, detail="播放列表或博主主页解析失败，请检查主页是否公开，或稍后重试。") from None
 
 
 @app.post("/api/v1/uge/sniff", response_model=ExtractedMedia)
@@ -329,8 +355,12 @@ async def uge_sniff_route(req: UgeSniffRequest) -> ExtractedMedia:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=redact_error(str(exc))) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=redact_error(str(exc))) from exc
+    except BrowserUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except NoStreamsFound as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    except Exception:
+        raise HTTPException(status_code=502, detail="深度嗅探失败，请检查浏览器能否正常启动及页面是否可访问后重试。") from None
 
 
 @app.post("/api/v1/uge/import", response_model=ExtractedMedia)
@@ -392,7 +422,7 @@ async def clients_info() -> dict[str, Any]:
             "download_url": "/api/v1/clients/browser-extension.zip" if ext_exists else None,
             "features": [
                 "一键发送当前网页至 OmniDown",
-                "自动携带浏览器登录 Cookie 解风控",
+                "仅在本次勾选授权后使用当前网页登录信息",
                 "内置 UGE 页面媒体流直接嗅探",
                 "支持 Chrome / Edge / Brave / Arc",
             ],

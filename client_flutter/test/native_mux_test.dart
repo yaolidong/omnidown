@@ -28,6 +28,14 @@ void main() {
         final dashVariants =
             media.variants.where((v) => v.dashAudioUrl != null).toList();
         expect(dashVariants.length, greaterThanOrEqualTo(2));
+        media.activeDownloadUrl = dashVariants.first.downloadUrl;
+        final key = media.confirmDelivery();
+        expect(key, isNotNull);
+        expect(key, isNot(contains('audio_high')));
+        media.archivedOutputs.add(key!);
+        expect(media.shouldSkipOutput('best'), isTrue);
+        media.activeDownloadUrl = dashVariants[1].downloadUrl;
+        expect(media.confirmDelivery(), isNot(key));
         expect(dashVariants.any((v) => v.label.contains('1080p') && v.label.contains('H.264')), isTrue);
         expect(dashVariants.any((v) => v.label.contains('1080p') && v.label.contains('HEVC')), isTrue);
         expect(

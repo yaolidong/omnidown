@@ -9,7 +9,8 @@
     "cookies",
     "scripting",
     "storage",
-    "contextMenus"
+    "contextMenus",
+    "webRequest"
   ],
   "host_permissions": [
     "<all_urls>"

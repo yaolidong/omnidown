@@ -91,6 +91,13 @@ def parse_weibo_mobile_status(
     seen_urls: set[str] = set()
     duration_seconds: float | None = None
 
+    page_pic_early = page_info.get("page_pic")
+    raw_cover_early = str(
+        page_pic_early.get("url") if isinstance(page_pic_early, dict) else (page_pic_early or "")
+    ).strip()
+    cover_for_tokens = raw_cover_early if raw_cover_early.startswith("http") else None
+    wb_desc = (raw_text or fallback_title or "")[:2000] or None
+
     media_info = page_info.get("media_info") if isinstance(page_info.get("media_info"), dict) else {}
     if media_info:
         if isinstance(media_info.get("duration"), (int, float)):
@@ -139,6 +146,8 @@ def parse_weibo_mobile_status(
                 content_type="video/mp4",
                 meta_title=title,
                 meta_author=author,
+                meta_description=wb_desc,
+                cover_target_url=cover_for_tokens,
                 duration_seconds=duration_seconds,
                 platform="weibo",
                 source_page_url=source_url,
@@ -176,6 +185,8 @@ def parse_weibo_mobile_status(
                 content_type="video/mp4",
                 meta_title=title,
                 meta_author=author,
+                meta_description=wb_desc,
+                cover_target_url=cover_for_tokens,
                 duration_seconds=duration_seconds,
                 platform="weibo",
                 source_page_url=source_url,
@@ -312,6 +323,12 @@ async def _fetch_weibo_tv_component(fid: str, source_url: str, cookie_str: str |
     safe_base = sanitize_filename(f"{author}_{title[:40]}")
     cdn_headers = {"User-Agent": _DESKTOP_UA, "Referer": "https://weibo.com/"}
 
+    tv_desc = _clean_html_text(str(comp.get("text") or comp.get("title") or ""))[:2000] or None
+    tv_cover_raw = str(comp.get("cover_image") or "").strip()
+    if tv_cover_raw.startswith("//"):
+        tv_cover_raw = f"https:{tv_cover_raw}"
+    tv_cover = tv_cover_raw if tv_cover_raw.startswith("http") else None
+
     variants: list[MediaVariant] = []
     for q_label, raw_u in urls_map.items():
         u = str(raw_u or "").strip()
@@ -326,6 +343,8 @@ async def _fetch_weibo_tv_component(fid: str, source_url: str, cookie_str: str |
             content_type="video/mp4",
             meta_title=title,
             meta_author=author,
+            meta_description=tv_desc,
+            cover_target_url=tv_cover,
             duration_seconds=dur,
             platform="weibo",
             source_page_url=source_url,

@@ -113,19 +113,44 @@
     503: "服务暂时不可用，请稍后重试",
   };
 
+  function clipCount(item) {
+    const count = item.raw_metadata?.clip_count;
+    return Number.isSafeInteger(count) && count > 0 ? count : 0;
+  }
+
+  function retainClipCount(fresh, previous) {
+    const count = clipCount(previous);
+    if (count > clipCount(fresh)) fresh.raw_metadata = {...fresh.raw_metadata, clip_count: count};
+  }
+
+  function variantOffset(item) {
+    return item.media_kind === 'gallery' && item.zip_download_url && item.gallery?.length ? 1 : 0;
+  }
+
+  // The current picker can change after a file was handed to the browser.
+  function targetVariant(item, url) {
+    const index = item._dlOpts?.choiceIndex ?? item._selectedChoiceIdx;
+    const selected = item.variants?.[index - variantOffset(item)];
+    if (selected && selected.download_url === url) return selected;
+    return item.variants?.find(v => v.download_url === url);
+  }
+
   function remap(item, fresh) {
     const prev = item._dlTargetUrl;
-    const variant = (item.variants || []).find(v => v.download_url === prev);
+    const variant = targetVariant(item, prev);
+    let replacement;
     const link = ["zip_download_url", "audio_extract_url", "gif_convert_url"].find(k => item[k] === prev);
     let url = fresh[link];
     if (variant) {
       const matches = (fresh.variants || []).filter(v => v.format === variant.format &&
-        v.quality === variant.quality && Boolean(v.is_audio_only) === Boolean(variant.is_audio_only));
+        v.quality === variant.quality && Boolean(v.is_audio_only) === Boolean(variant.is_audio_only) &&
+        ["vcodec", "width", "height", "audio_id"].every(k => (v[k] ?? null) === (variant[k] ?? null)));
       const candidates = matches.filter(v => variant.member_id ? v.member_id === variant.member_id :
         variant.id && v.id === variant.id);
       const exact = candidates.filter(v => v.id === variant.id);
       const selected = exact.length ? exact : candidates;
-      url = selected.length === 1 && selected[0].download_url;
+      replacement = selected.length === 1 ? selected[0] : null;
+      url = replacement?.download_url;
     }
     for (const sub of item.subtitles || []) {
       if (sub.download_url === prev) url = fresh.subtitles?.find(t => t.lang === sub.lang)?.download_url;
@@ -161,10 +186,12 @@
       job.token = token;
       item._dlJobSig = JSON.stringify(job);
     }
+    retainClipCount(fresh, item);
     Object.assign(item, fresh, {task_id: item.task_id, _dlTargetUrl: url, _jobId: null, _requestId: null});
-    if (variant) {
-      const next = item.variants.findIndex(v => v.download_url === url);
-      if (next >= 0) item._selectedChoiceIdx = next + (item.media_kind === "gallery" && item.zip_download_url ? 1 : 0);
+    if (replacement) {
+      const next = item.variants.indexOf(replacement) + variantOffset(item);
+      item._selectedChoiceIdx = next;
+      item._dlOpts.choiceIndex = next;
     }
     discard(item);
   }
@@ -393,5 +420,5 @@
     }
     return {run, discard};
   }
-  window.OmniTransfer = {engine};
+  window.OmniTransfer = {engine, clipCount, retainClipCount, targetVariant};
 })();

@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=3.6.1" />
+  <link rel="stylesheet" href="/styles.css?v=3.6.1-r4" />
 </head>
 <body>
   <!-- Full-window Drag & Drop Overlay -->
@@ -41,6 +41,16 @@
       </div>
 
       <nav class="topbar-actions" aria-label="工具操作">
+        <button id="btn-open-nas" type="button" class="tool-btn" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="7" rx="2" />
+            <rect x="2" y="13" width="20" height="7" rx="2" />
+            <line x1="6" y1="7.5" x2="6.01" y2="7.5" />
+            <line x1="6" y1="16.5" x2="6.01" y2="16.5" />
+          </svg>
+          <span>NAS 媒体库</span>
+        </button>
+
         <button id="btn-open-clients" type="button" class="tool-btn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="2" y="3" width="20" height="14" rx="2" />
@@ -121,8 +131,9 @@
                 <line x1="3" y1="12" x2="3.01" y2="12" />
                 <line x1="3" y1="18" x2="3.01" y2="18" />
               </svg>
-              <span>列表 / 主页追更</span>
+              <span>列表 / 主页</span>
             </button>
+            <button id="btn-subscriptions" type="button" class="ghost-btn" aria-haspopup="dialog">博主订阅</button>
             <button id="btn-uge" type="button" class="ghost-btn" title="无头浏览器渲染冷门视频页并嗅探 mp4/m3u8 媒体流">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="8" />
@@ -154,6 +165,7 @@
         <div class="queue-heading-row">
           <h2 class="queue-title">下载队列</h2>
           <span id="queue-count-badge" class="count-badge">0</span>
+          <input id="queue-search" type="search" aria-label="搜索队列" placeholder="搜索标题、作者或站点" autocomplete="off" spellcheck="false" />
         </div>
 
         <div class="queue-controls">
@@ -263,6 +275,12 @@
           <div id="naming-preview" class="client-meta naming-preview">预览：小木同学_跨年成长动画.mp4</div>
         </div>
 
+        <details id="site-presets" class="cookie-item">
+          <summary>按站点设置下载偏好</summary>
+          <p class="client-meta">单条任务的选择优先。选「手动」后，这个站点不会自动下载。</p>
+          <div id="site-preset-fields"></div>
+        </details>
+
         <div class="cookie-item">
           <div class="cookie-head">
             <strong>同时下载并发上限 & 大文件分流阈值</strong>
@@ -293,6 +311,18 @@
             <button id="btn-clear-archive" type="button" class="ghost-btn">清空去重账本</button>
             <button id="btn-cleanup-cache" type="button" class="ghost-btn">清理临时缓存</button>
           </div>
+        </div>
+
+        <div class="cookie-item">
+          <div class="cookie-head">
+            <strong>智能自动嗅探级联 (UGE Fallback)</strong>
+            <span class="cookie-status">通用站点常规解析失败时自动尝试深度嗅探</span>
+          </div>
+          <label class="switch-control" for="chk-auto-uge" style="margin-top:8px">
+            <input id="chk-auto-uge" type="checkbox" checked />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span class="switch-label">开启解析失败自动级联 UGE 深度嗅探</span>
+          </label>
         </div>
 
         <div class="cookie-item">
@@ -339,13 +369,36 @@
     </div>
   </div>
 
+  <div id="modal-subscriptions" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="博主订阅" hidden>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3>博主订阅</h3>
+        <button type="button" class="icon-btn modal-close" data-close="modal-subscriptions" aria-label="关闭窗口">✕</button>
+      </div>
+      <div id="subscriptions-root" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="modal-nas" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-nas-title" hidden>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-nas-title">NAS 离线归档与媒体库</h3>
+          <p class="modal-sub">服务端后台下载、Emby/Jellyfin NFO+封面+字幕自动归档、在线播放与完工推送</p>
+        </div>
+        <button type="button" class="icon-btn modal-close" data-close="modal-nas" aria-label="关闭窗口">✕</button>
+      </div>
+      <div id="nas-root" class="modal-body"></div>
+    </div>
+  </div>
+
   <!-- Cookie & Local Browser Import Modal -->
   <div id="modal-cookies" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-cookies-title" hidden>
     <div class="modal-panel">
       <div class="modal-header">
         <div>
           <h3 id="modal-cookies-title">Cookie 登录态管理与本机浏览器直读</h3>
-          <p class="modal-sub">支持桌面端一键从本机浏览器导入 Cookie、浏览器扩展自动同步或手动粘贴</p>
+          <p class="modal-sub">支持桌面端一键从本机浏览器导入 Cookie、浏览器扩展单次授权或手动粘贴</p>
         </div>
         <button type="button" class="icon-btn modal-close" data-close="modal-cookies" aria-label="关闭窗口">✕</button>
       </div>
@@ -356,7 +409,9 @@
   <!-- Toast Stack -->
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-  <script src="/transfer.js?v=3.6.1"></script>
-  <script src="/app.js?v=3.6.1"></script>
+  <script src="/transfer.js?v=3.6.1-r4"></script>
+  <script src="/subscriptions.js?v=3.6.1-r4"></script>
+  <script src="/nas.js?v=3.6.1-r4"></script>
+  <script src="/app.js?v=3.6.1-r4"></script>
 </body>
 </html>

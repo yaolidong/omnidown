@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 PlatformType = Literal[
     "douyin",
@@ -12,6 +12,7 @@ PlatformType = Literal[
     "twitter_x",
     "bilibili",
     "youtube",
+    "weixin",
     "universal",
 ]
 MediaKind = Literal["video", "gallery", "audio"]
@@ -40,6 +41,7 @@ class MediaVariant(BaseModel):
     filesize: int | None = None
     bitrate: int | None = None
     vcodec: str | None = None
+    audio_id: str | None = None
     is_audio_only: bool = False
     needs_audio_convert: bool = False
     is_gif_source: bool = False
@@ -95,6 +97,7 @@ class ExtractedMedia(BaseModel):
     audio_extract_url: str | None = None
     gif_convert_url: str | None = None
     zip_download_url: str | None = None
+    danmaku_url: str | None = None
     already_downloaded: bool = False
     archived_outputs: list[str] = Field(default_factory=list)
     extractor_engine: str
@@ -108,6 +111,7 @@ class ExtractRequest(BaseModel):
     cookies: dict[str, str] | None = None
     force_h264: bool = False
     check_sponsorblock: bool = True
+    auto_uge_fallback: bool = True
 
 
 class ExtractError(BaseModel):
@@ -174,6 +178,8 @@ class UgeImportRequest(BaseModel):
     user_agent: str | None = None
     cookie: str | None = None
     streams: list[str] = Field(..., min_length=1, max_length=40)
+    # Optional for older extensions. Only indices into the selected, uploaded URLs.
+    hls_indices: list[StrictInt] = Field(default_factory=list, max_length=40)
 
 
 class TranscodeJobCreateRequest(BaseModel):
@@ -184,6 +190,7 @@ class TranscodeJobCreateRequest(BaseModel):
     start_time: str | float | None = None
     end_time: str | float | None = None
     subtitle_token: str | None = None
+    secondary_subtitle_token: str | None = None
     remove_sponsor: bool = False
     sponsor_segments: list[SponsorSegment] = Field(default_factory=list)
     use_aria2: bool = True

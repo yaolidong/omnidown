@@ -14,6 +14,9 @@ services:
       - OMNIDOWN_CORS_ORIGINS=${OMNIDOWN_CORS_ORIGINS:-}
       - OMNIDOWN_ALLOWED_HOSTS=${OMNIDOWN_ALLOWED_HOSTS:-}
       - OMNIDOWN_GITHUB_REPO=${OMNIDOWN_GITHUB_REPO:-yaolidong/omnidown}
+      - OMNIDOWN_DOWNLOAD_DIR=${OMNIDOWN_DOWNLOAD_DIR:-/app/downloads}
+      - OMNIDOWN_HWACCEL=${OMNIDOWN_HWACCEL:-auto}
     volumes:
       - ./backend/data:/app/backend/data
+      - ./downloads:/app/downloads
       - ./dist:/app/dist:ro

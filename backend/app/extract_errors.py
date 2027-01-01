@@ -11,8 +11,11 @@ _HTTP_404_RE = re.compile(
     re.IGNORECASE,
 )
 
-_XHS_GONE = ("not found", "未解析到", "页面没有笔记", "笔记不存在", "链接已失效")
-_XHS_LOGIN = ("登录", "login", "验证")
+_XHS_GONE = ("note not found", "笔记不存在", "笔记已删除", "链接已失效")
+_XHS_LOGIN = ("登录", "login", "验证", "captcha", "http 401", "http 403")
+_XHS_EMPTY = ("页面没有笔记", "未解析到", "未找到笔记内容")
+XHS_PROFILE = "这是小红书用户主页"
+_XHS_UNKNOWN = "小红书页面中未找到笔记内容"
 _XHS_TOKEN = ("分享参数",)
 _DY_GONE = ("not found", "不存在", "已删除", "失效")
 _DY_SLIDER = ("滑块", "captcha", "触发了验证", "验证码")
@@ -93,6 +96,10 @@ def _already_classified(text: str) -> bool:
             "快手触发",
             "快手解析超时",
             "快手解析失败",
+            "微信视频号",
+            "该公众号文章仅内嵌了微信视频号",
+            "微信公众号触发了环境验证",
+            "微信公众号文章已被删除",
             "缺少脚本",
         )
     )
@@ -110,6 +117,9 @@ def _note_page_missing_token(resolved_url: str) -> bool:
 
 
 _SPECIFIC = (
+    XHS_PROFILE,
+    "小红书返回了错误页",
+    _XHS_UNKNOWN,
     "抖音作品",
     "抖音触发",
     "抖音需要",
@@ -120,6 +130,10 @@ _SPECIFIC = (
     "快手作品",
     "快手触发",
     "快手解析超时",
+    "微信视频号",
+    "该公众号文章仅内嵌了微信视频号",
+    "微信公众号触发了环境验证",
+    "微信公众号文章已被删除",
     "缺少脚本",
 )
 
@@ -173,6 +187,12 @@ def classify_extract_error(
             return text, "请稍后重试。"
         if text.startswith("快手解析失败"):
             return text, "请确认作品仍可打开后重试。"
+        if text.startswith(("微信视频号", "该公众号文章仅内嵌了微信视频号")):
+            return text, "微信视频号没有公开可匿名解析的网页视频流，当前支持公众号文章内嵌原生视频、腾讯视频、音频及高清图文。"
+        if text.startswith("微信公众号触发了环境验证"):
+            return text, "请在浏览器打开该公众号文章完成验证后导入微信 Cookie，或稍后重试。"
+        if text.startswith("微信公众号文章已被删除"):
+            return text, "请确认原公众号文章仍可正常打开。"
         if text.startswith("缺少脚本"):
             return text, "请在服务端安装 Deno，或 Node 22 及以上。"
     if platform == "douyin":
@@ -201,6 +221,10 @@ def classify_extract_error(
             "请确认链接仍可打开后重试。",
         )
     if platform == "xiaohongshu":
+        if text == "小红书返回了错误页":
+            return text, "请确认原笔记能打开，再从小红书 App 复制完整的分享链接。"
+        if text == XHS_PROFILE:
+            return text, "请打开要下载的具体笔记，点击分享后复制链接。"
         if _has_http_404(text) or _has_any(text, _XHS_GONE):
             return (
                 "小红书笔记不存在或链接已失效",
@@ -216,6 +240,8 @@ def classify_extract_error(
                 "小红书链接缺少完整分享参数",
                 "请重新复制带完整参数的分享链接后再试。",
             )
+        if _has_any(text, _XHS_EMPTY):
+            return _XHS_UNKNOWN, "请确认原笔记可打开，必要时登录小红书后重试。"
         if _has_any(text, _KS_TIMEOUT):
             return (
                 f"小红书解析超时：{text}" if text else "小红书解析超时",
@@ -241,6 +267,26 @@ def classify_extract_error(
         return (
             f"快手解析失败：{text}" if text else "快手解析失败",
             "请确认作品仍可打开后重试。",
+        )
+    if platform == "weixin":
+        if _has_any(text, ("视频号", "channels.weixin", "finder.video")):
+            return (
+                "微信视频号受微信端到端加密流保护，无法通过公开链接匿名下载",
+                "微信视频号没有公开可匿名解析的网页视频流，当前支持公众号文章内嵌原生视频、腾讯视频、音频及高清图文。",
+            )
+        if _has_any(text, ("环境异常", "验证", "captcha")):
+            return (
+                "微信公众号触发了环境验证，暂时无法解析",
+                "请在浏览器打开该公众号文章完成验证后导入微信 Cookie，或稍后重试。",
+            )
+        if _has_http_404(text) or _has_any(text, ("已删除", "违规", "无法查看")):
+            return (
+                "微信公众号文章已被删除或无法查看",
+                "请确认原公众号文章仍可正常打开。",
+            )
+        return (
+            f"微信公众号解析失败：{text}" if text else "微信公众号解析失败",
+            "支持 mp.weixin.qq.com 公众号文章原生视频、腾讯视频、音频与高清图文；微信视频号卡片暂不支持匿名直下。",
         )
     if _has_any(text, _RUNTIME):
         return (

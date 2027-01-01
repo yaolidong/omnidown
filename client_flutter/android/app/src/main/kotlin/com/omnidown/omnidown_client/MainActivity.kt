@@ -282,10 +282,11 @@ class MainActivity : FlutterActivity() {
                     }
                     "consumePendingWebLogin" -> {
                         vaultExecutor.execute {
-                            val pending = runCatching { vault.consumePendingLogin() }.getOrNull()
+                            val pending = runCatching { vault.consumePendingLogin() }
                             runOnUiThread {
                                 if (authChannel == null) return@runOnUiThread
-                                result.success(pending)
+                                pending.onSuccess { result.success(it) }
+                                    .onFailure { result.error("vault_failed", it.message, null) }
                             }
                         }
                     }
@@ -373,8 +374,10 @@ class MainActivity : FlutterActivity() {
                     val count = data.getIntExtra(WebLoginActivity.RESULT_COUNT, 0)
                     if (!cookie.isNullOrBlank()) {
                         // Delivered normally; clear the crash-recovery slot so it isn't replayed.
-                        vaultExecutor.execute {
-                            runCatching { SecureVault(applicationContext).clearPendingLogin() }
+                        if (data.getBooleanExtra(WebLoginActivity.RESULT_PENDING_SAVED, false)) {
+                            vaultExecutor.execute {
+                                runCatching { SecureVault(applicationContext).clearPendingLogin() }
+                            }
                         }
                         callback.success(mapOf("cookie" to cookie, "count" to count))
                         return

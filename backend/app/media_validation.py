@@ -149,39 +149,126 @@ async def run_with_progress(cmd: list[str], total_us: int, job) -> None:
             await terminate_process(proc)
 
 
-async def _inspect(path: str) -> tuple[dict[str, list[str]], float]:
+def _mp4_track_durations(path: str, track_ids: dict[str, int]) -> dict[str, float]:
+    """Read presentation lengths in movie ticks. Skip mdat and sample tables by seeking."""
+    with open(path, "rb") as source:
+        def boxes(start, end):
+            # Bound work even for malformed files with many tiny boxes.
+            for _ in range(1024):
+                if start + 8 > end:
+                    return
+                source.seek(start)
+                header = source.read(8)
+                size = int.from_bytes(header[:4], "big")
+                payload = start + 8
+                if size == 1:
+                    size = int.from_bytes(source.read(8), "big")
+                    payload += 8
+                stop = start + size if size else end
+                if not payload <= stop <= end:
+                    return
+                yield header[4:], payload, stop
+                start = stop
+
+        def header_fields(start, end, track=False):
+            source.seek(start)
+            data = source.read(min(36, end - start))
+            if not data or data[0] not in (0, 1):
+                return 0, 0
+            # mvhd timescale and tkhd track_ID follow creation/modification times.
+            offset, width = (20, 8) if data[0] else (12, 4)
+            pos = offset + 8  # tkhd reserved word precedes duration
+            if len(data) < (pos + width if track else offset + 4):
+                return 0, 0
+            ticks = int.from_bytes(data[pos:pos + width], "big")
+            if ticks == (1 << (8 * width)) - 1:
+                ticks = 0
+            return int.from_bytes(data[offset:offset + 4], "big"), ticks
+
+        scale = 0
+        lengths = {}
+        for kind, start, end in boxes(0, source.seek(0, 2)):
+            if kind != b"moov":
+                continue
+            for name, left, right in boxes(start, end):
+                if name == b"mvhd":
+                    scale, _ = header_fields(left, right)
+                elif name == b"trak":
+                    for tag, begin, stop in boxes(left, right):
+                        if tag == b"tkhd":
+                            track_id, ticks = header_fields(begin, stop, track=True)
+                            if track_id and ticks:
+                                lengths[track_id] = ticks
+                            break
+            break
+        return {kind: lengths[num] / scale for kind, num in track_ids.items() if scale and num in lengths}
+
+
+async def _inspect(path: str) -> tuple[dict[str, list[str]], float, dict[str, float], bool]:
     probe = resolve_ffprobe()
     ffmpeg = resolve_ffmpeg()
     if probe:
         cmd = [probe, "-v", "error", "-of", "json", "-show_entries",
-               "stream=codec_type,codec_name:format=duration", path]
+               "stream=codec_type,codec_name,duration:stream_disposition=attached_pic:format=duration,format_name", path]
     elif ffmpeg:
-        cmd = [ffmpeg, "-hide_banner", "-i", path, "-t", "0.1", "-f", "null", "-"]
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-i", path, "-t", "0.1", "-f", "null", "-"]
     else:
         raise MediaError("component", "缺少 FFmpeg，无法校验成片")
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        *cmd, stdout=asyncio.subprocess.PIPE if probe else asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL if probe else asyncio.subprocess.PIPE,
     )
+    output = proc.stdout if probe else proc.stderr
+    assert output is not None
+    data = bytearray()
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+        async with asyncio.timeout(30):
+            while chunk := await output.read(8192):
+                if len(data) + len(chunk) > 1024 * 1024:
+                    raise MediaError("invalid_media", "媒体信息过大，无法校验成片")
+                data.extend(chunk)
+            await proc.wait()
     finally:
         if proc.returncode is None:
             await terminate_process(proc)
     if proc.returncode:
         raise MediaError("invalid_media", "输出文件无法读取，请重试或更换画质")
     tracks: dict[str, list[str]] = {}
+    primary_durations: dict[str, float] = {}
     if probe:
-        info = json.loads(out)
+        info = json.loads(data)
+        mp4 = "mp4" in info.get("format", {}).get("format_name", "").split(",")
         for stream in info.get("streams", []):
-            tracks.setdefault(stream.get("codec_type", ""), []).append(stream.get("codec_name", ""))
+            kind = stream.get("codec_type", "")
+            if kind == "video" and stream.get("disposition", {}).get("attached_pic"):
+                continue
+            # Match the muxer's first stream of each kind. Some containers only
+            # report a format duration, so an unknown track length stays unknown.
+            if kind in ("audio", "video") and kind not in tracks:
+                value = stream.get("duration")
+                if value not in (None, "", "N/A"):
+                    primary_durations[kind] = float(value)
+            tracks.setdefault(kind, []).append(stream.get("codec_name", ""))
         duration = float(info.get("format", {}).get("duration") or 0)
     else:
-        info = err.decode(errors="replace").split("Stream mapping:", 1)[0]
-        for kind, codec in re.findall(r"Stream #.*?: (Video|Audio|Subtitle): (\w+)", info):
-            tracks.setdefault(kind.lower(), []).append(codec)
+        info = data.decode(errors="replace").split("Stream mapping:", 1)[0]
+        mp4 = "Input #0, mov,mp4," in info
+        track_ids = {}
+        for line in info.splitlines():
+            stream = re.match(r"\s*Stream #0:\d+(?:\[(0x[\da-fA-F]+)\])?(?:\([^)]*\))?"
+                              r": (Video|Audio|Subtitle): (\w+)", line)
+            if not stream or "(attached pic)" in line:
+                continue
+            track_id, kind, codec = stream.groups()
+            kind = kind.lower()
+            if track_id and kind in ("audio", "video") and kind not in tracks:
+                track_ids[kind] = int(track_id, 16)
+            tracks.setdefault(kind, []).append(codec)
+        if mp4 and len(track_ids) == 2:
+            primary_durations = await asyncio.to_thread(_mp4_track_durations, path, track_ids)
         match = re.search(r"Duration: (\d+):(\d+):([\d.]+)", info)
         duration = int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3]) if match else 0
-    return tracks, duration
+    return tracks, duration, primary_durations, mp4
 
 
 async def verify_media_output(
@@ -190,7 +277,7 @@ async def verify_media_output(
 ) -> None:
     if not Path(path).is_file() or not Path(path).stat().st_size:
         raise MediaError("invalid_media", "没有生成有效文件")
-    tracks, duration = await _inspect(path)
+    tracks, duration, primary_durations, mp4 = await _inspect(path)
     video = mode.endswith("_mp4") or mode == "gif"
     if video and "video" not in tracks:
         raise MediaError("invalid_media", "输出缺少视频轨")
@@ -204,5 +291,14 @@ async def verify_media_output(
         raise MediaError("invalid_media", "输出不是 H.264 视频")
     if not math.isfinite(duration) or duration <= 0:
         raise MediaError("invalid_media", "无法确认有效媒体时长")
-    if expected_duration and abs(duration - expected_duration) > max(1.0, expected_duration * 0.05):
-        raise MediaError("invalid_media", "输出时长与所选范围不符，请重新下载")
+    reference = expected_duration
+    if not reference and mp4 and mode.endswith("_mp4") and "audio" in tracks:
+        # Subtitles may extend past both tracks. Prefer the longer A/V track.
+        reference = max(primary_durations.values()) if len(primary_durations) == 2 else duration
+    if reference:
+        tolerance = max(1.0, reference * 0.05)
+        if expected_duration and abs(duration - expected_duration) > tolerance:
+            raise MediaError("invalid_media", "输出时长与所选范围不符，请重新下载")
+        for length in primary_durations.values():
+            if not math.isfinite(length) or length <= 0 or abs(length - reference) > tolerance:
+                raise MediaError("invalid_media", "音视频轨时长与所选范围不符，请重新下载")

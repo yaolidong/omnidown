@@ -529,6 +529,44 @@ button {
   gap: 8px;
 }
 
+#site-presets summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#site-preset-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 202px), 1fr));
+  gap: 8px 14px;
+  margin-top: 12px;
+}
+#site-preset-fields label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+#site-preset-fields select {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 7px 8px;
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+#queue-search {
+  min-width: 0;
+  width: min(186px, 48vw);
+  padding: 7px 10px;
+  color: var(--text-primary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  font-size: 12px;
+}
+#queue-search:focus { outline: 2px solid var(--border-strong); }
+
 .queue-title {
   margin: 0;
   font-size: 14.5px;
@@ -748,6 +786,11 @@ kbd {
 .plat-badge.xiaohongshu {
   color: var(--plat-xhs);
   background: var(--plat-xhs-bg);
+}
+
+.plat-badge.weixin {
+  color: #07c160;
+  background: rgba(7, 193, 96, 0.14);
 }
 
 .plat-badge.universal {

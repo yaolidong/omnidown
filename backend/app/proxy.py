@@ -15,6 +15,7 @@ import time
 import uuid
 import zipfile
 from contextlib import ExitStack
+from email.utils import format_datetime, parsedate_to_datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +28,7 @@ from PIL import Image
 
 from app.accelerator import (
     PUBLIC_HEADERS,
+    public_headers,
     check_expired,
     scoped_headers,
     aria2_prefetch_file,
@@ -35,6 +37,9 @@ from app.accelerator import (
     parse_time_to_seconds,
 )
 from app.binaries import resolve_ffmpeg, resolve_ffprobe
+from app import danmaku as danmaku_mod
+from app.hwaccel import detect_best_h264_encoder, h264_encode_args, h264_pre_input_args
+from app.media_metadata import normalize_iso639_2, remap_chapters, write_ffmetadata_file
 from app.media_validation import (
     MediaError,
     classify_processing_error,
@@ -58,7 +63,15 @@ from app.sanitizer import (
     validate_public_url,
 )
 from app.sponsorblock import compute_keep_intervals
-from app.subtitles import retime_srt
+from app.subtitles import (
+    cues_to_markdown,
+    cues_to_srt,
+    cues_to_text,
+    cues_to_vtt,
+    merge_bilingual_srt,
+    parse_subtitles,
+    retime_srt,
+)
 from app.storage import (
     active_workspace,
     load_job,
@@ -95,17 +108,48 @@ class ProxyEntry:
     platform: str | None = None
     source_page_url: str | None = None
     subtitle_lang: str | None = None
+    fallback_urls: list[str] = field(default_factory=list)
+    chapters: list[dict[str, Any]] = field(default_factory=list)
+    meta_description: str | None = None
+    danmaku_cid: str | None = None
     created_at: float = field(default_factory=time.time)
 
     @property
     def private(self) -> bool:
-        return any(k.lower() not in PUBLIC_HEADERS for k in self.headers)
+        # A share signature can appear on a page, cover or media URL. It must
+        # not outlive the in-memory entry. Ordinary delivery tokens can resume.
+        urls = (
+            self.target_url,
+            *self.fallback_urls,
+            self.source_page_url,
+            self.cover_target_url,
+            self.audio_url_for_mux,
+        )
+        if any(url and 'xsec_token' in url.lower() for url in urls):
+            return True
+        return any(
+            k.lower() not in PUBLIC_HEADERS or
+            (k.lower() in ('origin', 'referer') and ('?' in v or '#' in v or '@' in v))
+            for k, v in self.headers.items()
+        )
 
     def expired(self, now: float) -> bool:
         return now - self.created_at > (900 if self.private else _TTL_SECONDS)
 
+    def candidate_urls(self) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for u in (self.target_url, *(self.fallback_urls or ())):
+            if u and u not in seen:
+                seen.add(u)
+                out.append(u)
+        return out
+
+    def client_for(self, url: str, timeout):
+        return build_safe_async_client(timeout=timeout, event_hooks=scoped_headers(url, self.headers))
+
     def client(self, timeout):
-        return build_safe_async_client(timeout=timeout, event_hooks=scoped_headers(self.target_url, self.headers))
+        return self.client_for(self.target_url, timeout)
 
 
 @dataclass
@@ -319,7 +363,21 @@ def register_proxy_token(
     platform: str | None = None,
     source_page_url: str | None = None,
     subtitle_lang: str | None = None,
+    fallback_urls: list[str] | None = None,
+    chapters: list[dict[str, Any]] | None = None,
+    meta_description: str | None = None,
+    danmaku_cid: str | None = None,
 ) -> str:
+    cleaned_fallbacks: list[str] = []
+    for raw in fallback_urls or ():
+        if raw and raw != target_url and raw not in cleaned_fallbacks:
+            cleaned_fallbacks.append(raw)
+    cleaned_chapters: list[dict[str, Any]] = []
+    for ch in chapters or ():
+        if isinstance(ch, dict):
+            cleaned_chapters.append(dict(ch))
+        elif hasattr(ch, "model_dump"):
+            cleaned_chapters.append(ch.model_dump())
     return store.put(
         ProxyEntry(
             target_url=target_url,
@@ -335,6 +393,10 @@ def register_proxy_token(
             platform=platform,
             source_page_url=source_page_url,
             subtitle_lang=subtitle_lang,
+            fallback_urls=cleaned_fallbacks,
+            chapters=cleaned_chapters,
+            meta_description=meta_description,
+            danmaku_cid=danmaku_cid,
         )
     )
 
@@ -399,9 +461,7 @@ def _content_disposition(filename: str) -> str:
 
 def _ffmpeg_headers_arg(headers: dict[str, str]) -> str:
     lines: list[str] = []
-    for k, v in headers.items():
-        if k.lower() not in PUBLIC_HEADERS:
-            continue
+    for k, v in public_headers(headers).items():
         clean_k = re.sub(r"[\r\n:]+", "", str(k)).strip()
         clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
         if clean_k and clean_v:
@@ -510,20 +570,29 @@ async def proxy_thumbnail(token: str = Query(..., min_length=8)):
     )
 
 
-async def _fetch_subtitle_srt_text(sub_entry: ProxyEntry) -> str:
+async def _fetch_subtitle_raw_text(sub_entry: ProxyEntry) -> str:
     validate_public_url(sub_entry.target_url)
     async with sub_entry.client(20.0) as client:
         resp = await client.get(sub_entry.target_url, headers=sub_entry.headers)
     check_expired(resp.status_code)
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail="Upstream rejected subtitle")
-    return vtt_to_srt(resp.text)
+    return resp.text
+
+
+async def _fetch_subtitle_srt_text(sub_entry: ProxyEntry) -> str:
+    raw = await _fetch_subtitle_raw_text(sub_entry)
+    cues = parse_subtitles(raw)
+    if cues:
+        return cues_to_srt(cues)
+    return vtt_to_srt(raw)
 
 
 @router.get("/subtitle")
 async def download_subtitle(
     token: str = Query(..., min_length=8),
-    format: Literal["srt", "vtt"] = Query(default="srt"),
+    secondary_token: str | None = Query(default=None, min_length=8),
+    format: Literal["srt", "vtt", "md", "txt"] = Query(default="srt"),
     filename: str | None = Query(default=None),
 ):
     entry = store.get(token)
@@ -544,20 +613,109 @@ async def download_subtitle(
         raise HTTPException(status_code=resp.status_code, detail="Upstream rejected subtitle")
 
     raw_text = resp.text
+    sec_text: str | None = None
+    if secondary_token:
+        sec_entry = store.get(secondary_token)
+        if not sec_entry:
+            raise HTTPException(status_code=404, detail="Secondary subtitle token expired or not found")
+        try:
+            validate_public_url(sec_entry.target_url)
+            async with sec_entry.client(20.0) as sec_client:
+                sec_resp = await sec_client.get(sec_entry.target_url, headers=sec_entry.headers)
+            if sec_resp.status_code < 400 and sec_resp.text:
+                sec_text = sec_resp.text
+        except (httpx.HTTPError, ValueError):
+            sec_text = None
+
     out_ext = f".{format}"
     if format == "srt":
-        out_text = vtt_to_srt(raw_text)
+        if sec_text is not None:
+            out_text = merge_bilingual_srt(raw_text, sec_text)
+        else:
+            cues = parse_subtitles(raw_text)
+            out_text = cues_to_srt(cues) if cues else vtt_to_srt(raw_text)
         media_type = "application/x-subrip; charset=utf-8"
+    elif format == "md":
+        base_srt = merge_bilingual_srt(raw_text, sec_text) if sec_text else raw_text
+        cues = parse_subtitles(base_srt)
+        out_text = cues_to_markdown(
+            cues,
+            title=entry.meta_title or Path(entry.filename).stem,
+            author=entry.meta_author or "",
+            source_url=entry.source_page_url or "",
+        )
+        media_type = "text/markdown; charset=utf-8"
+    elif format == "txt":
+        base_srt = merge_bilingual_srt(raw_text, sec_text) if sec_text else raw_text
+        cues = parse_subtitles(base_srt)
+        out_text = cues_to_text(cues)
+        media_type = "text/plain; charset=utf-8"
     else:
-        out_text = raw_text
+        base_srt = merge_bilingual_srt(raw_text, sec_text) if sec_text else raw_text
+        cues = parse_subtitles(base_srt)
+        out_text = cues_to_vtt(cues) if cues else raw_text
         media_type = "text/vtt; charset=utf-8"
 
     base_stem = Path(entry.filename).stem
+    if sec_text and format in ("srt", "vtt", "md", "txt"):
+        base_stem = f"{base_stem}_bilingual"
     out_name = _safe_override_filename(filename, f"{base_stem}{out_ext}")
     return Response(
         content=out_text.encode("utf-8"),
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(out_name)},
+    )
+
+
+@router.get("/danmaku")
+async def download_bilibili_danmaku(
+    cid: str = Query(..., min_length=4, max_length=24),
+    format: Literal["ass", "xml"] = Query(default="ass"),
+    title: str = Query(default=""),
+    width: int = Query(default=1920, ge=640, le=3840),
+    height: int = Query(default=1080, ge=360, le=2160),
+    filename: str | None = Query(default=None),
+):
+    try:
+        clean_cid = danmaku_mod.validate_cid(cid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        raw_xml = await danmaku_mod.fetch_bilibili_danmaku_xml(clean_cid)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    stem = sanitize_filename(title or f"bilibili_danmaku_{clean_cid}")
+    if format == "xml":
+        items_check = danmaku_mod.parse_bilibili_danmaku_xml(raw_xml)
+        xml_text = danmaku_mod._decode_danmaku_bytes(raw_xml)
+        out_name = _safe_override_filename(filename, f"{stem}.xml")
+        return Response(
+            content=xml_text.encode("utf-8"),
+            media_type="application/xml; charset=utf-8",
+            headers={
+                "Content-Disposition": _content_disposition(out_name),
+                "X-OmniDown-Danmaku-Count": str(len(items_check)),
+            },
+        )
+
+    try:
+        items = danmaku_mod.parse_bilibili_danmaku_xml(raw_xml)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    ass_text = danmaku_mod.danmaku_to_ass(
+        items, title=title or f"Bilibili {clean_cid}", width=width, height=height
+    )
+    out_name = _safe_override_filename(filename, f"{stem}.ass")
+    return Response(
+        content=ass_text.encode("utf-8"),
+        media_type="text/x-ssa; charset=utf-8",
+        headers={
+            "Content-Disposition": _content_disposition(out_name),
+            "X-OmniDown-Danmaku-Count": str(len(items)),
+        },
     )
 
 
@@ -602,49 +760,184 @@ async def _probe_streams_info(input_url_or_path: str, headers: dict[str, str]) -
             )
             return await _probe_streams_info(local_probe, {})
     hdr = _ffmpeg_headers_arg(headers) if input_url_or_path.startswith(("http://", "https://")) else ""
-    ffprobe_bin = resolve_ffprobe()
-    if ffprobe_bin:
-        cmd = [ffprobe_bin, "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json"]
-        if hdr:
-            cmd += ["-headers", hdr]
-        cmd.append(input_url_or_path)
+    headers_arg = ["-headers", hdr] if hdr else []
+    error = MediaError("processing", "无法确认源媒体音轨，请重试")
+    # At most two header reads, including the desktop-only FFmpeg retry.
+    for probe in (resolve_ffprobe(), None):
+        if probe:
+            cmd = [probe, "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+                   "-of", "json", *headers_arg, input_url_or_path]
+        else:
+            ffmpeg_bin = resolve_ffmpeg()
+            if not ffmpeg_bin:
+                break
+            cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", *headers_arg, "-i", input_url_or_path]
         try:
             proc = await asyncio.to_thread(
-                lambda: subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=subprocess_proxy_env())
+                subprocess.run, cmd, capture_output=True, text=True, errors="replace",
+                timeout=15, env=subprocess_proxy_env(),
             )
-            if proc.returncode == 0 and proc.stdout:
-                data = json.loads(proc.stdout)
-                vcodec: str | None = None
-                has_audio = False
-                for st in data.get("streams") or []:
-                    ctype = str(st.get("codec_type") or "").lower()
-                    if ctype == "video" and vcodec is None:
-                        vcodec = str(st.get("codec_name") or "").lower() or None
-                    elif ctype == "audio":
-                        has_audio = True
-                return vcodec, has_audio
-        except Exception:
-            pass
+        except subprocess.TimeoutExpired:
+            error = MediaError("network", "探测媒体超时，请稍后重试")
+            continue
+        except OSError:
+            continue
 
-    # Fallback when only static ffmpeg is bundled (e.g. imageio-ffmpeg on bare macOS/Windows)
-    ffmpeg_bin = resolve_ffmpeg()
-    if ffmpeg_bin:
-        cmd_ff = [ffmpeg_bin, "-hide_banner"]
-        if hdr:
-            cmd_ff += ["-headers", hdr]
-        cmd_ff += ["-i", input_url_or_path]
+        stderr = proc.stderr or ""
+        if probe and proc.returncode == 0:
+            try:
+                streams = json.loads(proc.stdout or "{}").get("streams") or []
+                video = next((s for s in streams if s.get("codec_type") == "video"), None)
+                audio = any(s.get("codec_type") == "audio" for s in streams)
+                if video or audio:
+                    return ((video or {}).get("codec_name") or None), audio
+            except (ValueError, AttributeError, TypeError):
+                pass
+        elif not probe and "At least one output file must be specified" in stderr:
+            # Input-only FFmpeg exits nonzero even on success. Require its final
+            # diagnostic and actual stream records, never metadata or partial logs.
+            streams = re.findall(r"^\s*Stream #0:\d+(?:\[[^\]]+\])?(?:\([^)]*\))?: "
+                                 r"(Video|Audio): (\w+)", stderr, re.MULTILINE)
+            vcodec = next((codec.lower() for kind, codec in streams if kind == "Video"), None)
+            has_audio = any(kind == "Audio" for kind, _ in streams)
+            if vcodec or has_audio:
+                return vcodec, has_audio
+        error = classify_processing_error(stderr)
+        if error.code == "expired":
+            raise error
+    raise error
+
+
+async def _resolve_reachable_url(entry: ProxyEntry, candidates: list[str] | None = None) -> str:
+    """Select the first reachable public CDN candidate for processing pipelines (FFmpeg/Aria2/GIF/Audio)."""
+    urls = list(candidates) if candidates is not None else entry.candidate_urls()
+    if len(urls) <= 1:
+        return urls[0] if urls else entry.target_url
+
+    base_headers = {
+        k: v
+        for k, v in entry.headers.items()
+        if k.lower() not in {"accept-encoding", "range", "if-range"}
+    }
+    base_headers["Accept-Encoding"] = "identity"
+
+    saw_expired = False
+    for cand in urls:
         try:
-            proc = await asyncio.to_thread(
-                lambda: subprocess.run(cmd_ff, capture_output=True, text=True, timeout=15, env=subprocess_proxy_env())
-            )
-            stderr = proc.stderr or ""
-            vm = re.search(r"Video:\s*([a-zA-Z0-9_]+)", stderr)
-            vcodec = vm.group(1).lower() if vm else None
-            has_audio = bool(re.search(r"Audio:\s*[a-zA-Z0-9_]+", stderr))
-            return vcodec, has_audio
-        except Exception:
+            validate_public_url(cand)
+        except ValueError:
+            continue
+        is_playlist = entry.is_hls or cand.split("?", 1)[0].lower().endswith(".m3u8")
+        probe_variants = [base_headers] if is_playlist else [{**base_headers, "Range": "bytes=0-1023"}, base_headers]
+        try:
+            async with entry.client_for(
+                cand,
+                timeout=httpx.Timeout(connect=10.0, read=12.0, write=10.0, pool=10.0),
+            ) as client:
+                for idx, hdrs in enumerate(probe_variants):
+                    async with client.stream("GET", cand, headers=hdrs) as resp:
+                        status = resp.status_code
+                        if status in (400, 405, 416) and idx + 1 < len(probe_variants):
+                            continue
+                        if status in (403, 404, 410):
+                            saw_expired = True
+                            break
+                        if status not in (200, 206):
+                            break
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if (
+                            ct.startswith(("text/html", "application/json", "application/xhtml+xml"))
+                            or resp.headers.get("content-length") == "0"
+                        ):
+                            break
+                        return cand
+        except (httpx.HTTPError, ValueError):
+            continue
+
+    if saw_expired:
+        raise MediaError("expired", "链接已失效或受限，请重新解析")
+    validate_public_url(urls[0])
+    return urls[0]
+
+
+async def _prefetch_with_fallback(
+    entry: ProxyEntry,
+    tmp_dir: str,
+    filename: str,
+    *,
+    candidates: list[str] | None = None,
+    use_aria2: bool = True,
+    is_hls: bool = False,
+    on_segment_progress=None,
+    timeout: float = 300.0,
+) -> tuple[str, str]:
+    """Download media into tmp_dir with automatic multi-CDN fallback across Aria2/HLS/HTTP."""
+    raw_urls = list(candidates) if candidates is not None else entry.candidate_urls()
+    if not raw_urls:
+        raw_urls = [entry.target_url]
+    # Prioritize the reachable probe winner first, while retaining all remaining candidates if full download fails.
+    ordered: list[str] = []
+    if len(raw_urls) > 1:
+        try:
+            preferred = await _resolve_reachable_url(entry, raw_urls)
+            ordered.append(preferred)
+        except MediaError:
             pass
-    return None, True
+    for u in raw_urls:
+        if u and u not in ordered:
+            ordered.append(u)
+
+    last_err: Exception | None = None
+    for idx, cand in enumerate(ordered):
+        try:
+            validate_public_url(cand)
+        except ValueError as exc:
+            last_err = exc
+            continue
+
+        cand_hls = is_hls or cand.split("?", 1)[0].lower().endswith(".m3u8")
+        dst = os.path.join(tmp_dir, f"cand{idx}_{sanitize_filename(filename)}")
+        try:
+            if cand_hls:
+                joined = await concurrent_hls_prefetch_ts(
+                    cand,
+                    entry.headers,
+                    tmp_dir,
+                    on_segment_progress=on_segment_progress,
+                )
+                if joined and os.path.isfile(joined) and os.path.getsize(joined) > 0:
+                    return joined, cand
+                last_err = MediaError("processing", "HLS 分片预拉失败")
+                continue
+
+            local_path: str | None = None
+            if use_aria2 and not is_socks_proxy():
+                local_path = await aria2_prefetch_file(cand, entry.headers, tmp_dir, Path(dst).name)
+            if not local_path:
+                local_path = await http_prefetch_file(cand, dst, headers=entry.headers, timeout=timeout)
+            if local_path and os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
+                return local_path, cand
+            last_err = MediaError("invalid_media", "下载到空文件")
+        except Exception as exc:
+            last_err = exc
+            try:
+                if os.path.exists(dst):
+                    os.unlink(dst)
+            except OSError:
+                pass
+            continue
+
+    if isinstance(last_err, MediaError):
+        raise last_err
+    raise MediaError("network", f"所有备用源预拉均失败：{last_err or '网络异常'}")
+
+
+def _safe_comment_url(raw_url: str | None) -> str | None:
+    if not raw_url:
+        return None
+    if "xsec_token" in raw_url.lower():
+        return raw_url.split("?", 1)[0]
+    return raw_url
 
 
 async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: bool = False) -> str:
@@ -653,12 +946,12 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
         raise HTTPException(status_code=503, detail="ffmpeg is not installed on the server")
     out_path = os.path.join(tmp_dir, sanitize_filename(Path(entry.filename).stem) + ".mp4")
 
-    input_target = entry.target_url
+    input_target = await _resolve_reachable_url(entry)
     audio_mux_target = entry.audio_url_for_mux
     if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
         validate_public_url(audio_mux_target)
 
-    is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
+    is_hls = entry.is_hls or input_target.split("?")[0].endswith(".m3u8")
     if is_socks_proxy():
         input_target = await _maybe_prefetch_for_socks(
             input_target, entry.headers, tmp_dir, "socks_video.bin", is_hls=is_hls
@@ -668,65 +961,131 @@ async def _mux_or_transcode_mp4(entry: ProxyEntry, tmp_dir: str, *, force_h264: 
                 audio_mux_target, entry.headers, tmp_dir, "socks_audio.bin"
             )
     elif is_hls and not audio_mux_target:
-        joined = await concurrent_hls_prefetch_ts(entry.target_url, entry.headers, tmp_dir)
+        joined = await concurrent_hls_prefetch_ts(input_target, entry.headers, tmp_dir)
         if joined:
             input_target = joined
 
+    has_audio = bool(audio_mux_target)
     need_reencode = False
-    if force_h264:
-        vcodec, _ = await _probe_streams_info(input_target, entry.headers)
-        need_reencode = vcodec not in ("h264", "avc1")
+    if force_h264 or not audio_mux_target:
+        vcodec, embedded_audio = await _probe_streams_info(input_target, entry.headers)
+        has_audio = has_audio or embedded_audio
+        need_reencode = force_h264 and vcodec not in ("h264", "avc1")
+
+    cover_path = await _fetch_cover_jpeg(entry.cover_target_url, entry.headers, tmp_dir)
+    meta_file = write_ffmetadata_file(
+        tmp_dir,
+        title=entry.meta_title or Path(entry.filename).stem,
+        artist=entry.meta_author,
+        album="OmniDown",
+        comment=_safe_comment_url(entry.source_page_url),
+        description=entry.meta_description,
+        chapters=entry.chapters,
+    )
 
     hdr = _ffmpeg_headers_arg(entry.headers)
-    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
-    if hdr and input_target.startswith(("http://", "https://")):
-        cmd += ["-headers", hdr]
-    cmd += ["-i", input_target]
-    if audio_mux_target:
-        if hdr and audio_mux_target.startswith(("http://", "https://")):
-            cmd += ["-headers", hdr]
-        cmd += ["-i", audio_mux_target, "-map", "0:v:0", "-map", "1:a:0"]
-
+    hw_encoder = "libx264"
     if need_reencode:
-        cmd += [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "22",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            out_path,
-        ]
-    else:
-        cmd += ["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_path]
+        hw_info = await asyncio.to_thread(detect_best_h264_encoder, ffmpeg_bin)
+        hw_encoder = hw_info.get("encoder") or "libx264"
+
+    def _build_mux_cmd(encoder: str, *, with_cover: bool, use_adtstoasc: bool = True) -> list[str]:
+        c = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+        if need_reencode:
+            c += h264_pre_input_args(encoder)
+        if hdr and input_target.startswith(("http://", "https://")):
+            c += ["-headers", hdr]
+        c += ["-i", input_target]
+        next_idx = 1
+        audio_idx: int | None = None
+        if audio_mux_target:
+            if hdr and audio_mux_target.startswith(("http://", "https://")):
+                c += ["-headers", hdr]
+            c += ["-i", audio_mux_target]
+            audio_idx = next_idx
+            next_idx += 1
+
+        cover_idx: int | None = None
+        if with_cover and cover_path:
+            c += ["-i", cover_path]
+            cover_idx = next_idx
+            next_idx += 1
+
+        c += ["-f", "ffmetadata", "-i", meta_file]
+        meta_idx = next_idx
+
+        c += ["-map", "0:v:0"]
+        if audio_idx is not None:
+            c += ["-map", f"{audio_idx}:a:0"]
+        elif has_audio:
+            c += ["-map", "0:a:0"]
+        if cover_idx is not None:
+            c += ["-map", f"{cover_idx}:v:0"]
+        c += ["-map_metadata", str(meta_idx), "-map_chapters", str(meta_idx)]
+
+        if need_reencode:
+            c += h264_encode_args(encoder, stream_spec="v:0")
+            if has_audio:
+                c += ["-c:a", "aac", "-b:a", "192k"]
+        else:
+            c += ["-c:v:0", "copy"]
+            if has_audio:
+                c += ["-c:a", "copy"]
+                if use_adtstoasc:
+                    c += ["-bsf:a", "aac_adtstoasc"]
+
+        if cover_idx is not None:
+            c += ["-c:v:1", "copy", "-disposition:v:1", "attached_pic"]
+
+        c += ["-movflags", "+faststart", out_path]
+        return c
 
     env = subprocess_proxy_env()
+    cmd = _build_mux_cmd(hw_encoder, with_cover=bool(cover_path))
     proc = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=240, env=env)
+    if proc.returncode and need_reencode and hw_encoder != "libx264":
+        # Seamless hardware -> software fallback so driver/pixel-format quirks never break delivery.
+        cmd_sw = _build_mux_cmd("libx264", with_cover=bool(cover_path))
+        proc = await asyncio.to_thread(subprocess.run, cmd_sw, capture_output=True, text=True, timeout=240, env=env)
     if proc.returncode and not need_reencode:
         error = classify_processing_error(proc.stderr or "")
         if error.code == "expired":
             raise error
-        fallback = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
-        proc = await asyncio.to_thread(subprocess.run, fallback, capture_output=True, text=True, timeout=240, env=env)
+        # Retry without aac_adtstoasc WHILE keeping cover art first so non-ADTS audio never strips attached_pic.
+        cmd_nobits_keep_cover = _build_mux_cmd(hw_encoder, with_cover=bool(cover_path), use_adtstoasc=False)
+        proc = await asyncio.to_thread(
+            subprocess.run, cmd_nobits_keep_cover, capture_output=True, text=True, timeout=240, env=env
+        )
+    if proc.returncode and cover_path:
+        # Final fallback without cover art so incompatible cover streams never block video delivery.
+        enc_retry = "libx264" if need_reencode else hw_encoder
+        cmd_nc = _build_mux_cmd(enc_retry, with_cover=False, use_adtstoasc=False)
+        proc = await asyncio.to_thread(subprocess.run, cmd_nc, capture_output=True, text=True, timeout=240, env=env)
     if proc.returncode or not os.path.exists(out_path):
         raise classify_processing_error(proc.stderr or "")
     await verify_media_output(
         out_path, "h264_mp4" if force_h264 else "mux_mp4",
-        expected_duration=entry.duration_seconds, require_audio=bool(entry.audio_url_for_mux),
+        expected_duration=entry.duration_seconds, require_audio=has_audio,
     )
     return out_path
 
 
+class _ExportFileResponse(FileResponse):
+    """Keep the temporary file pinned until the ASGI sender has finished with it."""
+
+    def __init__(self, workspace: ExitStack, **kwargs):
+        super().__init__(**kwargs)
+        # FastAPI versions before 0.118 can close yield dependencies before sending.
+        # Transfer ownership only after the response has been successfully built.
+        self._workspace = workspace.pop_all()
+
+    async def __call__(self, scope, receive, send):
+        with self._workspace:
+            await super().__call__(scope, receive, send)
+
+
 async def _response_workspace():
-    # Request-scoped teardown also runs when sending the file raises or is cancelled.
+    # Failed builds still clean up here. A completed export owns its own cleanup.
     with ExitStack() as stack:
         try:
             yield stack
@@ -747,6 +1106,24 @@ def _workspace(stack: ExitStack, prefix: str) -> str:
     return str(path)
 
 
+def _resume_last_modified(headers: httpx.Headers) -> str | None:
+    """The proxy's own Date must not turn a weak origin timestamp into a strong one."""
+    modified = headers.get("last-modified")
+    date = headers.get("date")
+    if not modified or not date or "etag" in headers:
+        return None
+    try:
+        changed = parsedate_to_datetime(modified)
+        sent = parsedate_to_datetime(date)
+        if (format_datetime(changed, usegmt=True) == modified
+                and format_datetime(sent, usegmt=True) == date
+                and (sent - changed).total_seconds() >= 60):
+            return modified
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def _matches_range(requested: str | None, validator: str | None, headers: httpx.Headers) -> bool:
     match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})",
                          headers.get("content-range", ""))
@@ -762,7 +1139,7 @@ def _matches_range(requested: str | None, validator: str | None, headers: httpx.
     if headers.get("content-length", str(last - first + 1)) != str(last - first + 1):
         return False
     if validator:
-        actual = headers.get("etag" if validator.startswith('"') else "last-modified")
+        actual = headers.get("etag") if validator.startswith('"') else _resume_last_modified(headers)
         if validator.startswith('"') and not re.fullmatch(r'"[^"\x00-\x20\x7f]*"', validator):
             return False
         if validator.startswith("W/") or validator != actual:
@@ -797,8 +1174,8 @@ async def proxy_stream(
         out_path = await _mux_or_transcode_mp4(entry, tmp_dir, force_h264=h264)
         default_mp4 = entry.filename if entry.filename.lower().endswith(".mp4") else f"{Path(entry.filename).stem}.mp4"
         fname = _safe_override_filename(filename, default_mp4)
-        return FileResponse(
-            path=out_path,
+        return _ExportFileResponse(
+            workspace, path=out_path,
             media_type="video/mp4",
             headers={"Content-Disposition": _content_disposition(fname)},
         )
@@ -816,44 +1193,76 @@ async def proxy_stream(
         if request.headers.get("if-range"):
             req_headers["If-Range"] = request.headers["if-range"]
 
-    client = entry.client(
-        timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
-    )
-    try:
-        upstream_req = client.build_request("GET", entry.target_url, headers=req_headers)
-        upstream_resp = await client.send(upstream_req, stream=True)
-    except (httpx.HTTPError, ValueError) as exc:
-        await client.aclose()
-        raise HTTPException(status_code=502, detail="上游连接失败，请稍后重试") from exc
+    candidates = entry.candidate_urls()
+    upstream_resp: httpx.Response | None = None
+    client: httpx.AsyncClient | None = None
+    last_http_exc: HTTPException | None = None
 
-    status_code = upstream_resp.status_code
-    if status_code not in (200, 206):
-        await upstream_resp.aclose()
-        await client.aclose()
-        retry = upstream_resp.headers.get("retry-after", "")
-        headers = {"Retry-After": retry} if retry.isdigit() and len(retry) < 6 else None
-        raise HTTPException(status_code=status_code if status_code >= 400 else 502,
-                            detail=f"上游返回 HTTP {status_code}", headers=headers)
+    for idx, cand_url in enumerate(candidates):
+        if idx > 0:
+            try:
+                validate_public_url(cand_url)
+            except ValueError:
+                continue
+
+        attempt_client = entry.client_for(
+            cand_url,
+            timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
+        )
+        try:
+            upstream_req = attempt_client.build_request("GET", cand_url, headers=req_headers)
+            attempt_resp = await attempt_client.send(upstream_req, stream=True)
+        except (httpx.HTTPError, ValueError):
+            await attempt_client.aclose()
+            last_http_exc = HTTPException(status_code=502, detail="上游连接失败，请稍后重试")
+            continue
+
+        status_code = attempt_resp.status_code
+        if status_code not in (200, 206):
+            retry = attempt_resp.headers.get("retry-after", "")
+            err_headers = {"Retry-After": retry} if retry.isdigit() and len(retry) < 6 else None
+            await attempt_resp.aclose()
+            await attempt_client.aclose()
+            last_http_exc = HTTPException(
+                status_code=status_code if status_code >= 400 else 502,
+                detail=f"上游返回 HTTP {status_code}",
+                headers=err_headers,
+            )
+            continue
+
+        hdrs = attempt_resp.headers
+        media_type = hdrs.get("content-type") or entry.content_type
+        if (media_type.lower().startswith(("text/html", "application/json", "application/xhtml+xml"))
+                or hdrs.get("content-encoding", "identity").lower() != "identity"
+                or hdrs.get("content-length") == "0"):
+            await attempt_resp.aclose()
+            await attempt_client.aclose()
+            last_http_exc = HTTPException(502, "上游没有返回有效媒体，请检查权限或重新解析")
+            continue
+
+        if status_code == 206 and not _matches_range(range_header, req_headers.get("If-Range"), hdrs):
+            await attempt_resp.aclose()
+            await attempt_client.aclose()
+            raise HTTPException(416, "续传区间或资源已改变，请从头下载")
+
+        client = attempt_client
+        upstream_resp = attempt_resp
+        break
+
+    if upstream_resp is None or client is None:
+        raise last_http_exc or HTTPException(status_code=502, detail="上游连接失败，请稍后重试")
 
     hdrs = upstream_resp.headers
     media_type = hdrs.get("content-type") or entry.content_type
-    if (media_type.lower().startswith(("text/html", "application/json", "application/xhtml+xml"))
-            or hdrs.get("content-encoding", "identity").lower() != "identity"
-            or hdrs.get("content-length") == "0"):
-        await upstream_resp.aclose()
-        await client.aclose()
-        raise HTTPException(502, "上游没有返回有效媒体，请检查权限或重新解析")
-    if status_code == 206 and not _matches_range(range_header, req_headers.get("If-Range"), hdrs):
-        await upstream_resp.aclose()
-        await client.aclose()
-        raise HTTPException(416, "续传区间或资源已改变，请从头下载")
 
     response_headers: dict[str, str] = {
         "Content-Disposition": _content_disposition(out_filename),
         "Accept-Ranges": upstream_resp.headers.get("accept-ranges", "bytes"),
         "X-Content-Type-Options": "nosniff",
     }
-    for h in ("content-length", "content-range", "etag", "last-modified"):
+    if modified := _resume_last_modified(hdrs):
+        response_headers["Last-Modified"] = modified
+    for h in ("content-length", "content-range", "etag"):
         val = upstream_resp.headers.get(h)
         if val:
             response_headers[h.title()] = val
@@ -880,7 +1289,7 @@ async def _fetch_cover_jpeg(cover_url: str | None, headers: dict[str, str], tmp_
     try:
         validate_public_url(cover_url)
         async with build_safe_async_client(timeout=10.0) as client:
-            resp = await client.get(cover_url, headers={k: v for k, v in headers.items() if k.lower() in PUBLIC_HEADERS})
+            resp = await client.get(cover_url, headers=public_headers(headers))
             if resp.status_code >= 400 or not resp.content:
                 return None
         im = Image.open(io.BytesIO(resp.content)).convert("RGB")
@@ -889,6 +1298,20 @@ async def _fetch_cover_jpeg(cover_url: str | None, headers: dict[str, str], tmp_
         return cover_path
     except Exception:
         return None
+
+
+_GIF_MAX_SECONDS = 15.0
+
+
+def _export_duration(
+    source_duration: float | None, mode: str, start_sec: float | None, end_sec: float | None,
+) -> float:
+    """Use the requested interval, limited by the available media and the GIF cap."""
+    end = end_sec if end_sec is not None else (source_duration or 0.0)
+    if source_duration:
+        end = min(end, source_duration)
+    length = max(0.0, end - (start_sec or 0.0))
+    return min(_GIF_MAX_SECONDS, length) if mode == "gif" else length
 
 
 def _input_seek_args(start_sec: float | None, end_sec: float | None) -> list[str]:
@@ -1001,7 +1424,7 @@ async def _build_audio_file(
     ffmpeg_bin = resolve_ffmpeg()
     if not ffmpeg_bin:
         raise HTTPException(status_code=503, detail="ffmpeg is not installed on the server")
-    audio_source = entry.audio_url_for_mux or entry.target_url
+    audio_source = entry.audio_url_for_mux or await _resolve_reachable_url(entry)
     if entry.audio_url_for_mux and entry.audio_url_for_mux.startswith(("http://", "https://")):
         validate_public_url(entry.audio_url_for_mux)
     if is_socks_proxy() and audio_source.startswith(("http://", "https://")):
@@ -1090,10 +1513,12 @@ async def extract_audio_endpoint(
     out_path = await _build_audio_file(
         entry, tmp_dir, out_name, audio_fmt=format, start_sec=st_sec, end_sec=ed_sec
     )
-    await verify_media_output(out_path, format)
+    await verify_media_output(
+        out_path, format, expected_duration=_export_duration(entry.duration_seconds, format, st_sec, ed_sec),
+    )
 
-    return FileResponse(
-        path=out_path,
+    return _ExportFileResponse(
+        workspace, path=out_path,
         media_type=media_type,
         headers={"Content-Disposition": _content_disposition(out_name)},
     )
@@ -1113,7 +1538,7 @@ def _build_gif_ffmpeg_cmd(
 ) -> list[str]:
     st = start_sec or 0.0
     # Cap GIF duration at 15 seconds max to prevent runaway memory/size
-    max_dur = 15.0
+    max_dur = _GIF_MAX_SECONDS
     if end_sec is not None and end_sec > st:
         dur = min(max_dur, end_sec - st)
     else:
@@ -1166,7 +1591,7 @@ async def convert_video_to_gif(
     gif_name = _safe_override_filename(filename, f"{stem}.gif")
     tmp_dir = _workspace(workspace, "omnidown_gif_")
     out_path = os.path.join(tmp_dir, gif_name)
-    gif_input = entry.target_url
+    gif_input = await _resolve_reachable_url(entry)
     if is_socks_proxy() and gif_input.startswith(("http://", "https://")):
         gif_input = await _maybe_prefetch_for_socks(
             gif_input, entry.headers, tmp_dir, "socks_gif_src.bin", is_hls=entry.is_hls
@@ -1188,10 +1613,12 @@ async def convert_video_to_gif(
     )
     if proc.returncode or not os.path.exists(out_path):
         raise classify_processing_error(proc.stderr or "")
-    await verify_media_output(out_path, "gif")
+    await verify_media_output(
+        out_path, "gif", expected_duration=_export_duration(entry.duration_seconds, "gif", st_sec, ed_sec),
+    )
 
-    return FileResponse(
-        path=out_path,
+    return _ExportFileResponse(
+        workspace, path=out_path,
         media_type="image/gif",
         headers={"Content-Disposition": _content_disposition(gif_name)},
     )
@@ -1228,26 +1655,18 @@ async def _process_job(
     mode = req.mode
     out_path = os.path.join(tmp_dir, job.filename)
 
-    effective_duration = entry.duration_seconds or 0.0
-    if start_sec is not None or end_sec is not None:
-        s0 = start_sec or 0.0
-        s1 = end_sec if end_sec is not None else effective_duration
-        if entry.duration_seconds:
-            s1 = min(s1, entry.duration_seconds)
-        effective_duration = max(0, s1 - s0)
-    if mode == "gif":
-        effective_duration = min(15, effective_duration)
+    effective_duration = _export_duration(entry.duration_seconds, mode, start_sec, end_sec)
     has_audio = False
     total_us = int(effective_duration * 1_000_000)
 
     try:
-        input_target = entry.target_url
+        input_target = await _resolve_reachable_url(entry)
         audio_mux_target = entry.audio_url_for_mux
         if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
             validate_public_url(audio_mux_target)
 
         is_clip = start_sec is not None or end_sec is not None
-        is_hls = entry.is_hls or entry.target_url.split("?")[0].endswith(".m3u8")
+        is_hls = entry.is_hls or input_target.split("?")[0].endswith(".m3u8")
         is_audio_mode = mode in _AUDIO_FORMAT_META
 
         # High-speed pre-fetch (Aria2 multi-connection or concurrent HLS) for full-stream jobs.
@@ -1265,7 +1684,7 @@ async def _process_job(
             elif is_hls and not audio_mux_target:
                 job.stage = "HLS 多协程并发拉取分片…"
                 joined = await concurrent_hls_prefetch_ts(
-                    entry.target_url,
+                    input_target,
                     entry.headers,
                     tmp_dir,
                     on_segment_progress=lambda done, tot: setattr(
@@ -1276,12 +1695,19 @@ async def _process_job(
                     input_target = joined
             elif input_target.startswith(("http://", "https://")):
                 job.stage = "Aria2 多线程高速预拉流…"
-                local_in = await aria2_prefetch_file(
-                    input_target, entry.headers, tmp_dir, "prefetch_video.bin"
-                )
-                if local_in:
-                    input_target = local_in
-                    job.progress_pct = 35
+                local_in: str | None = None
+                for cand_url in [input_target, *(u for u in entry.candidate_urls() if u != input_target)]:
+                    try:
+                        validate_public_url(cand_url)
+                    except ValueError:
+                        continue
+                    local_in = await aria2_prefetch_file(
+                        cand_url, entry.headers, tmp_dir, "prefetch_video.bin"
+                    )
+                    if local_in:
+                        input_target = local_in
+                        job.progress_pct = 35
+                        break
                 if audio_mux_target and audio_mux_target.startswith(("http://", "https://")):
                     local_aud = await aria2_prefetch_file(
                         audio_mux_target, entry.headers, tmp_dir, "prefetch_audio.bin"
@@ -1370,16 +1796,29 @@ async def _process_job(
             job.media_type = "video/mp4"
             srt_content = ""
             sub_lang = "und"
+            sub_track_title = ""
             if req.subtitle_token:
                 sub_entry = store.get(req.subtitle_token)
                 if not sub_entry:
                     raise MediaError("expired", "字幕链接已失效，请重新解析")
                 job.stage = "下载并转换内封软字幕…"
                 srt_content = await _fetch_subtitle_srt_text(sub_entry)
-                sub_lang = (sub_entry.subtitle_lang or "chi")[:3]
+                sub_lang = normalize_iso639_2(sub_entry.subtitle_lang)
+                sub_track_title = sub_entry.subtitle_lang or sub_lang
+                if req.secondary_subtitle_token:
+                    sec_entry = store.get(req.secondary_subtitle_token)
+                    if not sec_entry:
+                        raise MediaError("expired", "第二语种字幕链接已失效，请重新解析")
+                    job.stage = "合并双语软字幕…"
+                    sec_srt = await _fetch_subtitle_srt_text(sec_entry)
+                    srt_content = merge_bilingual_srt(srt_content, sec_srt)
+                    sec_tag = sec_entry.subtitle_lang or normalize_iso639_2(sec_entry.subtitle_lang)
+                    sub_track_title = f"{sub_track_title}+{sec_tag} Bilingual"
 
-            vcodec, has_audio = await _probe_streams_info(input_target, entry.headers)
             mute_video = mode == "mute_mp4"
+            vcodec = None
+            if not mute_video and (not audio_mux_target or mode == "h264_mp4"):
+                vcodec, has_audio = await _probe_streams_info(input_target, entry.headers)
 
             # SponsorBlock multi-interval cut calculation
             keep_intervals: list[tuple[float, float]] | None = None
@@ -1403,117 +1842,207 @@ async def _process_job(
                 or start_sec is not None or end_sec is not None
             )
 
-            cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-progress",
-                "pipe:1",
-                "-nostats",
-            ]
-            seek_flags = _input_seek_args(start_sec, end_sec) if keep_intervals is None else []
+            hw_encoder = "libx264"
+            if need_reencode:
+                hw_info = await asyncio.to_thread(detect_best_h264_encoder, ffmpeg_bin)
+                cand_enc = hw_info.get("encoder") or "libx264"
+                # VAAPI injects a -vf filter which conflicts with filter_complex multi-cut; use CPU there.
+                if not (cand_enc == "h264_vaapi" and keep_intervals is not None):
+                    hw_encoder = cand_enc
 
-            cmd += seek_flags
-            if hdr and input_target.startswith(("http://", "https://")):
-                cmd += ["-headers", hdr]
-            cmd += ["-i", input_target]
-
-            next_input_idx = 1
-            audio_input_idx = 0
             if audio_mux_target and not mute_video:
-                cmd += seek_flags
-                if audio_mux_target.startswith(("http://", "https://")) and hdr:
-                    cmd += ["-headers", hdr]
-                cmd += ["-i", audio_mux_target]
-                audio_input_idx = next_input_idx
-                next_input_idx += 1
                 has_audio = True
 
-            sub_input_idx: int | None = None
+            timeline_intervals: list[tuple[float, float | None]] | None = None
+            if keep_intervals is not None:
+                timeline_intervals = [(a, b) for a, b in keep_intervals]
+            elif start_sec is not None or end_sec is not None:
+                timeline_intervals = [(start_sec or 0.0, end_sec)]
+
+            sub_srt_path: Path | None = None
             if req.subtitle_token:
-                if keep_intervals or start_sec is not None or end_sec is not None:
-                    intervals = keep_intervals or [(start_sec or 0.0, end_sec)]
-                    srt_content = retime_srt(srt_content, intervals)
+                if timeline_intervals:
+                    srt_content = retime_srt(srt_content, timeline_intervals)
                 if not srt_content.strip():
                     raise MediaError("invalid_media", "所选片段没有可内封的字幕")
                 sub_srt_path = Path(tmp_dir) / "embed_sub.srt"
                 sub_srt_path.write_text(srt_content, encoding="utf-8")
-                cmd += ["-f", "srt", "-i", str(sub_srt_path)]
-                sub_input_idx = next_input_idx
-                next_input_idx += 1
+
+            mapped_chapters = remap_chapters(entry.chapters, timeline_intervals)
+            meta_file = write_ffmetadata_file(
+                tmp_dir,
+                title=entry.meta_title or Path(entry.filename).stem,
+                artist=entry.meta_author,
+                album="OmniDown",
+                comment=_safe_comment_url(entry.source_page_url),
+                description=entry.meta_description,
+                chapters=mapped_chapters,
+            )
+            mp4_cover_path = await _fetch_cover_jpeg(entry.cover_target_url, entry.headers, tmp_dir)
+
+            def _build_video_job_cmd(encoder: str, *, with_cover: bool = True) -> list[str]:
+                c = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-progress",
+                    "pipe:1",
+                    "-nostats",
+                ]
+                if need_reencode:
+                    c += h264_pre_input_args(encoder)
+                seek_flags = _input_seek_args(start_sec, end_sec) if keep_intervals is None else []
+
+                c += seek_flags
+                if hdr and input_target.startswith(("http://", "https://")):
+                    c += ["-headers", hdr]
+                c += ["-i", input_target]
+
+                next_input_idx = 1
+                audio_input_idx = 0
+                if audio_mux_target and not mute_video:
+                    c += seek_flags
+                    if audio_mux_target.startswith(("http://", "https://")) and hdr:
+                        c += ["-headers", hdr]
+                    c += ["-i", audio_mux_target]
+                    audio_input_idx = next_input_idx
+                    next_input_idx += 1
+
+                sub_input_idx: int | None = None
+                if sub_srt_path is not None:
+                    c += ["-f", "srt", "-i", str(sub_srt_path)]
+                    sub_input_idx = next_input_idx
+                    next_input_idx += 1
+
+                cover_input_idx: int | None = None
+                if with_cover and mp4_cover_path:
+                    c += ["-i", mp4_cover_path]
+                    cover_input_idx = next_input_idx
+                    next_input_idx += 1
+
+                c += ["-f", "ffmetadata", "-i", meta_file]
+                meta_input_idx = next_input_idx
+
+                if keep_intervals is not None:
+                    n_seg = len(keep_intervals)
+                    f_parts: list[str] = []
+                    concat_ins: list[str] = []
+                    use_aud = has_audio and not mute_video
+                    for idx, (kst, ked) in enumerate(keep_intervals):
+                        f_parts.append(
+                            f"[0:v:0]trim=start={kst}:end={ked},setpts=PTS-STARTPTS[v{idx}]"
+                        )
+                        if use_aud:
+                            f_parts.append(
+                                f"[{audio_input_idx}:a:0]atrim=start={kst}:end={ked},asetpts=PTS-STARTPTS[a{idx}]"
+                            )
+                            concat_ins.append(f"[v{idx}][a{idx}]")
+                        else:
+                            concat_ins.append(f"[v{idx}]")
+
+                    if use_aud:
+                        f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=1[outv][outa]")
+                        c += ["-filter_complex", ";".join(f_parts), "-map", "[outv]", "-map", "[outa]"]
+                    else:
+                        f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=0[outv]")
+                        c += ["-filter_complex", ";".join(f_parts), "-map", "[outv]"]
+                else:
+                    c += ["-map", "0:v:0"]
+                    if mute_video:
+                        c += ["-an"]
+                    elif audio_mux_target:
+                        c += ["-map", f"{audio_input_idx}:a:0"]
+                    elif has_audio:
+                        c += ["-map", "0:a:0"]
+
+                if cover_input_idx is not None:
+                    c += ["-map", f"{cover_input_idx}:v:0"]
+
+                if sub_input_idx is not None:
+                    c += [
+                        "-map",
+                        f"{sub_input_idx}:0",
+                        "-c:s",
+                        "mov_text",
+                        "-metadata:s:s:0",
+                        f"language={sub_lang}",
+                    ]
+                    if sub_track_title:
+                        c += [
+                            "-metadata:s:s:0",
+                            f"title={sub_track_title}",
+                            "-metadata:s:s:0",
+                            f"handler_name={sub_track_title}",
+                        ]
+
+                c += ["-map_metadata", str(meta_input_idx), "-map_chapters", str(meta_input_idx)]
+
+                if need_reencode:
+                    c += h264_encode_args(encoder, stream_spec="v:0")
+                    if not mute_video and has_audio:
+                        c += ["-c:a", "aac", "-b:a", "192k"]
+                else:
+                    c += ["-c:v:0", "copy"]
+                    if not mute_video and has_audio:
+                        c += ["-c:a", "copy"]
+
+                if cover_input_idx is not None:
+                    c += ["-c:v:1", "copy", "-disposition:v:1", "attached_pic"]
+
+                c += ["-movflags", "+faststart", out_path]
+                return c
 
             if keep_intervals is not None:
                 job.stage = f"SponsorBlock 智能剪除广告段（保留 {len(keep_intervals)} 段正片）…"
-                n_seg = len(keep_intervals)
-                f_parts: list[str] = []
-                concat_ins: list[str] = []
-                use_aud = has_audio and not mute_video
-                for idx, (kst, ked) in enumerate(keep_intervals):
-                    f_parts.append(
-                        f"[0:v:0]trim=start={kst}:end={ked},setpts=PTS-STARTPTS[v{idx}]"
-                    )
-                    if use_aud:
-                        f_parts.append(
-                            f"[{audio_input_idx}:a:0]atrim=start={kst}:end={ked},asetpts=PTS-STARTPTS[a{idx}]"
+            elif mute_video:
+                job.stage = "导出无声纯画面视频流…"
+            elif need_reencode:
+                enc_tag = f" ({hw_encoder})" if hw_encoder != "libx264" else ""
+                job.stage = f"转换为兼容 H.264 编码{enc_tag}…"
+            elif audio_mux_target:
+                job.stage = "合并高清音视频流…"
+            elif not job.stage or job.stage.startswith(("排队", "Aria2", "HLS")):
+                job.stage = "高速无损封装 MP4…"
+
+            cmd = _build_video_job_cmd(hw_encoder, with_cover=bool(mp4_cover_path))
+
+        try:
+            await run_with_progress(cmd, total_us, job)
+        except MediaError as exc:
+            if not is_audio_mode and mode != "gif" and exc.code == "processing":
+                retried = False
+                if need_reencode and hw_encoder != "libx264":
+                    job.stage = "硬件编码回退软件 H.264 编码…"
+                    try:
+                        await run_with_progress(
+                            _build_video_job_cmd("libx264", with_cover=bool(mp4_cover_path)),
+                            total_us,
+                            job,
                         )
-                        concat_ins.append(f"[v{idx}][a{idx}]")
-                    else:
-                        concat_ins.append(f"[v{idx}]")
-
-                if use_aud:
-                    f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=1[outv][outa]")
-                    cmd += ["-filter_complex", ";".join(f_parts), "-map", "[outv]", "-map", "[outa]"]
-                else:
-                    f_parts.append(f"{''.join(concat_ins)}concat=n={n_seg}:v=1:a=0[outv]")
-                    cmd += ["-filter_complex", ";".join(f_parts), "-map", "[outv]"]
+                        retried = True
+                    except MediaError as sw_exc:
+                        if mp4_cover_path and sw_exc.code == "processing":
+                            await run_with_progress(
+                                _build_video_job_cmd("libx264", with_cover=False),
+                                total_us,
+                                job,
+                            )
+                            retried = True
+                        else:
+                            raise
+                if not retried and mp4_cover_path:
+                    await run_with_progress(
+                        _build_video_job_cmd("libx264" if need_reencode else hw_encoder, with_cover=False),
+                        total_us,
+                        job,
+                    )
+                    retried = True
+                if not retried:
+                    raise
             else:
-                cmd += ["-map", "0:v:0"]
-                if mute_video:
-                    job.stage = "导出无声纯画面视频流…"
-                    cmd += ["-an"]
-                elif audio_mux_target:
-                    job.stage = "合并高清音视频流…"
-                    cmd += ["-map", f"{audio_input_idx}:a:0"]
-                elif has_audio:
-                    cmd += ["-map", "0:a:0?"]
-
-            if sub_input_idx is not None:
-                cmd += [
-                    "-map",
-                    f"{sub_input_idx}:0",
-                    "-c:s",
-                    "mov_text",
-                    "-metadata:s:s:0",
-                    f"language={sub_lang}",
-                ]
-
-            if need_reencode:
-                if not keep_intervals:
-                    job.stage = "转换为兼容 H.264 编码…"
-                cmd += [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "22",
-                    "-pix_fmt",
-                    "yuv420p",
-                ]
-                if not mute_video and has_audio:
-                    cmd += ["-c:a", "aac", "-b:a", "192k"]
-                cmd += ["-movflags", "+faststart", out_path]
-            else:
-                if not job.stage or job.stage.startswith(("排队", "Aria2", "HLS")):
-                    job.stage = "高速无损封装 MP4…"
-                cmd += ["-c:v", "copy"]
-                if not mute_video and has_audio:
-                    cmd += ["-c:a", "copy"]
-                cmd += ["-movflags", "+faststart", out_path]
-
-        await run_with_progress(cmd, total_us, job)
+                raise
         job.stage = "校验文件、音视频轨与时长…"
         job.progress_pct = 99
         await verify_media_output(
@@ -1547,7 +2076,7 @@ def _job_ext_for_mode(mode: str) -> str:
 
 @router.post("/jobs", response_model=TranscodeJobStatus)
 async def create_transcode_job(req: TranscodeJobCreateRequest) -> TranscodeJobStatus:
-    if req.subtitle_token and not req.mode.endswith("_mp4"):
+    if (req.subtitle_token or req.secondary_subtitle_token) and not req.mode.endswith("_mp4"):
         raise HTTPException(400, "仅 MP4 输出支持内封字幕")
     request_id = req.request_id or uuid.uuid4().hex
     fingerprint = hashlib.sha256(req.model_dump_json().encode()).hexdigest()
@@ -1709,30 +2238,33 @@ async def download_gallery_zip(
         if not entry:
             expired_status = 410
             return None
-        try:
-            validate_public_url(entry.target_url)
-        except ValueError:
-            return None
         async with sem:
-            async with entry.client(30.0) as client:
+            local_expired = 0
+            for cand_url in entry.candidate_urls():
                 try:
-                    r = await client.get(entry.target_url, headers=entry.headers)
-                    if r.status_code in (403, 404, 410):
-                        # Older, untyped proxy entries use 502 for incomplete ZIPs.
-                        # The explicit reason lets updated clients refresh either form.
-                        if entry.content_type == "application/octet-stream":
-                            expired_status = expired_status or 502
-                        else:
-                            expired_status = 410
-                    if r.status_code == 200 and r.content:
-                        received += 1
-                        ext = _gallery_ext(r.headers.get("content-type", ""), r.content, live)
-                        if ext:
-                            async with decoders:
-                                if await asyncio.to_thread(gallery_decodes, r.content, ext):
-                                    return r.content, ext
-                except (httpx.HTTPError, ValueError):
-                    return None
+                    validate_public_url(cand_url)
+                except ValueError:
+                    continue
+                async with entry.client_for(cand_url, 30.0) as client:
+                    try:
+                        r = await client.get(cand_url, headers=entry.headers)
+                        if r.status_code in (403, 404, 410):
+                            # Older, untyped proxy entries use 502 for incomplete ZIPs.
+                            # The explicit reason lets updated clients refresh either form.
+                            local_expired = (local_expired or 502) if entry.content_type == "application/octet-stream" else 410
+                            continue
+                        if r.status_code == 200 and r.content:
+                            ext = _gallery_ext(r.headers.get("content-type", ""), r.content, live)
+                            if ext:
+                                async with decoders:
+                                    if await asyncio.to_thread(gallery_decodes, r.content, ext):
+                                        received += 1
+                                        return r.content, ext
+                            received += 1
+                    except (httpx.HTTPError, ValueError):
+                        continue
+            if local_expired:
+                expired_status = expired_status or local_expired
         return None
 
     buf = io.BytesIO()

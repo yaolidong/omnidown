@@ -1,6 +1,7 @@
 """Drive the actual PWA against a small, deterministic in-process server."""
 import os
 import shutil
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -27,7 +28,7 @@ def sample():
 
 
 @pytest.fixture(scope="module")
-def browser():
+def chromium_launch():
     with sync_playwright() as pw:
         mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         executable = os.getenv("CHROME_BIN") or shutil.which("google-chrome")
@@ -37,9 +38,15 @@ def browser():
             if os.getenv("CI"):
                 pytest.fail("Install Chromium with playwright install chromium")
             pytest.skip("Chromium unavailable")
-        instance = pw.chromium.launch(executable_path=executable)
-        yield instance
-        instance.close()
+        yield pw.chromium, executable
+
+
+@pytest.fixture(scope="module")
+def browser(chromium_launch):
+    chromium, executable = chromium_launch
+    instance = chromium.launch(executable_path=executable)
+    yield instance
+    instance.close()
 
 
 @pytest.fixture
@@ -87,6 +94,10 @@ def origin(monkeypatch):
 @pytest.fixture
 def web(browser, origin):
     context = browser.new_context(service_workers="block", viewport={"width": 390, "height": 844})
+    yield from serve_web(context, origin)
+
+
+def serve_web(context, origin):
     page = context.new_page()
     page.set_default_timeout(3000)
     calls, errors = [], []
@@ -128,6 +139,97 @@ def extract(page):
 
 
 SOURCE_KEY = '[["media:main",["mp4","1080p","source"]]]'
+
+
+def test_search_queue_combines_terms_and_status_without_searching_query_parameters(web):
+    page, config, _ = web
+    config['items'] = [
+        {**sample(), 'author': 'Alice', 'title': 'Ocean Light', 'source_url': 'https://example.org/t1?sig=hidden-value'},
+        {**sample(), 'author': '田野', 'title': '冬至', 'task_id': 't2'},
+    ]
+    extract(page)
+    search = page.get_by_role('searchbox', name='搜索队列')
+    search.fill('alice LIGHT')
+    expect(page.locator('.task-card')).to_have_count(1)
+    expect(page.locator('.task-card')).to_contain_text('Ocean Light')
+    search.fill('hidden-value')
+    expect(page.locator('.task-card')).to_have_count(0)
+    expect(page.locator('#queue-empty')).to_contain_text('未找到匹配的任务')
+    search.fill('田野')
+    page.locator('[data-filter="completed"]').click()
+    expect(page.locator('.task-card')).to_have_count(0)
+    page.locator('[data-filter="all"]').click()
+    expect(page.locator('.task-card')).to_have_count(1)
+    search.fill('')
+    expect(page.locator('.task-card')).to_have_count(2)
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def test_subscription_never_serializes_a_temporary_share_url(web):
+    page, config, _ = web
+    share = 'https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9?xsec_token=private-fixture'
+    config['items'] = [{**sample(), 'platform':'xiaohongshu', 'source_url':share, 'resolved_url':share}]
+    page.locator('#url-input').fill(share)
+    page.locator('#btn-extract').click()
+    page.wait_for_function("() => localStorage.getItem('omnidown_queue_v3')?.includes('6411cf99')")
+    assert not page.evaluate('Object.values(localStorage).some(s => s.includes("private-fixture"))')
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_short_note_link_and_failure_messages_keep_signatures_out_of_history(web, failed):
+    page, config, _ = web
+    source = 'https://xhslink.com/o/note42'
+    signed = source + '?xsec_token=ephemeral-test-value'
+    def serve(path, route):
+        if path != '/api/v1/extract':
+            return False
+        assert route.request.post_data_json['text'] == signed
+        if failed:
+            route.fulfill(json={'items': [], 'errors': [{'url': signed, 'platform': 'xiaohongshu',
+                'error': '无法解析 ' + signed, 'hint': '重试 ' + signed}]})
+        else:
+            route.fulfill(json={'items': [dict(sample(), platform='xiaohongshu', source_url=signed,
+                resolved_url='https://xhslink.cn/o/note42?xsec_token=ephemeral-test-value')], 'errors': []})
+        return True
+    config['handler'] = serve
+    page.locator('#url-input').fill(signed)
+    page.locator('#btn-extract').click()
+    page.wait_for_function("() => localStorage.omnidown_queue_v3?.includes('note42')")
+    assert not page.evaluate('Object.values(localStorage).some(s => s.includes("ephemeral-test-value"))')
+    page.reload()
+    saved = page.evaluate('JSON.parse(localStorage.omnidown_queue_v3)[0]')
+    assert saved['source_url'] == source
+    if failed:
+        assert saved['_error'] and saved['error']
+    else:
+        assert saved['resolved_url'] == 'https://xhslink.cn/o/note42'
+        assert saved['variants'][0]['download_url'] == sample()['variants'][0]['download_url']
+
+
+def test_subscription_panel_queues_only_selected_work_and_does_not_clear_draft(web):
+    page, config, calls = web
+    url = 'https://www.douyin.com/video/7290000000000000001'
+    queued = []
+    def handle(path, route):
+        if path == '/api/v1/subscriptions':
+            route.fulfill(json=[{'id':1, 'url':'https://www.douyin.com/user/fixture', 'result':'ok', 'checked_at':1,
+                                 'added':2, 'pending':[url, url[:-1] + '2']}])
+            return True
+        if path == '/api/v1/extract':
+            queued.append(route.request.post_data_json['text'])
+        return False
+    config['handler'] = handle
+    assert not any('subscriptions' in path for path, _ in calls)
+    page.locator('#url-input').fill('正在编辑的地址')
+    page.locator('#btn-subscriptions').click()
+    panel = page.locator('#modal-subscriptions')
+    panel.get_by_role('checkbox').first.check()
+    panel.get_by_role('button', name='加入解析队列').click()
+    expect(panel).to_be_hidden()
+    expect(page.locator('.task-card')).to_have_count(1)
+    expect(page.locator('#url-input')).to_have_value('正在编辑的地址')
+    assert queued == [url]
+    assert not any(path.endswith('/stream') for path, _ in calls)
 
 
 def test_two_tabs_keep_additions_progress_and_deletion(web):
@@ -321,6 +423,65 @@ def test_stale_tab_removal_during_active_download(web, explicit_remove):
         expect(other.locator('.task-card')).to_have_count(0)
     else:
         expect(other.locator('[data-action="confirm-save"]')).to_be_visible()
+
+
+@pytest.mark.parametrize('members', [('main',) * 4, ('one', 'one', 'two', 'one'), (None,) * 4])
+def test_bili_codec_delivery(web, members):
+    page, config, _ = web
+    item = config['items'][0]
+    item.update(platform='bilibili', source_url='https://www.bilibili.com/video/BV1234567890',
+                archived_outputs=[SOURCE_KEY], variants=[
+                    dict(id=str(i), label=c, quality='720p' if i == 3 else '1080p', format='mp4',
+                         vcodec=c, member_id=members[i], audio_id='a', download_url=f'/api/v1/stream?token=v{i}')
+                    for i, c in enumerate(['avc1.64', 'hev1', 'av01', 'avc1'])])
+    marks = []
+
+    def serve(path, route):
+        if path.endswith('/mark'):
+            marks.append(route.request.post_data_json['output_key'])
+
+    config['handler'] = serve
+    extract(page)
+    batch = page.locator('#btn-download-all')
+    expect(batch).to_be_enabled(timeout=1000)
+    for i in range(3):
+        if i:
+            page.locator('[data-action="select-format"]').select_option(str(i))
+        with page.expect_download():
+            batch.click()
+        page.locator('[data-action="confirm-save"]').click()
+        if members[0] == 'main':
+            expect(page.locator('.task-card.is-done')).to_have_count(1)
+            assert marks == ['[["media:main",["mp4","1080p","source","avc1.64","a"]]]']
+            page.locator('#btn-clear-history').click()
+            item.update(archived_outputs=marks.copy(), task_id='fresh')
+            extract(page)
+            expect(batch).to_be_disabled()
+            page.locator('[data-action="select-format"]').select_option('1')
+            expect(batch).to_be_enabled()
+            return
+        if members[0] and i == 2:
+            expect(page.locator('.task-card.is-done')).to_have_count(1)
+            assert len(marks) == 1 and 'hev1' in marks[0] and 'av01' in marks[0]
+        else:
+            expect(page.locator('.task-card.is-done')).to_have_count(0)
+            assert not marks
+
+
+@pytest.mark.parametrize('change', ['partial', 'manual', 'track', 'codec'])
+def test_bili_exact_skip_requires_complete_automatic_match(web, change):
+    page, config, _ = web
+    item = config['items'][0]
+    item.update(platform='bilibili', archived_outputs=['[["media:main",["mp4","1080p","source","avc1","a"]]]'])
+    item['variants'][0].update(member_id='main', vcodec='hev1' if change == 'codec' else 'avc1',
+                               audio_id='b' if change == 'track' else 'a')
+    item['variants'][1].update(member_id='main')
+    if change == 'partial':
+        item['raw_metadata'] = {'clip_count': 2}
+    if change == 'manual':
+        page.locator('[data-preset="manual"]').click()
+    extract(page)
+    expect(page.locator('#btn-download-all')).to_be_enabled(timeout=900)
 
 
 def test_browser_archive_key_round_trip(web, tmp_path, monkeypatch):
@@ -548,6 +709,44 @@ def test_manual_and_batch_use_the_same_choice(web):
     assert sum(path.endswith("/mark") for path, _ in calls) == 1
 
 
+def test_site_preset_survives_reload_allows_explicit_choice_and_reset(web):
+    page, config, _ = web
+    config['items'][0]['platform'] = 'bilibili'
+    page.locator('#btn-open-prefs').click()
+    page.locator('#site-presets summary').click()
+    site = page.locator('[data-site-preset="bilibili"]')
+    site.select_option('audio')
+    page.locator('#btn-save-prefs').click()
+    page.reload()
+    extract(page)
+    primary = page.locator('.task-card .is-primary').first
+    expect(primary).to_contain_text('MP3')
+    page.locator('.task-card select').first.select_option(index=1)
+    expect(primary).to_contain_text('720p')
+    page.locator('#btn-open-prefs').click()
+    page.locator('#site-presets').evaluate('el => el.open = true')
+    expect(site).to_have_value('audio')
+    site.select_option('')
+    page.locator('#btn-save-prefs').click()
+    expect(primary).to_contain_text('720p')
+    config['items'][0]['task_id'] = 'new'
+    extract(page)
+    expect(primary).to_contain_text('1080p')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def test_manual_site_is_excluded_from_automatic_download(web):
+    page, config, calls = web
+    config['items'][0]['platform'] = 'twitter_x'
+    page.evaluate('''() => localStorage.setItem('omnidown_prefs_v3', JSON.stringify({
+        autoDownload: true, preset: 'best', sitePresets: { twitter_x: 'manual' }
+    }))''')
+    page.reload()
+    extract(page)
+    expect(page.locator('.task-card .is-primary').first).to_contain_text('1080p')
+    assert not any(path.endswith(('/stream', '/jobs', '/download-ticket')) for path, _ in calls)
+
+
 def test_audio_preset_prioritizes_mp3(web):
     page, _, _ = web
     page.locator('[data-preset="audio"]').click()
@@ -593,6 +792,131 @@ def test_large_handoff_is_not_completion(web, origin):
     expect(page.locator(".task-card.is-done")).to_have_count(0)
     page.locator("#btn-clear-history").click()
     expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
+
+
+@pytest.mark.parametrize('status, change', [
+    (403, {'vcodec': 'hev1', 'id': 'hevc'}), (404, {'audio_id': 'b'}),
+    (410, {'width': 1440}), (410, {'height': 1088}), (410, {}),
+])
+def test_refresh_bili_selection(web, status, change):
+    page, config, calls = web
+    item = config['items'][0]
+    variant = item['variants'][0]
+    variant.update(member_id='main', vcodec='avc1', width=1920, height=1080, audio_id='a')
+    item.update(platform='bilibili', variants=[variant])
+    extract(page)
+    variant.update(change, download_url='/api/v1/stream?token=fresh')
+    if not change:
+        item['variants'].insert(0, dict(variant, vcodec='hev1', download_url='/api/v1/stream?token=wrong'))
+        variant['id'] = 'new-avc'
+
+    def serve(path, route):
+        if path.endswith('/stream') and 'token=1080p' in route.request.url:
+            route.fulfill(status=status, body='expired')
+            return True
+
+    config['handler'] = serve
+    page.locator('#btn-download-all').click()
+    if change:
+        expect(page.locator('.progress-label-text')).to_contain_text('重新选择', timeout=1500)
+    else:
+        expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
+    tokens = [q['token'][0] for p, q in calls if p.endswith('/stream')]
+    assert tokens == (['1080p'] if change else ['1080p', 'fresh'])
+
+
+@pytest.mark.parametrize('expired', [False, True])
+def test_shared_video_url_preserves_selected_audio_through_confirmation(web, expired):
+    page, config, _ = web
+    item = config['items'][0]
+    base = item['variants'][0]
+    item.update(platform='bilibili', variants=[dict(base, id=lang, audio_id=lang, label=lang,
+                                                   member_id='main') for lang in ('zh', 'en')])
+    marked = []
+    def serve(path, route):
+        if path.endswith('/mark'):
+            marked.append(route.request.post_data_json['output_key'])
+        if expired and path.endswith('/stream') and 'token=1080p' in route.request.url:
+            route.fulfill(status=410, body='expired')
+            return True
+    config['handler'] = serve
+    extract(page)
+    picker = page.locator('[data-action="select-format"]')
+    picker.select_option('1')
+    page.wait_for_function('() => JSON.parse(localStorage.omnidown_queue_v3)[0]._selectedChoiceIdx === 1')
+    page.reload()
+    if expired:
+        for v in item['variants']:
+            v['download_url'] = '/api/v1/stream?token=fresh'
+        item['variants'].reverse()
+    with page.expect_download():
+        page.locator('.task-card .is-primary').first.click()
+    confirm = page.locator('[data-action="confirm-save"]')
+    expect(confirm).to_be_visible()
+    expect(picker).to_have_value('0' if expired else '1')
+    page.reload()
+    confirm.click()
+    expect(page.locator('.task-card.is-done')).to_have_count(1)
+    assert marked == ['[["media:main",["mp4","1080p","source","","en"]]]']
+
+
+@pytest.mark.parametrize('count', [2, 1])
+def test_clip_count_browser_restart(chromium_launch, origin, tmp_path, count):
+    chromium, executable = chromium_launch
+
+    def launch():
+        context = chromium.launch_persistent_context(tmp_path, executable_path=executable, service_workers='block')
+        return contextmanager(serve_web)(context, origin)
+
+    with launch() as (page, config, _):
+        item = config['items'][0]
+        item.update(raw_metadata={'clip_count': count, 'private': 'discard'})
+        extract(page)
+        with page.expect_download():
+            page.locator('#btn-download-all').click()
+        expect(page.locator('[data-action="confirm-save"]')).to_be_visible()
+    with launch() as (page, _, calls):
+        page.locator('[data-action="confirm-save"]').click()
+        expect(page.locator('[data-action="confirm-save"]')).to_have_count(0)
+        assert sum(p.endswith('/mark') for p, _ in calls) == int(count == 1)
+        assert page.evaluate('JSON.parse(localStorage.omnidown_queue_v3)[0].raw_metadata') == {'clip_count': count}
+
+
+def test_clip_count_reextract_same_source(web):
+    page, config, calls = web
+    item = config['items'][0]
+    item['raw_metadata'] = {'clip_count': 2}
+    extract(page)
+    item.update(task_id='again', raw_metadata={})
+    extract(page)
+    expect(page.locator('.task-card')).to_have_count(2)
+    with page.expect_download():
+        page.locator('.task-card .is-primary').first.click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('[data-action="confirm-save"]')).to_have_count(0)
+    assert not any(p.endswith('/mark') for p, _ in calls)
+
+
+@pytest.mark.parametrize('metadata', [{}, {'clip_count': 1}])
+def test_clip_count_refresh(web, metadata):
+    page, config, calls = web
+    item = config['items'][0]
+    item['raw_metadata'] = {'clip_count': 2}
+    extract(page)
+    item['raw_metadata'] = metadata
+    item['variants'][0]['download_url'] = '/api/v1/stream?token=fresh'
+
+    def serve(path, route):
+        if path.endswith('/stream') and 'token=1080p' in route.request.url:
+            route.fulfill(status=410, body='expired')
+            return True
+
+    config['handler'] = serve
+    with page.expect_download():
+        page.locator('#btn-download-all').click()
+    page.locator('[data-action="confirm-save"]').click()
+    expect(page.locator('[data-action="confirm-save"]')).to_have_count(0)
+    assert not any(p.endswith('/mark') for p, _ in calls)
 
 
 @pytest.mark.parametrize('status', [410, 502])

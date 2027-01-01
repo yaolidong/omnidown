@@ -7,7 +7,10 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
   private var desktopChannel: FlutterMethodChannel?
   private var vaultChannel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
-  private let keychainService = "com.omnidown.omnidownClient.vault"
+  private let keychain = KeychainVault(
+    service: "com.omnidown.omnidownClient.vault",
+    copyMatching: SecItemCopyMatching, update: SecItemUpdate, add: SecItemAdd
+  )
 
   static func notifyWillTerminate() {
     sharedDesktopChannel?.invokeMethod("onAppWillTerminate", arguments: nil)
@@ -88,7 +91,7 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
           result(nil)
           return
         }
-        let readRes = self.keychainRead(account: key)
+        let readRes = self.keychain.keychainRead(account: key)
         if let errStatus = readRes.errorStatus {
           result(FlutterError(
             code: "keychain_read_failed",
@@ -104,7 +107,16 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
           result(false)
           return
         }
-        result(self.keychainWrite(account: key, value: value))
+        let status = self.keychain.keychainWrite(account: key, value: value)
+        if status == errSecSuccess {
+          result(true)
+        } else {
+          result(FlutterError(
+            code: "keychain_write_failed",
+            message: "Keychain write failed (OSStatus \(status))",
+            details: Int(status)
+          ))
+        }
       case "delete":
         guard let key = args?["key"] as? String, !key.isEmpty else {
           result(false)
@@ -233,44 +245,10 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
     return false
   }
 
-  private func keychainRead(account: String) -> (value: String?, errorStatus: OSStatus?) {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keychainService,
-      kSecAttrAccount as String: account,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitOne,
-    ]
-    var item: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &item)
-    if status == errSecItemNotFound {
-      return (nil, nil)
-    }
-    guard status == errSecSuccess, let data = item as? Data else {
-      return (nil, status)
-    }
-    return (String(data: data, encoding: .utf8), nil)
-  }
-
-  private func keychainWrite(account: String, value: String) -> Bool {
-    guard let data = value.data(using: .utf8) else { return false }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keychainService,
-      kSecAttrAccount as String: account,
-    ]
-    // Always delete + add rather than SecItemUpdate so ad-hoc signed app upgrades
-    // replace stale CDHash ACLs instead of locking out the new build with -25293.
-    SecItemDelete(query as CFDictionary)
-    var insert = query
-    insert[kSecValueData as String] = data
-    return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
-  }
-
   private func keychainDelete(account: String) -> Bool {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keychainService,
+      kSecAttrService as String: keychain.service,
       kSecAttrAccount as String: account,
     ]
     let status = SecItemDelete(query as CFDictionary)
@@ -280,9 +258,55 @@ class MainFlutterWindow: NSWindow, NSDraggingDestination {
   private func keychainDeleteAll() -> Bool {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: keychainService,
+      kSecAttrService as String: keychain.service,
     ]
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecSuccess || status == errSecItemNotFound
+  }
+}
+
+struct KeychainVault {
+  let service: String
+  let copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+  let update: (CFDictionary, CFDictionary) -> OSStatus
+  let add: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+
+  private func query(account: String) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+    ]
+  }
+
+  func keychainRead(account: String) -> (value: String?, errorStatus: OSStatus?) {
+    var request = query(account: account)
+    request[kSecReturnData as String] = true
+    request[kSecMatchLimit as String] = kSecMatchLimitOne
+    var item: CFTypeRef?
+    let status = copyMatching(request as CFDictionary, &item)
+    if status == errSecItemNotFound { return (nil, nil) }
+    guard status == errSecSuccess else { return (nil, status) }
+    guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+      return (nil, errSecDecode)
+    }
+    return (value, nil)
+  }
+
+  func keychainWrite(account: String, value: String) -> OSStatus {
+    // Validate the stored bytes even when the caller skipped a read.
+    let existing = keychainRead(account: account)
+    if let error = existing.errorStatus { return error }
+
+    var item = query(account: account)
+    let data = Data(value.utf8)
+    if existing.value != nil {
+      let changes = [kSecValueData as String: data]
+      let status = update(item as CFDictionary, changes as CFDictionary)
+      // Preserve the original ACL on signing changes (errSecAuthFailed).
+      guard status == errSecItemNotFound else { return status }
+    }
+    item[kSecValueData as String] = data
+    return add(item as CFDictionary, nil)
   }
 }

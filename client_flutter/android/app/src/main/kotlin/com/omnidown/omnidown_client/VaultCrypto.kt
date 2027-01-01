@@ -83,6 +83,13 @@ internal object CookieMerger {
         return false
     }
 
+    // The first-party X request requires both the authenticated session and
+    // its CSRF value. A guest session must not replace an existing login.
+    fun isCompleteLogin(platformId: String, cookieHeader: String): Boolean =
+        cookieHeader.isNotBlank() && (platformId != "twitter_x" ||
+            (hasAnyAuthCookie(cookieHeader, listOf("auth_token")) &&
+                hasAnyAuthCookie(cookieHeader, listOf("ct0"))))
+
     fun hostMatchesAllowed(
         currentHost: String?,
         allowedDomains: List<String>,

@@ -9,8 +9,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_service.dart';
+import 'client_update.dart';
 import 'credential_vault.dart';
 import 'models.dart';
+import 'offline_extractor.dart';
 import 'sidecar_manager.dart';
 import 'ui_theme.dart';
 
@@ -67,6 +69,55 @@ class _QueueEntry {
       : media = null,
         error = e,
         id = 'err_${DateTime.now().microsecondsSinceEpoch}';
+
+  // Store only a replayable page URL. Unknown query parameters may be
+  // capabilities, and stripping them could select a different video.
+  static String? retryUrl(String raw) {
+    if (raw.length > 4096 || RegExp(r'\s').hasMatch(raw)) return null;
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !const {'http', 'https'}.contains(uri.scheme) ||
+        uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.hasFragment) {
+      return null;
+    }
+    if (!uri.hasQuery) return uri.toString();
+    bool belongsTo(String domain) =>
+        uri.host == domain || uri.host.endsWith('.$domain');
+    try {
+      final fields = uri.queryParametersAll;
+      if ((belongsTo('x.com') || belongsTo('twitter.com')) &&
+          fields.keys.every(const {'s', 't', 'AN'}.contains)) {
+        return uri.toString().split('?').first;
+      }
+      if (fields.length != 1 || fields.values.single.length != 1) return null;
+      final value = fields.values.single.single;
+      if (belongsTo('bilibili.com') && fields.containsKey('p') &&
+          RegExp(r'^[1-9][0-9]{0,5}$').hasMatch(value)) {
+        return uri.toString();
+      }
+      if (belongsTo('youtube.com') && fields.containsKey('v') &&
+          RegExp(r'^[a-zA-Z0-9_-]{11}$').hasMatch(value)) {
+        return uri.toString();
+      }
+    } on FormatException {
+      return null;
+    }
+    return null;
+  }
+}
+
+Future<void> handleDownloadPause(
+  ExtractedMedia item,
+  DownloadCancelToken token,
+  DownloadPausedException paused,
+  Future<void> Function() discard,
+) async {
+  // A cancel can arrive while the transfer is awaiting cache cleanup.
+  if (token.isCanceled) return discard();
+  item.isPaused = true;
+  item.lastPauseResumable = paused.resumable;
+  item.statusText = paused.resumable
+      ? '已暂停，继续时将核对文件'
+      : '已暂停（该站点不支持断点续传，恢复将重新下载）';
 }
 
 class HomePage extends StatefulWidget {
@@ -97,6 +148,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static const _prefAutoDlKey = 'omnidown_auto_download';
   static const _prefH264Key = 'omnidown_force_h264';
   static const _prefConcurrencyKey = 'omnidown_max_concurrency';
+  static const _prefRangesKey = 'omnidown_parallel_ranges';
+  static const _prefSitesKey = 'omnidown_site_presets';
   static const _prefHistoryKey = 'omnidown_history_v2';
   static const _prefLocalCookiesKey = 'omnidown_local_cookies_v1';
 
@@ -104,6 +157,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final FocusNode _inputFocus = FocusNode();
   final OmniDownSidecarManager _sidecar = OmniDownSidecarManager();
   final CredentialVault _vault = const CredentialVault();
+  Future<void>? _startupCredentials;
+  bool _waitingForSettings = false;
+  bool _loginInProgress = false;
+  bool _keyUnreadable = false;
+  bool _cookiesUnreadable = false;
+  final _sessionCookies = <String, String>{};
   late final AppLifecycleListener _lifecycleListener;
   late OmniDownApiService _api;
 
@@ -122,6 +181,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _namingTemplate = '{author}_{title}';
   bool _organizeByPlatform = false;
   int _maxConcurrency = 2;
+  bool _parallelRanges = false;
+  Map<String, String> _sitePresets = {};
+  String? _queueSearch;
+
+  String _presetFor(ExtractedMedia item) => _sitePresets[item.platform] ?? _preset;
   bool _alwaysOnTop = false;
   bool _compactMode = false;
 
@@ -149,7 +213,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (mounted) setState(() => _inputFocused = _inputFocus.hasFocus);
     });
     _api = OmniDownApiService(OmniDownApiService.defaultBaseUrl());
-    _initStateAsync();
+    _startupCredentials = _initStateAsync();
+    unawaited(_startupCredentials!.then((_) {
+      _startupCredentials = null;
+      return _finishStartup();
+    }));
   }
 
   Future<void> _shutdownGracefully() async {
@@ -210,6 +278,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final savedAuto = prefs.getBool(_prefAutoDlKey);
     final savedH264 = prefs.getBool(_prefH264Key);
     final savedConc = prefs.getInt(_prefConcurrencyKey);
+    final savedSites = <String, String>{};
+    try {
+      final values = jsonDecode(prefs.getString(_prefSitesKey) ?? '{}');
+      if (values is Map) {
+        for (final site in CredentialVault.allowedPlatformIds) {
+          if (const ['best', 'audio', 'manual'].contains(values[site])) {
+            savedSites[site] = values[site];
+          }
+        }
+      }
+    } on FormatException {
+      // Ignore only the malformed preferences, preserving the queue.
+    }
     final savedHistory = prefs.getString(_prefHistoryKey);
     final loadedItems = <_QueueEntry>[];
     if (savedHistory != null && savedHistory.isNotEmpty) {
@@ -218,6 +299,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         for (final entry in rawList) {
           if (entry is Map<String, dynamic>) {
             try {
+              if (entry.containsKey('failed_extract_url')) {
+                final raw = entry['failed_extract_url'];
+                final url = raw is String ? _QueueEntry.retryUrl(raw) : null;
+                if (url != null) {
+                  final login = entry['needs_auth'] == true;
+                  loadedItems.add(_QueueEntry.error(ExtractErrorItem(
+                    url: url,
+                    platform: OfflineExtractor.detectPlatform(url),
+                    error: login ? '上次解析需要登录或验证' : '上次解析失败',
+                    hint: '可点「重试失败」重新解析。',
+                  )));
+                }
+                continue;
+              }
               final media = ExtractedMedia.fromJson(entry);
               if (!entry.containsKey('delivered')) {
                 media.isCompleted = media.alreadyDownloaded = false;
@@ -259,6 +354,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (savedConc != null && savedConc >= 1 && savedConc <= 5) {
           _maxConcurrency = savedConc;
         }
+        _parallelRanges = prefs.getBool(_prefRangesKey) ?? false;
+        _sitePresets = savedSites;
         _queue.addAll(loadedItems);
       });
     }
@@ -269,49 +366,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     if (loadedItems.isNotEmpty) await _persistHistory();
     if (!mounted) return;
-    final savedApiKey = await _vault.loadApiKeyForServer(_api.baseUrl);
-    final savedLocalCookies = await _vault.loadLocalCookies();
-    final pendingLogin = await _vault.consumePendingWebLogin();
-    var pendingVaultSaved = true;
-    if (pendingLogin != null && pendingLogin.platform != null) {
-      savedLocalCookies[pendingLogin.platform!] = pendingLogin.cookie;
-      pendingVaultSaved = await _vault.saveLocalCookies(savedLocalCookies);
-    }
-    if (mounted &&
-        ((savedApiKey != null && savedApiKey.isNotEmpty) ||
-            savedLocalCookies.isNotEmpty)) {
+    final startupApi = _api;
+    final savedKey = await _vault.readServerKey(startupApi.baseUrl);
+    final savedCookies = await _vault.readLocalCookies();
+    if (!mounted) return;
+    if (startupApi == _api) {
       setState(() {
-        if (savedApiKey != null && savedApiKey.isNotEmpty) {
-          _api.apiKey = savedApiKey;
-        }
-        if (savedLocalCookies.isNotEmpty) {
-          _api.localCookies = savedLocalCookies;
-        }
+        _keyUnreadable = !savedKey.readable;
+        _cookiesUnreadable = savedCookies == null;
+        startupApi.apiKey = savedKey.key;
+        startupApi.localCookies = {...?savedCookies, ...startupApi.localCookies};
       });
     }
+  }
+
+  Future<void> _finishStartup() async {
+    if (!mounted) return;
+    final pendingLogin = await _vault.consumePendingWebLogin();
     if (mounted && pendingLogin != null && pendingLogin.platform != null) {
       final spec = CredentialVault.platformById(pendingLogin.platform!);
-      final label = spec?.label ?? pendingLogin.platform!;
-      var syncedServer = false;
-      String? syncError;
-      if (!_api.isStandaloneMode) {
-        try {
-          await _api.saveServerCookie(
-              pendingLogin.platform!, pendingLogin.cookie);
-          syncedServer = true;
-        } catch (e) {
-          syncError = '$e';
-        }
-      }
-      if (!pendingVaultSaved) {
-        _showSnack('已恢复 $label 登录凭证，但系统安全存储写入失败（仅本次会话有效）', isError: true);
-      } else if (!_api.isStandaloneMode && syncedServer) {
-        _showSnack('已恢复 $label 登录凭证并同步服务端');
-      } else if (!_api.isStandaloneMode && syncError != null) {
-        _showSnack('已恢复 $label 登录凭证（已存本机；同步服务端失败：$syncError）', isError: true);
-      } else {
-        _showSnack('已恢复 $label 登录凭证');
-      }
+      if (spec != null) await _storeLogin(spec, pendingLogin.cookie);
     }
     if (!mounted) return;
     _setupAndroidShareChannel();
@@ -333,20 +407,38 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   // Serialize writes so an older progress update cannot overwrite a completion.
-  Future<void> _persistHistory() {
-    return _historyWrites = _historyWrites.then((_) async {
+  Future<void> saveQueueCheckpoint() {
+    final write = _historyWrites.then((_) async {
       final prefs = await SharedPreferences.getInstance();
       var completed = 0;
-      final rows = <Map<String,dynamic>>[];
+      final rows = <Map<String, dynamic>>[];
       for (final entry in _queue) {
         final item = entry.media;
-        if (item == null || (item.canClearHistory && ++completed > 60)) continue;
-        rows.add(item.toJson());
+        if (item == null) {
+          final err = entry.error!;
+          final url = _QueueEntry.retryUrl(err.url);
+          if (url != null) {
+            rows.add({
+              'failed_extract_url': url,
+              if (CredentialVault.looksLikeLoginError(err.error, err.hint))
+                'needs_auth': true,
+            });
+          }
+        } else if (!item.canClearHistory || ++completed <= 60) {
+          rows.add(item.toJson());
+        }
       }
       if (!await prefs.setString(_prefHistoryKey, jsonEncode(rows))) {
-        throw const FileSystemException('Cannot persist queue');
+        throw const DownloadFailure('无法保存任务进度，请检查空间后重试');
       }
-    }).catchError((Object _) {
+    });
+    // Exports must see failures, but a failed write must not block later writes.
+    _historyWrites = write.catchError((Object _) {});
+    return write;
+  }
+
+  Future<void> _persistHistory() {
+    return saveQueueCheckpoint().catchError((Object _) {
       if (!_historyWarning) _showSnack('无法保存任务记录，退出后可能需要重新解析', isError:true);
       _historyWarning = true;
     });
@@ -431,7 +523,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final text = (data?.text ?? '').trim();
       if (text.isEmpty || text == _lastSeenClipboard) return;
       final hasSupported = RegExp(
-        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|v\.kuaishou\.com|www\.kuaishou\.com|weibo\.com|m\.weibo\.cn|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|www\.bilibili\.com|b23\.tv)',
+        r'https?://(v\.douyin\.com|www\.douyin\.com|www\.iesdouyin\.com|xhslink\.com|xhslink\.cn|www\.xiaohongshu\.com|rednote\.com|v\.kuaishou\.com|www\.kuaishou\.com|weibo\.com|m\.weibo\.cn|x\.com|twitter\.com|t\.co|youtube\.com|youtu\.be|bilibili\.com|www\.bilibili\.com|b23\.tv|mp\.weixin\.qq\.com|channels\.weixin\.qq\.com)',
         caseSensitive: false,
       ).hasMatch(text);
       if (hasSupported && mounted) {
@@ -478,6 +570,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await prefs.setBool(_prefAutoDlKey, _autoDownload);
     await prefs.setBool(_prefH264Key, _forceH264);
     await prefs.setInt(_prefConcurrencyKey, _maxConcurrency);
+    await prefs.setBool(_prefRangesKey, _parallelRanges);
+    await prefs.setString(_prefSitesKey, jsonEncode(_sitePresets));
   }
 
   void _showSnack(String message, {bool isError = false}) {
@@ -496,7 +590,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     String? overrideText,
     bool explicit = false,
     bool clearInput = true,
-    Map<String, String>? scopedCookies,
   ]) async {
     final text = (overrideText ?? _inputCtrl.text).trim();
     if (text.isEmpty) {
@@ -517,14 +610,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         text,
         preset: _preset,
         forceH264: requestedH264,
-        scopedCookies: scopedCookies,
       );
       if (!mounted) return false;
       if (api != _api) {
         _showSnack('服务设置已更改，请重新解析');
         return false;
       }
+      // Replace answered links in the same history write as their new results.
+      // A network failure or a missing batch result leaves the old card intact.
+      final answered = {
+        for (final err in result.errors) err.url,
+        for (final item in result.items) item.sourceUrl,
+      };
       setState(() {
+        _queue.removeWhere((e) => e.error != null && answered.contains(e.error!.url));
         for (final err in result.errors) {
           _queue.insert(0, _QueueEntry.error(err));
         }
@@ -551,8 +650,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 : '成功解析 ${result.items.length} 个任务', isError: blocked);
         if (_autoDownload && _preset != 'manual') {
           for (final item in result.items) {
-            if (blocked && item.selectedOutput(_preset, item.selectedIndex)?.isVideo == true) continue;
-            if (!item.shouldSkipOutput(_preset,
+            final preset = _presetFor(item);
+            if (preset == 'manual') continue;
+            if (blocked && item.selectedOutput(preset, item.selectedIndex)?.isVideo == true) continue;
+            if (!item.shouldSkipOutput(preset,
                 explicit: explicit, forceH264: _forceH264, album: _isAndroid,
                 history: _queue.map((e) => e.media).whereType<ExtractedMedia>())) {
               _downloadDefault(item);
@@ -560,7 +661,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
         }
       } else if (result.errors.isNotEmpty) {
-        _showSnack('常规解析受限，可点击卡片上的「UGE 深度嗅探」', isError: true);
+        _showSnack(
+          api.isStandaloneMode || result.usedOfflineEngine
+              ? '直连解析失败，请查看卡片中的原因和重试建议'
+              : '常规解析受限，可点击卡片上的「UGE 深度嗅探」',
+          isError: true,
+        );
       }
       return true;
     } catch (e) {
@@ -593,6 +699,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
       media.parsedService = api.baseUrl;
       setState(() {
+        _queue.removeWhere((e) => e.error?.url == target);
         _queue.insert(0, _QueueEntry.media(media));
       });
       await _persistHistory();
@@ -736,8 +843,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   bool _downloadDefault(ExtractedMedia item) {
     final selected = item.selectedIndex;
-    final choice = item.selectedOutput(_preset, selected);
-    if (selected == null && _preset != 'audio' &&
+    final preset = _presetFor(item);
+    final choice = item.selectedOutput(preset, selected);
+    if (selected == null && preset != 'audio' &&
         item.mediaKind == 'gallery' && item.gallery.isNotEmpty) {
       if (_isAndroid || item.zipDownloadUrl == null) {
         return _saveAllGalleryToAlbum(item);
@@ -867,30 +975,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   bool _backgroundWarning = false;
 
-  // Normal progress writes report errors but swallow them. Publication and
-  // receipt retirement both need a confirmed history write, in the same queue.
-  Future<void> _exportCheckpoint() {
-    final write = _historyWrites.then((_) async {
-      final prefs = await SharedPreferences.getInstance();
-      var completed = 0;
-      final rows = <Map<String, dynamic>>[];
-      for (final entry in _queue) {
-        final item = entry.media;
-        if (item == null || (item.canClearHistory && ++completed > 60)) continue;
-        rows.add(item.toJson());
-      }
-      if (!await prefs.setString(_prefHistoryKey, jsonEncode(rows))) {
-        throw const DownloadFailure('无法保存导出进度，请检查空间后重试');
-      }
-    });
-    _historyWrites = write.catchError((Object _) {});
-    return write;
-  }
-
   Future<void> _releaseExport(String key, String path, {bool cancel = false}) async {
     final args = {'path': path, 'transferKey': key};
     try {
-      await _exportCheckpoint();
+      await saveQueueCheckpoint();
       if (cancel) await _mediaChannel.invokeMethod('discardExport', args);
       await _mediaChannel.invokeMethod('forgetExport', args);
     } on Exception {
@@ -995,9 +1083,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           try {
             final activeVariant = item.savingGallery
                 ? null
-                : item.variants
-                    .where((v) => v.downloadUrl == item.activeDownloadUrl)
-                    .firstOrNull;
+                : item.variantForUrl(item.activeDownloadUrl!);
             item.pendingExport = await api.downloadToDevice(
               relativeOrFullUrl: item.activeDownloadUrl!,
               relativeTargetPath: relative,
@@ -1009,6 +1095,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               isVideo: item.activeIsVideo,
               dashAudioUrl: activeVariant?.dashAudioUrl,
               isHls: activeVariant?.isHls ?? false,
+              parallelRanges: _parallelRanges && !item.savingGallery,
               extraHeaders: item.directHeaders,
               customJobPayload: item.activeJobPayload,
               onProgress: (progress, label) {
@@ -1039,7 +1126,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         final key = item.transferKey;
         final path = item.pendingExport!;
         if (publish) {
-          await _exportCheckpoint();
+          await saveQueueCheckpoint();
         } else {
           await _persistHistory();
         }
@@ -1078,11 +1165,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await _recordDelivery(item, api, outputKey);
       }
     } on DownloadPausedException catch (paused) {
-      item.isPaused = true;
-      item.lastPauseResumable = paused.resumable;
-      item.statusText = paused.resumable
-          ? '已暂停，继续时将核对文件'
-          : '已暂停（该站点不支持断点续传，恢复将重新下载）';
+      if (token.isCanceled) completedExport = null;
+      await handleDownloadPause(item, token, paused, () => _discard(item, api));
     } on DownloadCanceledException {
       completedExport = null;
       await _discard(item, api);
@@ -1177,15 +1261,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             (e.media != null && _canRetryFailedMedia(e.media!)))
         .toList();
     if (failedEntries.isEmpty) return;
-    final errorEntries = <_QueueEntry>[];
-    final errorUrls = <String>[];
+    final errorUrls = <String>{};
     var mediaRetried = 0;
     var cancelsRetried = 0;
     for (final entry in failedEntries) {
       if (entry.error != null) {
-        errorEntries.add(entry);
-        final u = entry.error!.url;
-        if (!errorUrls.contains(u)) errorUrls.add(u);
+        errorUrls.add(entry.error!.url);
       } else if (entry.media != null) {
         final m = entry.media!;
         if (m.cancelPending) {
@@ -1210,14 +1291,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (errorUrls.isNotEmpty) {
       // Keep original error cards intact until extraction actually succeeds so
       // timeouts/network drops never lose failed URLs; also don't wipe user input.
-      final ok = await _runExtract(errorUrls.join('\n'), false, false);
-      if (ok && mounted) {
-        setState(() {
-          for (final old in errorEntries) {
-            _queue.remove(old);
-          }
-        });
-      }
+      await _runExtract(errorUrls.join('\n'), false, false);
     }
   }
 
@@ -1363,13 +1437,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final info = await _api.diagnostics();
       final dns = switch (info['dns']) {
         'ok' => '正常',
-        'reserved' => '解析到保留地址，请检查服务端网络',
+        'fake_ip' => 'Fake-IP（可用）',
+        'reserved' => '保留地址，请检查服务端网络',
         _ => '无法解析',
       };
       text = [
         'DNS · $dns',
-        for (final name in ['FFmpeg', 'FFprobe', 'aria2', 'Chromium'])
+        for (final name in ['FFmpeg', 'FFprobe', 'aria2'])
           '$name · ${info['${name.toLowerCase()}_available'] == true ? '可用' : '未检测到'}',
+        info['chromium_available'] == true
+            ? '深度嗅探浏览器 · 可用'
+            : '深度嗅探浏览器不可用，可在服务端安装 Chrome 或 Edge，或使用浏览器扩展',
         info['js_runtime_available'] == true
             ? '脚本运行环境 · 可用'
             : '缺少脚本运行环境，YouTube 可能无法解析',
@@ -1395,73 +1473,78 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _storeLogin(AuthPlatformSpec spec, String cookie) async {
+    final saved = await _vault.updateLocalCookies({spec.id: cookie});
+    if (!mounted) return;
+    setState(() {
+      if (saved == null) {
+        _sessionCookies[spec.id] = cookie;
+      } else {
+        _sessionCookies.remove(spec.id);
+        _cookiesUnreadable = false;
+      }
+      _api.localCookies = {...(saved ?? _api.localCookies), ..._sessionCookies};
+    });
+    _showSnack(
+      saved == null
+          ? '${spec.label} 安全存储失败，仅本次会话可用'
+          : '${spec.label} 凭证已保存到本机，尚未验证。需要时可在设置中逐站同步',
+      isError: saved == null,
+    );
+  }
+
   Future<bool> _performNativeWebLogin(
     AuthPlatformSpec spec, {
     String? retryUrl,
-    _QueueEntry? errorEntry,
   }) async {
+    final loginApi = _api;
+    if (_loginInProgress) return false;
+    _loginInProgress = true;
     try {
       final res = await _vault.openNativeWebLogin(spec);
       if (res == null || res.cookie.isEmpty) return false;
-      final updated = Map<String, String>.from(_api.localCookies)
-        ..[spec.id] = res.cookie;
-      final vaultSaved = await _vault.saveLocalCookies(updated);
-      if (mounted) {
-        setState(() {
-          _api.localCookies = updated;
-        });
-      }
-
-      var syncedServer = false;
-      String? syncError;
-      if (!_api.isStandaloneMode) {
-        try {
-          await _api.saveServerCookie(spec.id, res.cookie);
-          syncedServer = true;
-        } catch (e) {
-          syncError = '$e';
-        }
-      }
-
-      if (!vaultSaved) {
-        _showSnack(
-          '已登录 ${spec.label}，但系统安全存储写入失败（凭证仅本次会话有效）',
-          isError: true,
-        );
-      } else if (!_api.isStandaloneMode && syncedServer) {
-        _showSnack('已登录 ${spec.label}（${res.count} 项凭证，已加密保存并同步服务端）');
-      } else if (!_api.isStandaloneMode && syncError != null) {
-        _showSnack(
-          '已登录 ${spec.label}（已存本机；同步服务端失败：$syncError）',
-          isError: true,
-        );
-      } else {
-        _showSnack('已登录 ${spec.label}（${res.count} 项凭证，已加密保存）');
-      }
-
-      if (retryUrl != null && mounted) {
-        final ok = await _runExtract(
-          retryUrl,
-          false,
-          false,
-          (!_api.isStandaloneMode && !syncedServer)
-              ? {spec.id: res.cookie}
-              : null,
-        );
-        if (ok && errorEntry != null && mounted) {
-          setState(() => _queue.remove(errorEntry));
-        }
+      await _storeLogin(spec, res.cookie);
+      if (retryUrl != null && mounted && loginApi == _api && _api.isStandaloneMode) {
+        await _runExtract(retryUrl, false, false);
       }
       return true;
-    } catch (e) {
-      _showSnack('登录失败：$e', isError: true);
+    } catch (_) {
+      if (mounted) _showSnack('网页登录失败，请重试', isError: true);
       return false;
+    } finally {
+      _loginInProgress = false;
     }
   }
 
   Future<void> _openSettingsDialog({bool expandAuth = false}) async {
+    final startup = _startupCredentials;
+    if (startup != null) {
+      if (_waitingForSettings) return;
+      _waitingForSettings = true;
+      try {
+        await startup;
+      } finally {
+        _waitingForSettings = false;
+      }
+      if (!mounted) return;
+    }
     final p = OmniPalette.of(widget.isDark);
-    final serverCtrl = TextEditingController(text: _api.baseUrl);
+    final target = _api;
+    if (_keyUnreadable) {
+      final retry = await _vault.readServerKey(target.baseUrl);
+      if (!mounted || target != _api) return;
+      _keyUnreadable = !retry.readable;
+      if (retry.readable) target.apiKey = retry.key;
+    }
+    if (_cookiesUnreadable) {
+      final retry = await _vault.readLocalCookies();
+      if (!mounted || target != _api) return;
+      _cookiesUnreadable = retry == null;
+      if (retry != null) target.localCookies = {...retry, ..._sessionCookies};
+    }
+    final savedKey = target.apiKey ?? '';
+    final savedUrl = target.baseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final serverCtrl = TextEditingController(text: target.baseUrl);
     final apiKeyCtrl = TextEditingController(text: _api.apiKey ?? '');
     final saveDirCtrl = TextEditingController(text: _api.customSaveDir ?? '');
     final tplCtrl = TextEditingController(text: _namingTemplate);
@@ -1471,22 +1554,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     };
     var clearAllLocalCookies = false;
     var showManualPaste = false;
-    var syncManualToServer = !_api.isStandaloneMode;
+    var saving = false;
+    var editingRevision = 0;
+    var lookupFailed = _keyUnreadable;
+    var sheetClosed = false;
+    bool canUseTarget() => mounted && !sheetClosed && !saving &&
+        target == _api && !target.isStandaloneMode && !_keyUnreadable &&
+        !lookupFailed && (target.apiKey ?? '') == savedKey &&
+        serverCtrl.text.trim().replaceFirst(RegExp(r'/+$'), '') == savedUrl &&
+        apiKeyCtrl.text.trim() == savedKey;
     var apiKeyDirty = false;
-    var explicitClearKey = false;
     var settingKeyProgrammatically = false;
     var lookupSeq = 0;
     var pickingDir = false;
     var orgPlatform = _organizeByPlatform;
     var conc = _maxConcurrency;
+    var parallel = _parallelRanges;
+    var editSites = false;
+    final sitePresets = Map.of(_sitePresets);
     var updatingKernel = false;
     var showCookies = expandAuth;
 
     Map<String, dynamic> cookieStatus = {};
     List<dynamic> localBrowsers = [];
-    if (!_api.isStandaloneMode) {
+    if (canUseTarget()) {
       try {
-        final res = await _api.fetchCookieStatus();
+        final res = await target.fetchCookieStatus();
+        if (!canUseTarget()) return;
         cookieStatus = (res['cookies'] as Map<String, dynamic>? ?? {});
         localBrowsers = (res['local_browsers'] as List<dynamic>? ?? []);
       } catch (_) {}
@@ -1495,7 +1589,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     int configuredCookieCount() {
       var n = 0;
       for (final spec in CredentialVault.platforms) {
-        if (cookieStatus[spec.id]?['configured'] == true ||
+        if (canUseTarget() && cookieStatus[spec.id]?['configured'] == true ||
             (_api.localCookies[spec.id]?.isNotEmpty ?? false)) {
           n++;
         }
@@ -1504,8 +1598,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
 
     void Function(void Function())? sheetSetState;
-    var sheetClosed = false;
-    var lastServerCandidate = _api.baseUrl;
+    var lastServerCandidate = savedUrl;
     var lastApiKeyText = apiKeyCtrl.text;
 
     void onApiKeyChanged() {
@@ -1514,7 +1607,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (current == lastApiKeyText) return;
       lastApiKeyText = current;
       apiKeyDirty = true;
-      explicitClearKey = current.trim().isEmpty;
+      editingRevision++;
+      sheetSetState?.call(() {});
     }
 
     void onServerUrlChanged() {
@@ -1523,22 +1617,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       lastServerCandidate = candidate;
       final seq = ++lookupSeq;
       apiKeyDirty = false;
-      explicitClearKey = false;
+      editingRevision++;
+      lookupFailed = false;
       // Clear the previous server's key synchronously before the async vault lookup
       // so clicking Save immediately can never write server A's key under server B.
       settingKeyProgrammatically = true;
       apiKeyCtrl.clear();
       lastApiKeyText = '';
       settingKeyProgrammatically = false;
-      sheetSetState?.call(() {
-        syncManualToServer = candidate.isNotEmpty;
-      });
+      sheetSetState?.call(() {});
       if (candidate.isEmpty) {
         return;
       }
-      unawaited(_vault.loadApiKeyForServer(candidate).then((saved) {
+      unawaited(_vault.readServerKey(candidate).then((saved) {
         if (sheetClosed || seq != lookupSeq || apiKeyDirty) return;
-        final value = saved ?? '';
+        lookupFailed = !saved.readable;
+        final value = saved.key ?? '';
         settingKeyProgrammatically = true;
         apiKeyCtrl.text = value;
         lastApiKeyText = value;
@@ -1581,7 +1675,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             builder: (ctx, setSheetState) {
               sheetSetState = setSheetState;
               final cookieCount = configuredCookieCount();
-              final pendingServerText = serverCtrl.text.trim();
+              final remoteEnabled = canUseTarget();
               final supportsNativeFolderPicker =
                   !kIsWeb &&
                   (defaultTargetPlatform == TargetPlatform.macOS ||
@@ -1633,7 +1727,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             border: Border.all(color: p.hairline),
                           ),
                           child: Text(
-                            'v3.6.1',
+                            'v${const String.fromEnvironment('FLUTTER_BUILD_NAME', defaultValue: '3.6.1')}',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -1645,6 +1739,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 16),
 
+                    const ClientUpdateButton(),
+                    const SizedBox(height: 12),
                     // Group 1: Storage & Naming
                     Container(
                       padding: const EdgeInsets.all(14),
@@ -1758,6 +1854,59 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               ),
                             ],
                           ),
+                          const SizedBox(height: 12),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: OmniTogglePill(
+                              palette: p,
+                              label: '大文件分段下载',
+                              value: parallel,
+                              onChanged: (v) => setSheetState(() => parallel = v),
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text('支持断点校验的直链文件达到 16 MiB 时，最多同时下载 3 段。',
+                              style: TextStyle(fontSize: 11.5, color: p.textSecondary)),
+                          const SizedBox(height: 10),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: OmniMicroPillButton(
+                              palette: p,
+                              icon: editSites ? Icons.expand_less : Icons.expand_more,
+                              label: '按站点设置下载偏好',
+                              onTap: () => setSheetState(() => editSites = !editSites),
+                            ),
+                          ),
+                          if (editSites) ...[
+                            const SizedBox(height: 8),
+                            Text('跟随底部预设，或为各站单独选择。手动模式下不会自动下载。',
+                                style: TextStyle(fontSize: 12, color: p.textSecondary)),
+                            for (final spec in CredentialVault.platforms)
+                              Padding(
+                                key: ValueKey('preset-${spec.id}'),
+                                padding: const EdgeInsets.only(top: 10),
+                                child: Wrap(
+                                  alignment: WrapAlignment.spaceBetween,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  runSpacing: 4,
+                                  children: [
+                                    Text(spec.label, style: TextStyle(fontSize: 13, color: p.textPrimary)),
+                                    OmniSegmentedCapsule<String>(
+                                      palette: p,
+                                      items: const [('default', '跟随'), ('best', '最佳'), ('audio', '音频'), ('manual', '手动')],
+                                      selected: sitePresets[spec.id] ?? 'default',
+                                      onChanged: (v) => setSheetState(() {
+                                        if (v == 'default') {
+                                          sitePresets.remove(spec.id);
+                                        } else {
+                                          sitePresets[spec.id] = v;
+                                        }
+                                      }),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
                         ],
                       ),
                     ),
@@ -1885,6 +2034,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         ),
                                       ),
                                     ),
+                                  if (cookieCount > 0)
+                                    Text('未验证', style: TextStyle(
+                                      fontSize: 10.5, color: p.textSecondary,
+                                    )),
                                   Icon(
                                     showCookies
                                         ? Icons.keyboard_arrow_up_rounded
@@ -1904,19 +2057,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
                                   Text(
-                                    CredentialVault.supportsNativeWebLogin
-                                        ? '公开视频无需登录；遇年龄限制或风控时点「网页登录」自动提取并加密保存，连服务端时自动同步生效。'
-                                        : '凭证通过系统安全存储加密保存；桌面端可直接从本机浏览器一键导入，或手动粘贴并同步至服务端。',
+                                    '网页登录和手动粘贴仅保存到本机。已登录项按保存记录统计，登录有效性尚未验证。'
+                                    '\n${remoteEnabled ? "同步及服务端删除目标：$savedUrl" : target.isStandaloneMode && serverCtrl.text.trim().isEmpty ? "本机直连" : "远端操作已暂停，请先保存地址和密钥"}'
+                                    '${lookupFailed || _cookiesUnreadable ? "\n安全存储暂不可读，请解锁后重新打开设置" : ""}',
                                     style: TextStyle(
                                       fontSize: 11.5,
                                       color: p.textSecondary,
                                     ),
                                   ),
                                   const SizedBox(height: 10),
-                                  if (_isDesktop &&
+                                  if (remoteEnabled && _isDesktop &&
                                       localBrowsers.isNotEmpty) ...[
                                     Text(
-                                      '从本机浏览器一键导入到服务端（含 X / B 站 / YouTube）',
+                                      '从服务端浏览器导入到 $savedUrl（含 X / B 站 / YouTube）',
                                       style: TextStyle(
                                           fontSize: 11.5,
                                           color: p.textSecondary),
@@ -1937,10 +2090,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                           icon: Icons.sync_rounded,
                                           label: lbl,
                                           onTap: () async {
+                                            if (!canUseTarget()) return;
+                                            final revision = editingRevision;
                                             try {
-                                              final r = await _api
+                                              final r = await target
                                                   .importLocalBrowserCookies(
                                                       bid);
+                                              if (!canUseTarget() || revision != editingRevision) return;
                                               if (r['cookies'] is Map &&
                                                   ctx.mounted) {
                                                 setSheetState(() {
@@ -1952,7 +2108,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               _showSnack(
                                                   '已从 $lbl 同步 ${r['total_platforms_imported']} 个平台凭证');
                                             } catch (e) {
-                                              _showSnack('$e', isError: true);
+                                              _showSnack('导入失败，请检查服务端', isError: true);
                                             }
                                           },
                                         );
@@ -1965,34 +2121,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                       final hasLocal =
                                           (_api.localCookies[spec.id]?.isNotEmpty ??
                                               false);
-                                      final hasServer =
+                                      final hasServer = remoteEnabled &&
                                           cookieStatus[spec.id]?['configured'] ==
                                               true;
-                                      final serverMode = !_api.isStandaloneMode;
+                                      final serverMode = remoteEnabled;
                                       final String statusLabel;
                                       final Color statusColor;
-                                      if (serverMode) {
-                                        if (hasServer && hasLocal) {
-                                          statusLabel = '服务端+本机已生效';
-                                          statusColor = p.emerald;
-                                        } else if (hasServer) {
-                                          statusLabel = '服务端已生效';
-                                          statusColor = p.emerald;
-                                        } else if (hasLocal) {
-                                          statusLabel = '仅本机（未同步服务端）';
-                                          statusColor = const Color(0xFFD97706);
-                                        } else {
-                                          statusLabel = '未登录';
-                                          statusColor = p.textMuted;
-                                        }
-                                      } else if (!spec.supportsStandalone) {
-                                        statusLabel = '仅服务端模式可用';
-                                        statusColor = p.textMuted;
-                                      } else if (hasLocal) {
-                                        statusLabel = '本机已登录';
-                                        statusColor = p.emerald;
+                                      if (_sessionCookies.containsKey(spec.id)) {
+                                        statusLabel = '仅本次会话可用';
+                                        statusColor = p.textSecondary;
+                                      } else if (hasLocal || hasServer) {
+                                        final location = hasLocal && hasServer
+                                            ? '本机及服务端'
+                                            : hasLocal ? '本机' : '服务端';
+                                        statusLabel = '$location已保存，未验证';
+                                        statusColor = p.textSecondary;
                                       } else {
-                                        statusLabel = '未登录';
+                                        statusLabel = _cookiesUnreadable ? '本机暂不可读' : '未配置';
                                         statusColor = p.textMuted;
                                       }
                                       final allowWebLogin = CredentialVault
@@ -2041,27 +2186,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                 icon: Icons.login_rounded,
                                                 label: hasLocal ? '重登' : '网页登录',
                                                 onTap: () async {
-                                                  final ok =
-                                                      await _performNativeWebLogin(
-                                                          spec);
-                                                  if (ok && ctx.mounted) {
-                                                    if (!_api.isStandaloneMode) {
-                                                      try {
-                                                        final st = await _api
-                                                            .fetchCookieStatus();
-                                                        if (st['cookies'] is Map) {
-                                                          cookieStatus = Map<
-                                                                  String,
-                                                                  dynamic>.from(
-                                                              st['cookies']
-                                                                  as Map);
-                                                        }
-                                                      } catch (_) {}
-                                                    }
-                                                    if (ctx.mounted) {
-                                                      setSheetState(() {});
-                                                    }
-                                                  }
+                                                  await _performNativeWebLogin(spec);
+                                                  if (ctx.mounted) setSheetState(() {});
                                                 },
                                               ),
                                               const SizedBox(width: 4),
@@ -2073,6 +2199,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                     .cloud_upload_outlined,
                                                 label: '同步服务端',
                                                 onTap: () async {
+                                                  if (!canUseTarget()) return;
+                                                  final revision = editingRevision;
                                                   final ck =
                                                       _api.localCookies[spec.id];
                                                   if (ck == null ||
@@ -2080,9 +2208,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                     return;
                                                   }
                                                   try {
-                                                    final res = await _api
+                                                    final res = await target
                                                         .saveServerCookie(
                                                             spec.id, ck);
+                                                    if (!canUseTarget() || revision != editingRevision) return;
                                                     if (res['cookies'] is Map &&
                                                         ctx.mounted) {
                                                       setSheetState(() {
@@ -2094,80 +2223,52 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                       });
                                                     }
                                                     _showSnack(
-                                                        '已将 ${spec.label} 凭证同步到服务端');
+                                                        '已将 ${spec.label} 凭证同步到 $savedUrl，尚未验证');
                                                   } catch (e) {
-                                                    _showSnack('同步失败：$e',
+                                                    _showSnack('同步失败，请检查 $savedUrl',
                                                         isError: true);
                                                   }
                                                 },
                                               ),
                                               const SizedBox(width: 4),
                                             ],
-                                            if (hasLocal || hasServer)
+                                            if (hasServer || (hasLocal && (remoteEnabled || target.isStandaloneMode)))
                                               InkWell(
                                                 borderRadius:
                                                     BorderRadius.circular(8),
                                                 onTap: () async {
-                                                  var localVaultSaved = true;
+                                                  if (saving || (hasServer && !canUseTarget())) return;
+                                                  final revision = editingRevision;
                                                   if (hasLocal) {
-                                                    final updated =
-                                                        Map<String, String>.from(
-                                                            _api.localCookies)
-                                                          ..remove(spec.id);
-                                                    localVaultSaved = await _vault
-                                                        .saveLocalCookies(
-                                                            updated);
-                                                    await _vault
-                                                        .clearNativeWebCookies(
-                                                            spec);
-                                                    if (mounted) {
-                                                      setState(() {
-                                                        _api.localCookies =
-                                                            updated;
-                                                      });
+                                                    final saved = await _vault.updateLocalCookies(
+                                                      {}, remove: [spec.id],
+                                                    );
+                                                    if (saved == null) {
+                                                      _showSnack('本机删除失败，未删除服务端凭证', isError: true);
+                                                      return;
                                                     }
+                                                    _sessionCookies.remove(spec.id);
+                                                    _api.localCookies = {...saved, ..._sessionCookies};
+                                                    await _vault.clearNativeWebCookies(spec);
                                                   }
-                                                  String? serverErr;
-                                                  if (hasServer && serverMode) {
+                                                  if (ctx.mounted) setSheetState(() {});
+                                                  if (hasServer) {
+                                                    if (!ctx.mounted || !canUseTarget() || revision != editingRevision) return;
                                                     try {
-                                                      final res = await _api
-                                                          .deleteServerCookie(
-                                                              spec.id);
-                                                      if (res['cookies']
-                                                          is Map) {
-                                                        cookieStatus =
-                                                            Map<String,
-                                                                    dynamic>.from(
-                                                                res['cookies']
-                                                                    as Map);
-                                                      }
-                                                    } catch (e) {
-                                                      serverErr = '$e';
+                                                      final res = await target.deleteServerCookie(spec.id);
+                                                      if (!ctx.mounted || !canUseTarget() || revision != editingRevision) return;
+                                                      setSheetState(() {
+                                                        cookieStatus.remove(spec.id);
+                                                        if (res['cookies'] is Map) {
+                                                          cookieStatus = Map<String, dynamic>.from(res['cookies'] as Map);
+                                                        }
+                                                      });
+                                                    } catch (_) {
+                                                      _showSnack('$savedUrl 删除失败', isError: true);
+                                                      return;
                                                     }
                                                   }
-                                                  if (ctx.mounted) {
-                                                    setSheetState(() {});
-                                                  }
-                                                  if (!localVaultSaved &&
-                                                      serverErr != null) {
-                                                    _showSnack(
-                                                      '系统安全存储更新失败，且服务端删除失败：$serverErr',
-                                                      isError: true,
-                                                    );
-                                                  } else if (!localVaultSaved) {
-                                                    _showSnack(
-                                                      '系统安全存储更新失败，${spec.label} 凭证仅本次会话已清除，重启后可能恢复',
-                                                      isError: true,
-                                                    );
-                                                  } else if (serverErr != null) {
-                                                    _showSnack(
-                                                      '本机凭证已清除，但服务端删除失败：$serverErr',
-                                                      isError: true,
-                                                    );
-                                                  } else {
-                                                    _showSnack(
-                                                        '已清除 ${spec.label} 凭证');
-                                                  }
+                                                  _showSnack('已清除 ${spec.label} 凭证');
                                                 },
                                                 child: Padding(
                                                   padding:
@@ -2227,20 +2328,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     ),
                                   ),
                                   if (showManualPaste) ...[
-                                    if (pendingServerText.isNotEmpty)
-                                      SwitchListTile.adaptive(
-                                        contentPadding: EdgeInsets.zero,
-                                        dense: true,
-                                        value: syncManualToServer,
-                                        onChanged: (v) => setSheetState(
-                                            () => syncManualToServer = v),
-                                        title: Text(
-                                          '保存时同步写入当前服务端',
-                                          style: TextStyle(
-                                              fontSize: 12,
-                                              color: p.textPrimary),
-                                        ),
-                                      ),
+                                    const Text('保存后可重新打开设置，按站点选择同步服务端。'),
                                     for (final spec
                                         in CredentialVault.platforms) ...[
                                       const SizedBox(height: 6),
@@ -2284,20 +2372,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _showSnack('服务地址只能包含 HTTP(S) 地址和路径，不要加入密钥或查询参数',isError:true);
                             return;
                           }
-                          String? newKey;
-                          if (newUrl.isEmpty) {
-                            newKey = null;
-                          } else if (apiKeyDirty || explicitClearKey) {
-                            newKey = apiKeyCtrl.text.trim().isEmpty
-                                ? null
-                                : apiKeyCtrl.text.trim();
-                          } else if (newUrl != _api.baseUrl) {
-                            // Always load the target origin's own saved key when the user did
-                            // not edit the API key field (prevents cross-origin key overwrite).
-                            newKey = await _vault.loadApiKeyForServer(newUrl);
-                          } else {
-                            newKey = _api.apiKey;
-                          }
+                          if (saving || target != _api) return;
+                          final revision = editingRevision;
+                          final changeKey = newUrl.isNotEmpty && apiKeyDirty;
+                          String? newKey = changeKey ? apiKeyCtrl.text.trim() : target.apiKey;
+                          if (newUrl.isEmpty || newKey == '') newKey = null;
                           final newDir = saveDirCtrl.text.trim().isEmpty
                               ? null
                               : saveDirCtrl.text.trim();
@@ -2305,33 +2384,50 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             _showSnack('请先完成或取消待处理任务，再更改保存目录',isError:true);
                             return;
                           }
-                          final updatedCookies = clearAllLocalCookies
-                              ? <String, String>{}
-                              : Map<String, String>.from(_api.localCookies);
                           final newlyPasted = <String, String>{};
                           for (final spec in CredentialVault.platforms) {
                             final val = CredentialVault.cleanCookieValue(
                                 manualCookieCtrls[spec.id]!.text);
-                            if (val.isNotEmpty) {
-                              updatedCookies[spec.id] = val;
-                              newlyPasted[spec.id] = val;
+                            if (val.isNotEmpty) newlyPasted[spec.id] = val;
+                          }
+                          final clear = clearAllLocalCookies;
+                          bool current() => mounted && ctx.mounted && !sheetClosed &&
+                              target == _api && revision == editingRevision;
+                          setSheetState(() => saving = true);
+                          try {
+                            if (changeKey) {
+                              if (!await _vault.saveApiKeyForServer(newUrl, newKey)) {
+                                _showSnack('密钥保存失败，请检查安全存储后重试', isError: true);
+                                return;
+                              }
+                            } else if (newUrl != savedUrl || _keyUnreadable) {
+                              final result = await _vault.readServerKey(newUrl);
+                              if (!result.readable) {
+                                _showSnack('密钥暂不可读，请解锁后重试', isError: true);
+                                return;
+                              }
+                              newKey = result.key;
                             }
+                            if (!current()) return;
+                            if (clear || newlyPasted.isNotEmpty) {
+                              final saved = await _vault.updateLocalCookies(newlyPasted, clear: clear);
+                              if (saved == null) {
+                                _showSnack('本机凭证保存失败，请检查安全存储后重试', isError: true);
+                                return;
+                              }
+                              if (clear) _sessionCookies.clear();
+                              newlyPasted.keys.forEach(_sessionCookies.remove);
+                              _cookiesUnreadable = false;
+                              _api.localCookies = {...saved, ..._sessionCookies};
+                              if (clear) await _vault.clearAllNativeWebCookies();
+                            }
+                          } finally {
+                            if (ctx.mounted) setSheetState(() => saving = false);
                           }
-                          var keySavedOk = true;
-                          if (newUrl.isNotEmpty &&
-                              (apiKeyDirty || explicitClearKey)) {
-                            keySavedOk = await _vault.saveApiKeyForServer(newUrl, newKey);
-                          }
-                          var cookiesSavedOk = true;
-                          if (clearAllLocalCookies || newlyPasted.isNotEmpty) {
-                            cookiesSavedOk =
-                                await _vault.saveLocalCookies(updatedCookies);
-                          }
-                          if (clearAllLocalCookies) {
-                            await _vault.clearAllNativeWebCookies();
-                          }
-
+                          if (!current()) return;
+                          final updatedCookies = _api.localCookies;
                           setState(() {
+                            _keyUnreadable = false;
                             _previews.clear();
                             _api = OmniDownApiService(
                               newUrl,
@@ -2348,6 +2444,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 : tplCtrl.text.trim();
                             _organizeByPlatform = orgPlatform;
                             _maxConcurrency = conc;
+                            _parallelRanges = parallel;
+                            _sitePresets = Map.of(sitePresets);
                           });
                           await _savePrefs();
 
@@ -2355,35 +2453,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             await _sidecar.ensureLocalBackendIfNeeded(_api.baseUrl);
                           }
 
-                          final syncFailures = <String>[];
-                          if (syncManualToServer &&
-                              !_api.isStandaloneMode &&
-                              newlyPasted.isNotEmpty) {
-                            for (final entry in newlyPasted.entries) {
-                              try {
-                                await _api.saveServerCookie(
-                                    entry.key, entry.value);
-                              } catch (e) {
-                                final lbl = CredentialVault.platformById(entry.key)
-                                        ?.label ??
-                                    entry.key;
-                                syncFailures.add('$lbl($e)');
-                              }
-                            }
-                          }
                           _pumpWaitQueue();
 
                           if (ctx.mounted) Navigator.pop(ctx);
-                          if (!keySavedOk || !cookiesSavedOk) {
-                            _showSnack(
-                              '系统安全存储写入失败，凭证仅本次会话有效，请检查系统钥匙串/密钥库权限',
-                              isError: true,
-                            );
-                          } else if (syncFailures.isNotEmpty) {
-                            _showSnack(
-                              '本机已保存，但同步服务端失败：${syncFailures.join("、")}',
-                              isError: true,
-                            );
+                          if (newlyPasted.isNotEmpty) {
+                            _showSnack('凭证已保存到本机，尚未验证。需要时可在设置中逐站同步');
                           }
                           await _refreshHealth();
                         },
@@ -2435,6 +2509,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final endCtrl = TextEditingController();
     var mode = 'h264_mp4';
     String? subToken;
+    String? secondarySubToken;
     var removeSponsor = item.sponsorSegments.isNotEmpty;
 
     const modeOptions = <MapEntry<String, String>>[
@@ -2567,7 +2642,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           label: opt.value,
                           onTap: () => setSheetState(() {
                             mode = opt.key;
-                            if (!mode.endsWith('_mp4')) subToken = null;
+                            if (!mode.endsWith('_mp4')) {
+                              subToken = null;
+                              secondarySubToken = null;
+                            }
                           }),
                         );
                       }).toList(),
@@ -2588,7 +2666,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             palette: p,
                             primary: subToken == null,
                             label: '不内封',
-                            onTap: () => setSheetState(() => subToken = null),
+                            onTap: () => setSheetState(() {
+                              subToken = null;
+                              secondarySubToken = null;
+                            }),
                           ),
                           ...item.subtitles
                               .where((s) => s.token != null)
@@ -2596,11 +2677,49 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     palette: p,
                                     primary: subToken == s.token,
                                     label: s.label,
-                                    onTap: () =>
-                                        setSheetState(() => subToken = s.token),
+                                    onTap: () => setSheetState(() {
+                                      subToken = s.token;
+                                      if (secondarySubToken == subToken) {
+                                        secondarySubToken = null;
+                                      }
+                                    }),
                                   )),
                         ],
                       ),
+                      if (subToken != null &&
+                          item.subtitles
+                              .where((s) => s.token != null && s.token != subToken)
+                              .isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Text('双语副字幕（可选）',
+                            style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: p.textSecondary)),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            OmniMicroPillButton(
+                              palette: p,
+                              primary: secondarySubToken == null,
+                              label: '仅单语',
+                              onTap: () =>
+                                  setSheetState(() => secondarySubToken = null),
+                            ),
+                            ...item.subtitles
+                                .where((s) => s.token != null && s.token != subToken)
+                                .map((s) => OmniMicroPillButton(
+                                      palette: p,
+                                      primary: secondarySubToken == s.token,
+                                      label: s.label,
+                                      onTap: () => setSheetState(
+                                          () => secondarySubToken = s.token),
+                                    )),
+                          ],
+                        ),
+                      ],
                     ],
                     if (item.sponsorSegments.isNotEmpty) ...[
                       const SizedBox(height: 12),
@@ -2650,6 +2769,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             'start_time': st.isEmpty ? null : st,
                             'end_time': ed.isEmpty ? null : ed,
                             if (mode.endsWith('_mp4')) 'subtitle_token': subToken,
+                            if (mode.endsWith('_mp4') &&
+                                secondarySubToken != null)
+                              'secondary_subtitle_token': secondarySubToken,
                             'remove_sponsor': removeSponsor,
                             'sponsor_segments': removeSponsor
                                 ? item.sponsorSegments
@@ -2676,6 +2798,68 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
+                    if (!_api.isStandaloneMode) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 42,
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: p.textPrimary,
+                            side: BorderSide(color: p.hairline),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          onPressed: () async {
+                            if (!item.matchesService(_api.baseUrl)) {
+                              Navigator.pop(ctx);
+                              _showSnack(_sourceWarning(item), isError: true);
+                              return;
+                            }
+                            final st = startCtrl.text.trim();
+                            final ed = endCtrl.text.trim();
+                            final vidVar = input.$2;
+                            final tok = _api.extractToken(vidVar.downloadUrl);
+                            final tpl = _namingTemplate.contains('/')
+                                ? _namingTemplate
+                                : '{platform}/{author}/$_namingTemplate';
+                            Navigator.pop(ctx);
+                            try {
+                              final task = await _api.saveToNas(
+                                token: tok,
+                                taskId: item.isDirectCard ? null : item.taskId,
+                                mode: mode,
+                                namingTemplate: tpl,
+                                startTime: st.isEmpty ? null : st,
+                                endTime: ed.isEmpty ? null : ed,
+                                subtitleToken:
+                                    mode.endsWith('_mp4') ? subToken : null,
+                                secondarySubtitleToken: mode.endsWith('_mp4')
+                                    ? secondarySubToken
+                                    : null,
+                                removeSponsor: removeSponsor,
+                                sponsorSegments: removeSponsor
+                                    ? item.sponsorSegments
+                                        .map((s) => s.toJson())
+                                        .toList()
+                                    : null,
+                              );
+                              if (!mounted) return;
+                              _showSnack('已交由 NAS 离线处理并归档：${task.title}');
+                            } catch (e) {
+                              if (!mounted) return;
+                              _showSnack('NAS 入队失败：$e', isError: true);
+                            }
+                          },
+                          icon: const Icon(Icons.dns_outlined, size: 17),
+                          label: const Text(
+                            '交由 NAS 离线处理并归档',
+                            style: TextStyle(
+                                fontSize: 13.5, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -2703,15 +2887,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         return dark ? const Color(0xFFDADDE3) : const Color(0xFF1A1D22);
       case 'youtube':
         return dark ? const Color(0xFFF27B7B) : const Color(0xFFC4302B);
+      case 'weixin':
+        return dark ? const Color(0xFF4ADE80) : const Color(0xFF07C160);
       default:
         return dark ? const Color(0xFFD4A86A) : const Color(0xFF9C6D30);
     }
   }
 
   List<_QueueEntry> get _filteredQueue {
-    if (_queueFilter == 'all') return _queue;
+    final query = _queueSearch?.trim().toLowerCase() ?? '';
+    if (_queueFilter == 'all' && query.isEmpty) return _queue;
+    final terms = query.split(RegExp(r'\s+'));
     return _queue.where((e) {
       final m = e.media;
+      if (query.isNotEmpty) {
+        final site = m?.platform ?? e.error?.platform ?? '';
+        final raw = m?.sourceUrl ?? e.error?.url ?? '';
+        final text = [m?.title, m?.author, m?.authorHandle, site, m?.platformLabel,
+          CredentialVault.platformById(site)?.label, Uri.tryParse(raw)?.host]
+            .whereType<String>().join(' ').toLowerCase();
+        if (!terms.every(text.contains)) return false;
+      }
+      if (_queueFilter == 'all') return true;
       if (_queueFilter == 'failed') {
         return e.error != null || (m?.isFailed ?? false);
       }
@@ -2865,6 +3062,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 active: _compactMode,
               ),
             ],
+            if (!_api.isStandaloneMode)
+              _buildHeaderAction(
+                p: p,
+                tooltip: 'NAS 离线归档队列',
+                icon: Icons.dns_outlined,
+                onTap: _openNasTasksSheet,
+              ),
             _buildHeaderAction(
               p: p,
               tooltip: '刷新状态',
@@ -3136,7 +3340,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       const SizedBox(height: 20),
 
                       // Queue Header & Filter Strip
-                      Row(
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text(
                             '下载队列',
@@ -3165,7 +3372,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               ),
                             ),
                           ),
-                          const Spacer(),
+                          if (_queue.isNotEmpty || _queueSearch != null)
+                            IconButton(
+                              tooltip: _queueSearch == null ? '搜索队列' : '关闭搜索',
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(_queueSearch == null ? Icons.search : Icons.close, size: 18),
+                              onPressed: () => setState(() => _queueSearch = _queueSearch == null ? '' : null),
+                            ),
                           if (_queue.isNotEmpty)
                             Builder(builder: (context) {
                               final hasFailed = _queue.any((e) =>
@@ -3260,6 +3473,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             }),
                         ],
                       ),
+                      if (_queueSearch != null)
+                        TextField(
+                          key: const ValueKey('queue-search'),
+                          autofocus: true,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onChanged: (text) => setState(() => _queueSearch = text),
+                          decoration: InputDecoration(
+                            hintText: '搜索标题、作者或站点',
+                            isDense: true, filled: true, fillColor: p.inset,
+                            prefixIcon: const Icon(Icons.search, size: 18),
+                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                          ),
+                        ),
                       if (_queue.isNotEmpty) ...[
                         const SizedBox(height: 9),
                         SingleChildScrollView(
@@ -3326,7 +3553,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           padding: const EdgeInsets.symmetric(vertical: 32),
                           child: Center(
                             child: Text(
-                              '当前筛选分类下暂无任务',
+                              (_queueSearch?.trim().isNotEmpty ?? false)
+                                  ? '未找到匹配的任务' : '当前筛选分类下暂无任务',
                               style: TextStyle(
                                   fontSize: 12.5, color: p.textMuted),
                             ),
@@ -3563,8 +3791,310 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _saveItemToNas(ExtractedMedia item) async {
+    if (_api.isStandaloneMode) {
+      _showSnack('请先在设置中配置 NAS 服务端地址', isError: true);
+      return;
+    }
+    final active = item.selectedOutput(_presetFor(item), item.selectedIndex);
+    String? tok;
+    if (active != null) {
+      final uri = Uri.tryParse(active.url);
+      tok = uri?.queryParameters['token'];
+    }
+    final isGalleryOnly = item.mediaKind == 'gallery' && (tok == null || tok.isEmpty);
+    final mode = isGalleryOnly
+        ? 'gallery'
+        : (_forceH264 && (active?.isVideo ?? true) ? 'h264_mp4' : 'direct');
+    final tpl = _namingTemplate.contains('/')
+        ? _namingTemplate
+        : '{platform}/{author}/$_namingTemplate';
+    try {
+      final task = await _api.saveToNas(
+        token: tok,
+        taskId: item.isDirectCard ? null : item.taskId,
+        url: (tok == null || tok.isEmpty) ? item.sourceUrl : null,
+        mode: mode,
+        namingTemplate: tpl,
+      );
+      if (!mounted) return;
+      _showSnack('已推送至 NAS 离线归档队列：${task.title}');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('NAS 离线入队失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _openNasTasksSheet() async {
+    if (_api.isStandaloneMode) {
+      _showSnack('请先在设置中配置 NAS 服务端地址', isError: true);
+      return;
+    }
+    final p = OmniPalette.of(widget.isDark);
+    List<NasTaskItem> items = [];
+    String? err;
+    var loading = false;
+    final quickUrlCtrl = TextEditingController();
+    try {
+      items = await _api.fetchNasTasks();
+    } catch (e) {
+      err = e.toString();
+    }
+    if (!mounted) {
+      quickUrlCtrl.dispose();
+      return;
+    }
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        builder: (ctx) {
+          return StatefulBuilder(
+            builder: (ctx, setSheetState) {
+              Future<void> reload() async {
+                setSheetState(() {
+                  loading = true;
+                  err = null;
+                });
+                try {
+                  final next = await _api.fetchNasTasks();
+                  if (!ctx.mounted) return;
+                  setSheetState(() {
+                    items = next;
+                    loading = false;
+                  });
+                } catch (e) {
+                  if (!ctx.mounted) return;
+                  setSheetState(() {
+                    err = e.toString();
+                    loading = false;
+                  });
+                }
+              }
+
+              return SafeArea(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    20,
+                    4,
+                    20,
+                    MediaQuery.of(ctx).viewInsets.bottom + 20,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'NAS 离线归档队列',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: '刷新队列',
+                            onPressed: loading ? null : reload,
+                            icon: Icon(Icons.refresh_rounded,
+                                size: 19, color: p.textSecondary),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OmniInsetField(
+                              palette: p,
+                              controller: quickUrlCtrl,
+                              label: '直接推送链接到 NAS',
+                              hint: '粘贴视频链接后台离线归档…',
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OmniMicroPillButton(
+                            palette: p,
+                            primary: true,
+                            label: '推 NAS',
+                            onTap: () async {
+                              final raw = quickUrlCtrl.text.trim();
+                              if (!raw.startsWith('http://') &&
+                                  !raw.startsWith('https://')) {
+                                _showSnack('请输入有效的 HTTP/HTTPS 链接',
+                                    isError: true);
+                                return;
+                              }
+                              final tpl = _namingTemplate.contains('/')
+                                  ? _namingTemplate
+                                  : '{platform}/{author}/$_namingTemplate';
+                              try {
+                                await _api.saveToNas(
+                                    url: raw,
+                                    mode: 'direct',
+                                    namingTemplate: tpl);
+                                quickUrlCtrl.clear();
+                                await reload();
+                                if (mounted) {
+                                  _showSnack('已加入 NAS 离线队列');
+                                }
+                              } catch (e) {
+                                if (mounted) {
+                                  _showSnack('NAS 入队失败：$e', isError: true);
+                                }
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      if (err != null)
+                        Text(err!,
+                            style: TextStyle(color: p.danger, fontSize: 13))
+                      else if (items.isEmpty)
+                        Text('暂无 NAS 离线下载记录',
+                            style: TextStyle(color: p.textMuted, fontSize: 13))
+                      else
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 360),
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: items.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (_, idx) {
+                              final t = items[idx];
+                              return Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: p.inset,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: p.hairline),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '[${t.platformLabel}] ${t.title}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 13.5,
+                                        color: p.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${t.stage}${t.status == 'running' ? ' (${t.progressPct}%)' : ''}${t.relPath != null ? ' · ${t.relPath}' : ''}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: t.status == 'failed'
+                                            ? p.danger
+                                            : p.textSecondary,
+                                      ),
+                                    ),
+                                    if (t.error != null &&
+                                        t.error!.isNotEmpty) ...[
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        t.error!,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                            fontSize: 11.5, color: p.danger),
+                                      ),
+                                    ],
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      children: [
+                                        if (t.status == 'failed' ||
+                                            t.status == 'cancelled')
+                                          OmniMicroPillButton(
+                                            palette: p,
+                                            primary: true,
+                                            label: '重试',
+                                            onTap: () async {
+                                              try {
+                                                await _api.retryNasTask(t.id);
+                                                await reload();
+                                              } catch (e) {
+                                                if (mounted) {
+                                                  _showSnack('重试失败：$e',
+                                                      isError: true);
+                                                }
+                                              }
+                                            },
+                                          ),
+                                        OmniMicroPillButton(
+                                          palette: p,
+                                          label: (t.status == 'running' ||
+                                                  t.status == 'queued')
+                                              ? '取消任务'
+                                              : '移除记录',
+                                          onTap: () async {
+                                            try {
+                                              await _api.deleteNasTask(t.id);
+                                              await reload();
+                                            } catch (e) {
+                                              if (mounted) {
+                                                _showSnack('操作失败：$e',
+                                                    isError: true);
+                                              }
+                                            }
+                                          },
+                                        ),
+                                        if (t.status == 'completed')
+                                          OmniMicroPillButton(
+                                            palette: p,
+                                            label: '删盘文件',
+                                            onTap: () async {
+                                              try {
+                                                await _api.deleteNasTask(
+                                                  t.id,
+                                                  deleteFiles: true,
+                                                );
+                                                await reload();
+                                              } catch (e) {
+                                                if (mounted) {
+                                                  _showSnack('删除失败：$e',
+                                                      isError: true);
+                                                }
+                                              }
+                                            },
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      quickUrlCtrl.dispose();
+    }
+  }
+
   Future<void> _openCardToolsSheet(ExtractedMedia item) async {
     final p = OmniPalette.of(widget.isDark);
+    final canNas = !_api.isStandaloneMode;
     final canGif = item.gifConvertUrl != null &&
         (item.variants.any((v) => v.isGifSource) ||
             (item.durationSeconds != null && item.durationSeconds! <= 30));
@@ -3572,6 +4102,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         item.variants.any(
             (v) => !v.isAudioOnly && _canProcessVideo(item, v.downloadUrl));
     final canZip = item.zipDownloadUrl != null && item.gallery.isNotEmpty;
+    final hasBilingual = item.subtitles.length >= 2 &&
+        item.subtitles[0].token != null &&
+        item.subtitles[1].token != null;
+    final hasTranscript =
+        item.subtitles.isNotEmpty && item.subtitles[0].token != null;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -3641,6 +4176,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
                 const SizedBox(height: 10),
+                if (canNas)
+                  buildToolRow(
+                    icon: Icons.dns_outlined,
+                    title: '离线保存到 NAS 媒体库（NFO + 封面 + 字幕）',
+                    onTap: () => _saveItemToNas(item),
+                  ),
+                if (canNas)
+                  buildToolRow(
+                    icon: Icons.cloud_done_outlined,
+                    title: '查看 NAS 离线归档队列',
+                    onTap: _openNasTasksSheet,
+                  ),
                 if (canStudio)
                   buildToolRow(
                     icon: Icons.content_cut_rounded,
@@ -3668,6 +4215,43 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       item.zipDownloadUrl!,
                       '_gallery.zip',
                       quality: 'ZIP',
+                      isVideo: false,
+                    ),
+                  ),
+                if (hasBilingual)
+                  buildToolRow(
+                    icon: Icons.translate_rounded,
+                    title:
+                        '合并双语字幕 ${item.subtitles[0].lang}+${item.subtitles[1].lang} (.SRT)',
+                    onTap: () => _enqueueDownload(
+                      item,
+                      '/api/v1/subtitle?token=${Uri.encodeQueryComponent(item.subtitles[0].token!)}&secondary_token=${Uri.encodeQueryComponent(item.subtitles[1].token!)}&format=srt',
+                      '.bilingual.srt',
+                      quality: 'bilingual',
+                      isVideo: false,
+                    ),
+                  ),
+                if (hasTranscript)
+                  buildToolRow(
+                    icon: Icons.article_outlined,
+                    title: '导出带时间戳逐字稿 (.MD)',
+                    onTap: () => _enqueueDownload(
+                      item,
+                      '/api/v1/subtitle?token=${Uri.encodeQueryComponent(item.subtitles[0].token!)}&format=md',
+                      '.transcript.md',
+                      quality: 'transcript',
+                      isVideo: false,
+                    ),
+                  ),
+                if (item.danmakuUrl != null)
+                  buildToolRow(
+                    icon: Icons.comment_outlined,
+                    title: '下载 B 站原生弹幕 (.ASS)',
+                    onTap: () => _enqueueDownload(
+                      item,
+                      item.danmakuUrl!,
+                      '.danmaku.ass',
+                      quality: 'danmaku',
                       isVideo: false,
                     ),
                   ),
@@ -3722,14 +4306,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                InkWell(
-                  borderRadius: BorderRadius.circular(99),
-                  onTap: () => setState(() => _queue.remove(entry)),
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: Icon(Icons.close_rounded,
-                        size: 16, color: p.textMuted),
-                  ),
+                IconButton(
+                  tooltip: '移除失败任务',
+                  icon: Icon(Icons.close_rounded, size: 16, color: p.textMuted),
+                  onPressed: () {
+                    setState(() => _queue.remove(entry));
+                    unawaited(_persistHistory());
+                  },
                 ),
               ],
             ),
@@ -3740,6 +4323,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 11.5, color: p.textMuted),
             ),
+            if (_QueueEntry.retryUrl(err.url) == null)
+              Text('此链接仅在本次使用期间保留，退出后请重新分享。',
+                  style: TextStyle(fontSize: 12, color: p.textSecondary)),
             if (err.hint != null) ...[
               const SizedBox(height: 4),
               Text(
@@ -3751,7 +4337,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               final spec = CredentialVault.platformById(err.platform);
               final needsAuth = spec != null &&
                   CredentialVault.looksLikeLoginError(err.error, err.hint);
-              final canNativeWebLogin = spec != null &&
+              final canNativeWebLogin = _api.isStandaloneMode &&
+                  spec != null &&
                   CredentialVault.supportsNativeWebLogin &&
                   spec.supportsStandalone;
               final showUge = !_api.isStandaloneMode;
@@ -3769,7 +4356,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             ? Icons.login_rounded
                             : Icons.verified_user_outlined,
                         label: canNativeWebLogin
-                            ? '网页登录 ${spec.label} 并重试'
+                            ? (err.localLoginRejected
+                                ? '重新登录 ${spec.label} 并重试'
+                                : '网页登录 ${spec.label} 并重试')
                             : '管理 ${spec.label} 凭证',
                         onTap: _isExtracting
                             ? null
@@ -3778,7 +4367,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                   _performNativeWebLogin(
                                     spec,
                                     retryUrl: err.url,
-                                    errorEntry: entry,
                                   );
                                 } else {
                                   _openSettingsDialog(expandAuth: true);
@@ -3813,7 +4401,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     final choices = item.outputChoices;
     final activeChoice = item.selectedOutput(
-        _preset, item.selectedIndex);
+        _presetFor(item), item.selectedIndex);
 
     final canGif = item.gifConvertUrl != null &&
         (item.variants.any((v) => v.isGifSource) ||
@@ -3824,8 +4412,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final canZipSecondary = item.zipDownloadUrl != null &&
         item.gallery.isNotEmpty &&
         _isAndroid;
-    final hasMoreTools =
-        canGif || canStudio || canZipSecondary || item.subtitles.isNotEmpty;
+    final hasMoreTools = !_api.isStandaloneMode ||
+        canGif ||
+        canStudio ||
+        canZipSecondary ||
+        item.subtitles.isNotEmpty ||
+        item.danmakuUrl != null;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),

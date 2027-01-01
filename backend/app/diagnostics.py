@@ -2,15 +2,15 @@
 import asyncio
 import importlib.util
 import ipaddress
-import os
 import re
 import shutil
 import socket
 import subprocess
-from pathlib import Path
 
 from app.binaries import resolve_aria2c, resolve_deno, resolve_ffmpeg, resolve_ffprobe
+from app.hwaccel import detect_best_h264_encoder
 from app.sanitizer import _FAKE_IP_NET, get_outbound_proxy, is_fake_ip_allowed
+from app.uge_browser import uge_browser
 
 
 def _dns_status() -> str:
@@ -100,27 +100,29 @@ def js_runtime_available() -> bool:
 
 async def _has_chromium() -> bool:
     try:
-        from playwright.async_api import async_playwright
-        async with async_playwright() as p:
-            executable = Path(p.chromium.executable_path)
-            return executable.is_file() and os.access(executable, os.X_OK)
+        async with uge_browser():
+            return True
     except Exception:
         return False
 
 
 async def diagnostics() -> dict:
-    dns, chromium, runtime = await asyncio.gather(
+    dns, chromium, runtime, hw = await asyncio.gather(
         asyncio.wait_for(asyncio.to_thread(_dns_status), timeout=4),
         asyncio.wait_for(_has_chromium(), timeout=4),
         asyncio.wait_for(asyncio.to_thread(js_runtime_available), timeout=4),
+        asyncio.wait_for(asyncio.to_thread(detect_best_h264_encoder), timeout=6),
         return_exceptions=True,
     )
+    hw_info = hw if isinstance(hw, dict) else {"encoder": "libx264", "hardware": False}
     return {
         "dns": dns if isinstance(dns, str) else "unavailable",
         "chromium_available": chromium is True,
         "ffmpeg_available": bool(resolve_ffmpeg()),
         "ffprobe_available": bool(resolve_ffprobe()),
         "aria2_available": bool(resolve_aria2c()),
+        "hwaccel_encoder": hw_info.get("encoder", "libx264"),
+        "hwaccel_available": bool(hw_info.get("hardware", False)),
         "js_runtime_available": runtime is True,
         "js_solver_available": js_solver_available(),
         "proxy_configured": bool(get_outbound_proxy()),

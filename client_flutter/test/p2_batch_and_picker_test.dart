@@ -57,6 +57,16 @@ Map<String, dynamic> _mediaJson(
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  const vault = MethodChannel('com.omnidown.app/vault');
+  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  setUp(() {
+    // A fresh install returns no stored records when the vault is read.
+    messenger.setMockMethodCallHandler(vault, (call) async {
+      expect(call.method, 'read');
+      return null;
+    });
+  });
+  tearDown(() => messenger.setMockMethodCallHandler(vault, null));
 
   testWidgets('queue shows batch retry-failed and start-all actions and actually triggers downloads', (tester) async {
     tester.view.physicalSize = const Size(1200, 2200);
@@ -192,6 +202,7 @@ void main() {
       await tester.tap(find.byTooltip('偏好与引擎设置'));
       await tester.pumpAndSettle();
 
+      expect(find.text('保存偏好设置'), findsOneWidget);
       expect(find.text('选择文件夹'), findsNothing);
     },
     variant: TargetPlatformVariant(

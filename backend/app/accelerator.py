@@ -24,6 +24,26 @@ from app.media_validation import MediaError, terminate_process
 PUBLIC_HEADERS = frozenset({'user-agent', 'accept', 'accept-language', 'accept-encoding', 'referer', 'origin'})
 
 
+def public_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Tools and cross-origin requests must not inherit signed page URLs."""
+    clean = {}
+    for name, value in headers.items():
+        key = name.lower()
+        if key not in PUBLIC_HEADERS:
+            continue
+        if key in ('referer', 'origin'):
+            try:
+                url = urlsplit(value)
+                if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
+                        or '\\' in url.netloc or any(c.isspace() for c in url.netloc)):
+                    continue
+                value = f'{url.scheme}://{url.netloc}' + ('/' if key == 'referer' else '')
+            except ValueError:
+                continue
+        clean[name] = value
+    return clean
+
+
 def scoped_headers(origin: str, headers: dict[str, str]):
     async def restrict(request: httpx.Request) -> None:
         same_origin = urlsplit(str(request.url))[:2] == urlsplit(origin)[:2]
@@ -34,6 +54,10 @@ def scoped_headers(origin: str, headers: dict[str, str]):
         if not same_origin:
             request.headers.pop('cookie', None)
             request.headers.pop('authorization', None)
+            for key in ('referer', 'origin'):
+                if key in request.headers:
+                    value = request.headers.pop(key)
+                    request.headers.update(public_headers({key: value}))
     return {'request': [restrict]}
 
 
@@ -111,9 +135,7 @@ async def aria2_prefetch_file(
         "-o",
         filename,
     ]
-    for k, v in headers.items():
-        if k.lower() == "host":
-            continue
+    for k, v in public_headers(headers).items():
         clean_k = re.sub(r"[\r\n:]+", "", str(k)).strip()
         clean_v = re.sub(r"[\r\n]+", " ", str(v)).strip()
         if clean_k and clean_v:
@@ -225,31 +247,36 @@ async def concurrent_hls_prefetch_ts(
             if "#EXT-X-STREAM-INF" in manifest:
                 if "#EXT-X-MEDIA:" in manifest and "TYPE=AUDIO" in manifest:
                     return None
-                best_bw = -1
-                best_variant: str | None = None
+                variants: dict[str, int] = {}
                 pending_bw: int | None = None
                 for raw_line in manifest.splitlines():
                     line = raw_line.strip()
                     if not line:
                         continue
                     if line.startswith("#EXT-X-STREAM-INF:"):
-                        m_bw = re.search(r"BANDWIDTH=(\d+)", line)
+                        m_bw = re.search(r"[:,]\s*BANDWIDTH=(\d{1,12})(?:,|$)", line)
                         pending_bw = int(m_bw.group(1)) if m_bw else 0
                     elif not line.startswith("#") and pending_bw is not None:
                         cand = urljoin(base_url, line)
-                        if pending_bw > best_bw:
-                            best_bw = pending_bw
-                            best_variant = cand
+                        variants[cand] = max(pending_bw, variants.get(cand, 0))
                         pending_bw = None
-                if not best_variant:
+                if not variants:
                     return None
-                validate_public_url(best_variant)
-                resp = await client.get(best_variant, headers=headers)
-                check_expired(resp.status_code)
-                if resp.status_code >= 400:
-                    return None
-                base_url = str(resp.url)
-                manifest = resp.text
+                # Only retry a restricted variant of the same auto-selected master.
+                # Bound the number of requests even for malformed or very large lists.
+                ranked = sorted(variants, key=variants.get, reverse=True)
+                for child in ranked[:8]:
+                    validate_public_url(child)
+                    resp = await client.get(child, headers=headers)
+                    if resp.status_code in (403, 404, 410):
+                        continue
+                    if resp.status_code != 200:
+                        return None
+                    base_url = str(resp.url)
+                    manifest = resp.text
+                    break
+                else:
+                    check_expired(resp.status_code)
 
             # Only concatenate self-contained segments. Byte ranges and timeline
             # changes must be interpreted by the HLS demuxer, not plain GETs.

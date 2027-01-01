@@ -17,6 +17,8 @@ import 'models.dart';
 import 'offline_extractor.dart';
 
 part 'transfer_io.dart';
+part 'parallel_ranges.dart';
+part 'mux_resume.dart';
 
 class DownloadPausedException implements Exception {
   final int bytesSaved;
@@ -377,6 +379,72 @@ class OmniDownApiService {
   Future<Map<String, dynamic>> hotUpdateYtDlp() =>
       _api('system/update-ytdlp', method: 'POST', seconds: 50);
 
+  Future<NasTaskItem> saveToNas({
+    String? token,
+    String? taskId,
+    String? url,
+    String mode = 'direct',
+    String namingTemplate = '{platform}/{author}/{date}_{title}',
+    String? startTime,
+    String? endTime,
+    String? subtitleToken,
+    String? secondarySubtitleToken,
+    bool removeSponsor = false,
+    List<Map<String, dynamic>>? sponsorSegments,
+    bool includeNfo = true,
+    bool includeCover = true,
+    bool includeSubtitles = true,
+    bool includeDanmaku = true,
+  }) async {
+    final res = await _api(
+      'nas/save',
+      method: 'POST',
+      seconds: 20,
+      body: {
+        if (token != null && token.isNotEmpty) 'token': token,
+        if (taskId != null && taskId.isNotEmpty) 'task_id': taskId,
+        if (url != null && url.isNotEmpty) 'url': url,
+        'mode': mode,
+        'naming_template': namingTemplate,
+        if (startTime != null && startTime.isNotEmpty) 'start_time': startTime,
+        if (endTime != null && endTime.isNotEmpty) 'end_time': endTime,
+        if (subtitleToken != null && subtitleToken.isNotEmpty)
+          'subtitle_token': subtitleToken,
+        if (secondarySubtitleToken != null && secondarySubtitleToken.isNotEmpty)
+          'secondary_subtitle_token': secondarySubtitleToken,
+        if (removeSponsor) 'remove_sponsor': true,
+        if (removeSponsor && sponsorSegments != null && sponsorSegments.isNotEmpty)
+          'sponsor_segments': sponsorSegments,
+        'include_nfo': includeNfo,
+        'include_cover': includeCover,
+        'include_subtitles': includeSubtitles,
+        'include_danmaku': includeDanmaku,
+      },
+    );
+    return NasTaskItem.fromJson(res);
+  }
+
+  Future<List<NasTaskItem>> fetchNasTasks({int limit = 100}) async {
+    final res = await _api('nas/tasks?limit=$limit', seconds: 10);
+    return (res['items'] as List<dynamic>? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(NasTaskItem.fromJson)
+        .toList();
+  }
+
+  Future<NasTaskItem> retryNasTask(String nasId) async {
+    final res = await _api('nas/tasks/$nasId/retry', method: 'POST', seconds: 15);
+    return NasTaskItem.fromJson(res);
+  }
+
+  Future<void> deleteNasTask(String nasId, {bool deleteFiles = false}) async {
+    await _api(
+      'nas/tasks/$nasId?delete_files=${deleteFiles ? 'true' : 'false'}',
+      method: 'DELETE',
+      seconds: 15,
+    );
+  }
+
   Future<Map<String, dynamic>> importLocalBrowserCookies(String browser) =>
       _api(
         'settings/browser-cookies/import',
@@ -451,7 +519,7 @@ class OmniDownApiService {
       seconds: 6,
       body: {
         'output_key': ?outputKey,
-        'source_url': item.sourceUrl,
+        'source_url': item.historySourceUrl,
         'platform': item.platform,
         'title': item.title,
         'author': item.author,
@@ -526,6 +594,7 @@ class OmniDownApiService {
         final root = custom.isEmpty ? await resolveDownloadDirectory() : Directory(custom);
         final partial = _PartialFile(root, relative, transferKey);
         if (await _safeDirectory(root, partial.target.parent)) {
+          await _MuxCache(partial).clear();
           await partial.reset();
         }
       }
@@ -549,6 +618,7 @@ class OmniDownApiService {
     required DownloadCancelToken cancelToken,
     required void Function(double progress, String label) onProgress,
     bool forceH264 = false,
+    bool parallelRanges = false,
     bool isVideo = true,
     String? dashAudioUrl,
     bool isHls = false,
@@ -690,6 +760,10 @@ class OmniDownApiService {
         }
       }
       final String saved;
+      if (payload == null && (isHls || (dashAudioUrl?.isNotEmpty ?? false)) &&
+          !await _safeDirectory(root, partial.target.parent)) {
+        throw const DownloadFailure('暂存目录无效');
+      }
       if (dashAudioUrl != null && dashAudioUrl.isNotEmpty && payload == null) {
         saved = await _downloadAndMuxDash(
           this,
@@ -715,7 +789,11 @@ class OmniDownApiService {
           partial,
           cancelToken,
           onProgress,
-        ).receive(url, extraHeaders);
+        ).receive(
+          url,
+          extraHeaders,
+          parallelRanges: parallelRanges && payload == null && job == null,
+        );
       }
       // The caller checkpoints the published path before advancing to the next gallery entry.
       if (item?.savingGallery == true) {

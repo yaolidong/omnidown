@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
+from app.extractors.page_state import detail_nodes, page_state
 
 import httpx
 
@@ -30,52 +31,64 @@ _MOBILE_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
 )
-_PHOTO_ID_RE = re.compile(r"/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{8,32})")
+_PHOTO_ID_RE = re.compile(r"/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]+)/?$")
 
 
 def extract_kuaishou_photo_id(url: str) -> str | None:
-    m = _PHOTO_ID_RE.search(url)
-    if m:
-        return m.group(1)
-    q = re.search(r"[?&]photoId=([A-Za-z0-9_-]{8,32})", url)
-    return q.group(1) if q else None
+    parts = urlparse(url)
+    match = _PHOTO_ID_RE.search(parts.path)
+    if match:
+        return match.group(1)
+    return parse_qs(parts.query).get("photoId", [None])[0]
 
 
-def _extract_balanced_json(html: str, marker: str) -> dict[str, Any] | None:
-    idx = html.find(marker)
-    if idx < 0:
-        return None
-    start = html.find("{", idx + len(marker))
-    if start < 0:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    for pos in range(start, min(len(html), start + 1_500_000)):
-        ch = html[pos]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
+def _select_photo(state: dict[str, Any], target: str | None) -> tuple[dict[str, Any], str] | None:
+    candidates = []
+    authors = []
+    # Only these detail slots can identify a photo without a public ID.
+    slots = [state, state.get("photo"), state.get("photoInfo")]
+    for parent in ("page", "visionVideoDetail", "photoInfo"):
+        if isinstance(state.get(parent), dict):
+            slots.append(state[parent].get("photo"))
+    for key, node in detail_nodes(state):
+        if key.startswith(("Author:", "VisionVideoDetailAuthor:")) or key == "author":
+            if node.get("name"):
+                authors.append(str(node["name"]))
+        cache_id = key.split(":", 1)[1] if key.startswith(("Photo:", "VisionVideoDetailPhoto:")) else ""
+        public_id = str(node.get("photoId") or "")
+        # Mobile INIT_STATE uses a numeric internal photoId. The public ID is
+        # the exact photoId parameter in this photo's own share_info string.
+        share = node.get('share_info')
+        if isinstance(share, str) and share:
+            shared_ids = parse_qs(share, keep_blank_values=True).get('photoId')
+            if shared_ids is not None:
+                if len(shared_ids) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]+', shared_ids[0]):
+                    continue
+                if public_id and not public_id.isdecimal() and public_id != shared_ids[0]:
+                    continue
+                public_id = shared_ids[0]
+        internal_id = str(node.get("id") or "")
+        primary = any(node is slot for slot in slots) or key.startswith("VisionVideoDetailPhoto:")
+        if not (primary or cache_id or public_id or (target and internal_id == target)):
             continue
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                raw = html[start : pos + 1]
-                raw = re.sub(r"\bundefined\b", "null", raw)
-                try:
-                    obj = json.loads(raw)
-                    return obj if isinstance(obj, dict) else None
-                except json.JSONDecodeError:
-                    return None
-    return None
+        if not any(k in node for k in ("photoUrl", "photoH265Url", "mainMvUrls", "manifest", "videoResource", "atlas")):
+            continue
+        # The mobile detail slot can carry only an internal id. A public
+        # photoId, when present, is stronger evidence than that internal id.
+        if target and public_id and public_id != target:
+            continue
+        exact = target and target in (public_id, cache_id, internal_id)
+        if target and not exact:
+            if not primary or any(value.startswith("3x") for value in (internal_id, cache_id)):
+                continue
+        candidates.append((bool(exact), node))
+    if any(exact for exact, _ in candidates):
+        candidates = [pair for pair in candidates if pair[0]]
+    if len(candidates) != 1:
+        return None
+    photo = candidates[0][1]
+    author = (photo.get("author") or {}).get("name")
+    return photo, author or (authors[0] if len(authors) == 1 else "\u5FEB\u624B\u521B\u4F5C\u8005")
 
 
 def _is_hls_url(url: str) -> bool:
@@ -101,50 +114,22 @@ def parse_kuaishou_page_data(
     resolved_url: str,
 ) -> ExtractedMedia | None:
     """Parse Kuaishou __APOLLO_STATE__ or INIT_STATE into watermark-free video or gallery."""
-    state: dict[str, Any] | None = None
+    target = extract_kuaishou_photo_id(source_url) or extract_kuaishou_photo_id(resolved_url)
     if isinstance(html_or_state, dict):
-        state = html_or_state
+        selected = _select_photo(html_or_state, target)
     else:
+        selected = None
         for marker in ("window.__APOLLO_STATE__", "window.INIT_STATE", "window.__INITIAL_STATE__"):
-            state = _extract_balanced_json(html_or_state, marker)
+            state = page_state(html_or_state, marker)
             if state:
-                break
-
-    if not state:
+                selected = _select_photo(state, target)
+                if selected:
+                    break
+    if not selected:
         return None
-
-    # Search for VisionVideoDetailPhoto / photo node inside Apollo cache or INIT_STATE
-    photo_node: dict[str, Any] | None = None
-    author_name = "快手创作者"
-    atlas_node: dict[str, Any] | None = None
-
-    def _walk(node: Any) -> None:
-        nonlocal photo_node, author_name, atlas_node
-        if isinstance(node, dict):
-            if (
-                photo_node is None
-                and any(k in node for k in ("photoUrl", "mainMvUrls", "photoH265Url", "manifest"))
-                and ("caption" in node or "duration" in node or "id" in node)
-            ):
-                photo_node = node
-            if atlas_node is None and isinstance(node.get("list"), list) and "cdn" in node:
-                atlas_node = node
-            if author_name == "快手创作者" and isinstance(node.get("name"), str):
-                tname = str(node.get("__typename") or "")
-                if "Author" in tname or "user" in tname.lower() or "headerUrl" in node:
-                    author_name = node["name"].strip() or author_name
-            for v in node.values():
-                _walk(v)
-        elif isinstance(node, list):
-            for el in node:
-                _walk(el)
-
-    _walk(state)
-    if not photo_node and not atlas_node:
-        return None
-
-    pnode = photo_node or {}
-    photo_id = str(pnode.get("id") or extract_kuaishou_photo_id(resolved_url) or uuid.uuid4().hex[:12])
+    pnode, author_name = selected
+    atlas_node = pnode.get("atlas")
+    photo_id = str(target or pnode.get("photoId") or pnode.get("id") or uuid.uuid4().hex[:12])
     title = str(pnode.get("caption") or pnode.get("title") or f"快手作品 {photo_id}").strip()
     title = (title.splitlines()[0] if title else f"快手作品 {photo_id}")[:90]
     if isinstance(pnode.get("userName"), str) and pnode["userName"].strip():
@@ -165,6 +150,13 @@ def parse_kuaishou_page_data(
     hls_variants: list[MediaVariant] = []
     gallery: list[GalleryImage] = []
     seen_urls: set[str] = set()
+
+    ks_desc = str(pnode.get("caption") or pnode.get("title") or "").strip()[:2000] or None
+    ks_cover_early = str(pnode.get("coverUrl") or "").strip()
+    if not ks_cover_early and isinstance(pnode.get("coverUrls"), list) and pnode["coverUrls"]:
+        fc = pnode["coverUrls"][0]
+        ks_cover_early = str(fc.get("url") if isinstance(fc, dict) else fc).strip()
+    ks_cover = ks_cover_early if ks_cover_early.startswith("http") else None
 
     # 1. Multi-bitrate adaptationSet representations (1080p / 720p clean streams)
     manifest = pnode.get("manifest") or pnode.get("videoResource") or {}
@@ -197,6 +189,8 @@ def parse_kuaishou_page_data(
                         is_hls=hls,
                         meta_title=title,
                         meta_author=author_name,
+                        meta_description=ks_desc,
+                        cover_target_url=ks_cover,
                         duration_seconds=duration_seconds,
                         platform="kuaishou",
                         source_page_url=source_url,
@@ -235,6 +229,8 @@ def parse_kuaishou_page_data(
                 is_hls=hls,
                 meta_title=title,
                 meta_author=author_name,
+                meta_description=ks_desc,
+                cover_target_url=ks_cover,
                 duration_seconds=duration_seconds,
                 platform="kuaishou",
                 source_page_url=source_url,
@@ -270,6 +266,8 @@ def parse_kuaishou_page_data(
                     is_hls=hls,
                     meta_title=title,
                     meta_author=author_name,
+                    meta_description=ks_desc,
+                    cover_target_url=ks_cover,
                     duration_seconds=duration_seconds,
                     platform="kuaishou",
                     source_page_url=source_url,
@@ -294,7 +292,11 @@ def parse_kuaishou_page_data(
         cdns = atlas_node.get("cdn") or []
         cdn_host = str(cdns[0]) if isinstance(cdns, list) and cdns else "tx2.a.kwimgs.com"
         for idx, rel_path in enumerate(atlas_node.get("list") or [], start=1):
-            full_img = _normalize_cdn_url(str(rel_path), cdn_host)
+            if not isinstance(rel_path, str) or not rel_path.strip():
+                continue
+            if not rel_path.startswith(("/", "http://", "https://")):
+                rel_path = "/" + rel_path
+            full_img = _normalize_cdn_url(rel_path, cdn_host)
             if full_img.startswith("http"):
                 ptok = register_proxy_token(
                     full_img,
@@ -382,16 +384,26 @@ async def extract_kuaishou(url: str, cookies: dict[str, str] | None = None) -> E
                 resolved_url = str(resp.url)
                 validate_public_url(resolved_url)
                 if resp.status_code < 400 and resp.text:
+                    # A missing post can still embed playable recommendations.
+                    if re.search(r">\s*找不到该作品(?:，为你推荐了热门作品)?\s*<", resp.text):
+                        last_failure = "快手作品不存在或链接已失效"
+                        continue
                     parsed = parse_kuaishou_page_data(resp.text, url, resolved_url)
                     if parsed:
                         return parsed
-                    last_failure = "页面没有作品"
+                    if not last_failure:
+                        last_failure = "页面没有作品"
                 else:
                     last_failure = f"HTTP {resp.status_code}"
         except ValueError:
             raise
         except Exception as exc:
             last_failure = str(exc) or last_failure
+
+    if last_failure == "快手作品不存在或链接已失效":
+        from app.extract_errors import ClassifiedExtractError
+
+        raise ClassifiedExtractError(last_failure, resolved_url)
 
     # Fallback to yt-dlp
     try:

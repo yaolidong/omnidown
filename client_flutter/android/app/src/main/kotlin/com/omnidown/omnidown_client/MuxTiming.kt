@@ -6,6 +6,34 @@ package com.omnidown.omnidown_client
  * while keeping audio monotonic and normalizing negative/MPEG-TS base offsets.
  */
 internal object MuxTiming {
+    /** Range of successfully written samples. Decode order can differ from PTS order. */
+    class WrittenTrack {
+        private var minPtsUs = Long.MAX_VALUE
+        private var maxPtsUs = Long.MIN_VALUE
+
+        fun record(ptsUs: Long) {
+            minPtsUs = minOf(minPtsUs, ptsUs)
+            maxPtsUs = maxOf(maxPtsUs, ptsUs)
+        }
+
+        fun spanUs(name: String): Long {
+            check(maxPtsUs >= minPtsUs) { "${name}轨未写入有效样本，请重新下载" }
+            return maxPtsUs - minPtsUs
+        }
+    }
+
+    /** A null track was never selected. Compare spans independently of A/V start offsets. */
+    fun validateTracks(video: WrittenTrack?, audio: WrittenTrack?) {
+        val videoUs = video?.spanUs("视频")
+        val audioUs = audio?.spanUs("音频")
+        if (videoUs == null || audioUs == null) return
+        val referenceUs = maxOf(videoUs, audioUs)
+        val toleranceUs = maxOf(1_000_000L, referenceUs / 20)
+        check(referenceUs - minOf(videoUs, audioUs) <= toleranceUs) {
+            "音视频轨时长不符，请重新下载"
+        }
+    }
+
     /**
      * Computes a common base offset from the earliest sample timestamps across tracks
      * so relative audio/video sync is preserved and timestamps start near 0.

@@ -338,6 +338,45 @@ button:disabled {
   box-shadow: var(--shadow-card);
 }
 
+#candidates {
+  max-height: 212px;
+  overflow-y: auto;
+  margin: 6px 0 10px;
+}
+
+#candidates label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 3px;
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+
+#candidates label:has(:checked) {
+  background: var(--accent-soft);
+}
+
+#candidates input {
+  accent-color: var(--accent);
+}
+
+#candidates span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#candidates small {
+  display: block;
+  color: var(--muted);
+}
+
+#btn-import {
+  width: 100%;
+}
+
 .res-title {
   font-weight: 600;
   margin-bottom: 4px;

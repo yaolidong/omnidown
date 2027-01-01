@@ -65,6 +65,44 @@ def upstream(monkeypatch, handler):
         monkeypatch.setattr(module, 'build_safe_async_client', build)
 
 
+@pytest.mark.parametrize('origin_date,etag,usable', [
+    (None, None, False),
+    ('not-a-date', None, False),
+    ('Wed, 21 Oct 2015 07:28:59 GMT', None, False),
+    ('Wed, 21 Oct 2015 07:29:00 GMT', None, True),
+    ('Wed, 21 Oct 2015 07:30:00 GMT', 'W/"v1"', False),
+    ('Wed, 21 Oct 2015 07:30:00 GMT', '"v1"', False),
+])
+def test_proxied_resume_uses_origin_date_not_server_clock(monkeypatch, origin_date, etag, usable):
+    modified = 'Wed, 21 Oct 2015 07:28:00 GMT'
+    def origin(request):
+        headers = {'Last-Modified': modified, 'Content-Type': 'video/mp4'}
+        if origin_date:
+            headers['Date'] = origin_date
+        if etag:
+            headers['ETag'] = etag
+        if request.headers.get('range'):
+            assert request.headers['range'] == 'bytes=3-'
+            headers['Content-Range'] = 'bytes 3-5/6'
+            return httpx.Response(206, content=b'def', headers=headers)
+        return httpx.Response(200, content=b'abcdef', headers=headers)
+
+    upstream(monkeypatch, origin)
+    token = proxy.register_proxy_token(BASE + '/file', filename='sample.mp4', content_type='video/mp4')
+    url = f'/api/v1/stream?token={token}'
+    first = client.get(url)
+    assert first.content == b'abcdef'
+    assert first.headers.get('etag') == etag
+    assert first.headers.get('last-modified') == (modified if usable else None)
+    resumed = client.get(url, headers={'Range': 'bytes=3-', 'If-Range': modified})
+    assert resumed.status_code == (206 if usable else 416)
+    if usable:
+        assert resumed.content == b'def' and resumed.headers['last-modified'] == modified
+    if etag == '"v1"':
+        by_etag = client.get(url, headers={'Range': 'bytes=3-', 'If-Range': etag})
+        assert by_etag.status_code == 206 and by_etag.content == b'def'
+
+
 def gallery(monkeypatch, image, live=None):
     def url(path, mime):
         token = proxy.register_proxy_token(BASE + path, content_type=mime)
@@ -211,6 +249,56 @@ def test_mux_status(monkeypatch, stage):
     tok = proxy.register_proxy_token(BASE + '/list', is_hls=hls, audio_url_for_mux=None if hls else OTHER)
     result = client.get('/api/v1/stream', params={'token': tok})
     assert result.status_code == (502 if stage == 'corrupt' else 410)
+
+
+@pytest.fixture
+def local_clip(tmp_path, monkeypatch):
+    clip = tmp_path / 'sample.mp4'
+    subprocess.run([
+        resolve_ffmpeg(), '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+        'color=size=160x96:rate=25:duration=2', '-f', 'lavfi', '-i',
+        'anullsrc=r=48000:cl=stereo:d=2', '-c:v', 'libx264', '-c:a', 'aac',
+        '-movflags', '+faststart', str(clip),
+    ], check=True)
+    # Permit only the generated local fixture in place of an upstream request.
+    def check_source(url):
+        assert url == str(clip)
+        return url
+    monkeypatch.setattr(proxy, 'validate_public_url', check_source)
+    return str(clip)
+
+
+@pytest.mark.parametrize('route,params,mime', [
+    ('stream', {}, 'video/mp4'), ('audio', {'format': 'wav'}, 'audio/wav'),
+    ('gif', {'width': 200, 'fps': 6}, 'image/gif'),
+])
+def test_export_delivers_decodable_file_before_cleanup(local_clip, tmp_path, route, params, mime):
+    token = proxy.register_proxy_token(
+        local_clip, filename='sample.mp4', content_type='video/mp4', duration_seconds=2,
+        audio_url_for_mux=local_clip if route == 'stream' else None,
+    )
+    result = client.get('/api/v1/' + route, params={'token': token, **params})
+    assert result.status_code == 200
+    assert result.headers['content-type'] == mime
+    assert len(result.content) == int(result.headers['content-length']) > 0
+    subprocess.run([resolve_ffmpeg(), '-v', 'error', '-xerror', '-i', 'pipe:0',
+                    '-map', '0', '-f', 'null', '-'], input=result.content, check=True)
+    assert not list(tmp_path.glob('omnidown_*'))
+    assert not any(p.parent == tmp_path.resolve() for p in storage._ACTIVE_DIRS)
+
+
+@pytest.mark.parametrize('route,params', [('audio', {'format': 'wav'}), ('gif', {'width': 200})])
+def test_direct_export_checks_duration_after_trimming(local_clip, tmp_path, route, params):
+    # The source ended at 2 s, well before its advertised 6 s. A selection within
+    # the available interval is valid, but the full export must not be delivered.
+    token = proxy.register_proxy_token(local_clip, filename='clip.mp4', duration_seconds=6)
+    url = '/api/v1/' + route
+    clipped = client.get(url, params={'token': token, 'start_time': '0.5', 'end_time': '1.5', **params})
+    assert clipped.status_code == 200
+    full = client.get(url, params={'token': token, **params})
+    assert full.status_code == 502
+    assert not list(tmp_path.glob('omnidown_*'))
+    assert not any(p.parent == tmp_path.resolve() for p in storage._ACTIVE_DIRS)
 
 
 @pytest.mark.parametrize('route', ['stream', 'audio', 'gif'])

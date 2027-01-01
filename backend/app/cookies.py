@@ -21,6 +21,7 @@ _PLATFORMS: tuple[PlatformType, ...] = (
     "twitter_x",
     "bilibili",
     "youtube",
+    "weixin",
     "universal",
 )
 
@@ -32,6 +33,7 @@ _CANONICAL_COOKIE_DOMAINS: dict[PlatformType, tuple[str, ...]] = {
     "twitter_x": ("x.com", "twitter.com"),
     "bilibili": ("bilibili.com",),
     "youtube": ("youtube.com",),
+    "weixin": ("mp.weixin.qq.com", "weixin.qq.com"),
 }
 
 

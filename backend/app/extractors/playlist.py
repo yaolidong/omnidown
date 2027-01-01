@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import sys
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import yt_dlp
@@ -23,25 +22,77 @@ from app.sanitizer import (
     build_safe_async_client,
     detect_platform,
     get_explicit_proxy,
-    playwright_proxy_config,
+    is_xhs_profile,
     validate_public_url,
 )
 from app.storage import is_archived
+from app.uge_browser import uge_browser
 
-_PROFILE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"douyin\.com/(?:user|collection)/[A-Za-z0-9_-]+", re.IGNORECASE),
-    re.compile(r"(?:xiaohongshu|rednote)\.com/user/profile/[0-9a-fA-F]+", re.IGNORECASE),
-    re.compile(r"kuaishou\.com/profile/[A-Za-z0-9_-]+", re.IGNORECASE),
-    re.compile(r"weibo\.(?:com|cn)/(?:u/\d+|n/[^/?#]+)", re.IGNORECASE),
-    re.compile(r"space\.bilibili\.com/\d+", re.IGNORECASE),
-    re.compile(r"youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+)", re.IGNORECASE),
-)
-
-_WEIBO_UID_RE = re.compile(r"weibo\.(?:com|cn)/u/(\d+)")
+_PROFILE_PATTERNS = {
+    'douyin': r'/(?:user|collection)/[A-Za-z0-9_-]+',
+    'kuaishou': r'/profile/[A-Za-z0-9_-]+',
+    'weibo': r'/(?:u/\d+|n/[^/]+)',
+    'bilibili': r'/\d+(?:/(?:video|upload/video))?',
+    'youtube': r'/(?:@[^/]+|(?:channel|c|user)/[^/]+)(?:/(?:videos|shorts|streams|playlists|featured))?',
+}
+_WORK_PATHS = {
+    'douyin': r'/(?:video|note)/(\d{15,22})',
+    'kuaishou': r'/short-video/([A-Za-z0-9_-]{8,32})',
+    'xiaohongshu': r'/(?:explore|discovery/item|item)/([0-9a-fA-F]{16,32})',
+    'bilibili': r'/video/(BV[0-9A-Za-z]{10})',
+}
+_WEIBO_UID_RE = re.compile(r'/u/(\d+)/?$')
 
 
 def is_creator_profile_url(url: str) -> bool:
-    return any(p.search(url) for p in _PROFILE_PATTERNS)
+    parts = urlparse(url)
+    platform = detect_platform(url)
+    if platform == 'xiaohongshu':
+        return is_xhs_profile(url)
+    if platform == 'bilibili' and parts.hostname != 'space.bilibili.com':
+        return False
+    route = _PROFILE_PATTERNS.get(platform)
+    return bool(route and re.fullmatch(route, parts.path.rstrip('/'), re.I))
+
+
+def bilibili_part(query: str) -> int | None:
+    """Missing p and p=1 are identical. Reject ambiguous links before deduplication."""
+    params = parse_qs(query, keep_blank_values=True)
+    if ';' in query or any(k != 'p' and re.fullmatch(r'p(?:\[.*\])?', k.strip(), re.I) for k in params):
+        return None
+    values = params.get('p', ['1'])
+    if len(values) != 1 or not re.fullmatch(r'[0-9]{1,8}', values[0]):
+        return None
+    return int(values[0]) or None
+
+
+def _profile_work(profile: str, href: str) -> tuple[str, str] | None:
+    """Match a work by platform and complete path, never by a substring of a query."""
+    site = detect_platform(profile)
+    pattern = _WORK_PATHS.get(site)
+    if not pattern or not href or '\\' in href:
+        return None
+    try:
+        parts = urlparse(urljoin(profile, href))
+        if (parts.scheme not in ('http', 'https') or parts.username is not None
+                or parts.port not in (None, 443 if parts.scheme == 'https' else 80)
+                or parts.params or detect_platform(parts.geturl()) != site):
+            return None
+    except ValueError:
+        return None
+    path = parts.path.rstrip('/')
+    match = re.fullmatch(pattern, path)
+    if site == 'xiaohongshu' and not match:
+        owner = urlparse(profile).path.rstrip('/')
+        match = re.fullmatch(re.escape(owner) + r'/([0-9a-fA-F]{16,32})', path)
+        if path == owner:
+            query = parse_qs(parts.query)
+            ids = set(query.get('note_id', []) + query.get('noteId', []))
+            if len(ids) == 1:
+                match = re.fullmatch(r'([0-9a-fA-F]{16,32})', ids.pop())
+    if not match:
+        return None
+    return match[1], parts._replace(fragment='').geturl()
 
 
 def _apply_archive_flags(
@@ -198,7 +249,7 @@ async def _inspect_twitter_multi(url: str) -> PlaylistInspectResponse | None:
 
 
 async def _inspect_weibo_user_profile(url: str, cookie_str: str | None, limit: int) -> PlaylistInspectResponse | None:
-    m = _WEIBO_UID_RE.search(url)
+    m = _WEIBO_UID_RE.fullmatch(urlparse(url).path)
     if not m:
         return None
     uid = m.group(1)
@@ -288,114 +339,109 @@ async def _scrape_cn_profile_links_playwright(
     limit: int,
 ) -> PlaylistInspectResponse | None:
     """Headless Playwright fallback to collect work cards from Douyin / Xiaohongshu / Kuaishou creator profiles."""
-    if sys.platform.startswith("linux") and os.path.isdir("/opt/ms-playwright"):
-        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
-    try:
-        from playwright.async_api import async_playwright
-    except Exception:
-        return None
-
     platform = detect_platform(url)
+    if platform not in _WORK_PATHS or not is_creator_profile_url(url):
+        return None
 
     ua = (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
     )
-    async with async_playwright() as p:
-        pw_proxy = playwright_proxy_config()
-        launch_kw: dict[str, Any] = {"headless": True, "args": ["--no-sandbox"]}
-        if pw_proxy:
-            launch_kw["proxy"] = pw_proxy
-        browser = await p.chromium.launch(**launch_kw)
-        try:
-            context = await browser.new_context(user_agent=ua, viewport={"width": 1366, "height": 900})
-            if cookie_str:
-                cks = build_playwright_cookies(cookie_str, platform, url)
-                if cks:
-                    await context.add_cookies(cks)
+    async with uge_browser() as browser:
+        context = await browser.new_context(service_workers="block", user_agent=ua, viewport={"width": 1366, "height": 900})
+        if cookie_str:
+            cks = build_playwright_cookies(cookie_str, platform, url)
+            if cks:
+                await context.add_cookies(cks)
 
-            ssrf_blocked: list[str] = []
+        ssrf_blocked: list[str] = []
 
-            async def _ssrf_route_guard(route):
-                req_url = route.request.url
-                if req_url.startswith(("data:", "blob:", "about:")):
-                    await route.continue_()
-                    return
-                try:
-                    validate_public_url(req_url)
-                    await route.continue_()
-                except ValueError as exc:
-                    frame = getattr(route.request, "frame", None)
-                    is_main_frame = frame is None or getattr(frame, "parent_frame", None) is None
-                    is_nav = getattr(route.request, "is_navigation_request", None)
-                    if is_main_frame and (
-                        (callable(is_nav) and is_nav())
-                        or getattr(route.request, "resource_type", None) == "document"
-                    ):
-                        ssrf_blocked.append(str(exc))
-                    await route.abort("blockedbyclient")
-
-            await context.route("**/*", _ssrf_route_guard)
-            page = await context.new_page()
+        async def _ssrf_route_guard(route):
+            req_url = route.request.url
+            if req_url.startswith(("data:", "blob:", "about:")):
+                await route.continue_()
+                return
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=18000)
-            except Exception:
-                if ssrf_blocked:
-                    raise ValueError(ssrf_blocked[0])
-                raise
+                validate_public_url(req_url)
+                await route.continue_()
+            except ValueError as exc:
+                frame = getattr(route.request, "frame", None)
+                is_main_frame = frame is None or getattr(frame, "parent_frame", None) is None
+                is_nav = getattr(route.request, "is_navigation_request", None)
+                if is_main_frame and (
+                    (callable(is_nav) and is_nav())
+                    or getattr(route.request, "resource_type", None) == "document"
+                ):
+                    ssrf_blocked.append(str(exc))
+                await route.abort("blockedbyclient")
+
+        await context.route("**/*", _ssrf_route_guard)
+        page = await context.new_page()
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+        except Exception:
             if ssrf_blocked:
                 raise ValueError(ssrf_blocked[0])
-            await page.wait_for_timeout(3000)
-            # Scroll once to trigger lazy grid rendering
-            await page.evaluate("window.scrollBy(0, 900)")
-            await page.wait_for_timeout(1200)
+            raise
+        if ssrf_blocked:
+            raise ValueError(ssrf_blocked[0])
+        await page.wait_for_timeout(3000)
+        # Scroll once to trigger lazy grid rendering
+        await page.evaluate("window.scrollBy(0, 900)")
+        await page.wait_for_timeout(1200)
 
-            page_title = (await page.title()) or "博主主页作品集"
-            raw_links = await page.evaluate(
-                """() => {
-                    const items = [];
-                    document.querySelectorAll('a[href]').forEach(a => {
-                        const href = a.getAttribute('href') || '';
-                        const txt = (a.innerText || a.getAttribute('title') || '').trim();
-                        const img = a.querySelector('img');
-                        const thumb = img ? (img.currentSrc || img.src || '') : '';
-                        items.push({ href, title: txt, thumb });
-                    });
-                    return items;
-                }"""
-            )
-        finally:
-            await browser.close()
+        final_url = getattr(page, 'url', None) or url
+        if (detect_platform(final_url) != platform
+                or urlparse(final_url).path.rstrip('/') != urlparse(url).path.rstrip('/')
+                or not is_creator_profile_url(final_url)):
+            return None
+        page_title = (await page.title()) or "博主主页作品集"
+        raw_links = await page.evaluate(
+            """() => {
+                const items = [];
+                document.querySelectorAll('a[href]').forEach(a => {
+                    if (a.closest('nav, aside, footer, [role="navigation"], [role="complementary"], [hidden], [aria-hidden="true"]')) return;
+                    const href = a.href || '';
+                    const txt = (a.innerText || a.getAttribute('title') || '').trim();
+                    const img = a.querySelector('img');
+                    const thumb = img ? (img.currentSrc || img.src || '') : '';
+                    items.push({ href, title: txt, thumb });
+                });
+                return items;
+            }"""
+        )
 
-    work_re = re.compile(
-        r"(/(?:video|note)/\d{15,22}|/explore/[0-9a-fA-F]{16,32}|/short-video/[A-Za-z0-9_-]{8,32}|/video/BV[0-9A-Za-z]{10})"
-    )
-    seen: set[str] = set()
-    entries: list[PlaylistEntryItem] = []
+    by_id: dict[str, PlaylistEntryItem] = {}
     for row in raw_links or []:
         if not isinstance(row, dict):
             continue
-        full_u = urljoin(url, str(row.get("href") or "").strip())
-        if not work_re.search(full_u):
+        candidate = _profile_work(final_url, str(row.get('href') or '').strip())
+        if candidate is None:
             continue
-        base_key = full_u.split("?")[0]
-        if base_key in seen:
+        work_id, full_url = candidate
+        identity = work_id
+        if platform == 'bilibili':
+            part = bilibili_part(urlparse(full_url).query)
+            if part is None:
+                continue
+            identity = f'{work_id}:p{part}'
+        previous = by_id.get(identity)
+        if previous:
+            # The image and text cards can link to the same note. Keep a signed
+            # share if it appears later, without reordering the author's works.
+            if (platform == 'xiaohongshu' and parse_qs(urlparse(full_url).query).get('xsec_token')
+                    and not parse_qs(urlparse(previous.url).query).get('xsec_token')):
+                previous.url = full_url
             continue
-        seen.add(base_key)
-        idx = len(entries) + 1
-        raw_t = re.sub(r"\s+", " ", str(row.get("title") or "")).strip()
-        entries.append(
-            PlaylistEntryItem(
-                index=idx,
-                id=base_key.rsplit("/", 1)[-1] or str(idx),
-                title=(raw_t[:72] if raw_t else f"主页作品 #{idx}"),
-                url=full_u,
-                thumbnail=str(row.get("thumb") or "") or None,
-            )
+        if len(by_id) >= limit:
+            continue
+        idx = len(by_id) + 1
+        title = re.sub(r'\s+', ' ', str(row.get('title') or '')).strip()
+        by_id[identity] = PlaylistEntryItem(
+            index=idx, id=work_id, title=title[:72] or f'主页作品 #{idx}',
+            url=full_url, thumbnail=str(row.get('thumb') or '') or None,
         )
-        if len(entries) >= limit:
-            break
-
+    entries = list(by_id.values())
     if not entries:
         return None
 
@@ -414,6 +460,8 @@ async def inspect_playlist(
     cookies: dict[str, str] | None = None,
     limit: int = 50,
     skip_downloaded: bool = False,
+    *,
+    anonymous: bool = False,
 ) -> PlaylistInspectResponse:
     validate_public_url(url)
     platform = detect_platform(url)
@@ -424,9 +472,9 @@ async def inspect_playlist(
         if tw_res is not None:
             return _apply_archive_flags(tw_res, skip_downloaded=skip_downloaded)
 
-    cookie_header = get_cookie(platform, cookies)
+    cookie_header = None if anonymous else get_cookie(platform, cookies)
 
-    if platform == "weibo" and _WEIBO_UID_RE.search(url):
+    if platform == "weibo" and _WEIBO_UID_RE.fullmatch(urlparse(url).path):
         wb_prof = await _inspect_weibo_user_profile(url, cookie_header, limit)
         if wb_prof is not None:
             return _apply_archive_flags(wb_prof, skip_downloaded=skip_downloaded)

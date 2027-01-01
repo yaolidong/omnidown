@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html as html_lib
 import ipaddress
 import os
 import re
@@ -10,6 +11,7 @@ from app.models import PlatformType
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'，。！？；）》】]+", re.IGNORECASE)
 _TRAILING_PUNCT = ".,;!?)】》'\"]。"
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
 
 PLATFORM_LABELS: dict[PlatformType, str] = {
     "douyin": "抖音",
@@ -19,21 +21,36 @@ PLATFORM_LABELS: dict[PlatformType, str] = {
     "twitter_x": "X / Twitter",
     "bilibili": "哔哩哔哩",
     "youtube": "YouTube",
+    "weixin": "微信 / 公众号",
     "universal": "通用站点",
 }
+
+
+def is_xhs_profile(url: str) -> bool:
+    """A creator homepage can contain previews, but nested posts are individual works."""
+    parts = urlparse(url)
+    host = (parts.hostname or "").lower()
+    return (
+        any(host == d or host.endswith("." + d) for d in ("xiaohongshu.com", "rednote.com"))
+        and re.fullmatch(r"/user/profile/[^/]+/?", parts.path) is not None
+        and not re.search(r"(?:^|&)(?:note_id|noteId)=[^&]+", parts.query)
+    )
 
 
 def extract_urls_from_text(text: str) -> list[str]:
     """Extract clean, deduplicated HTTP(S) URLs from messy share text or batch input."""
     if not text:
         return []
+    sanitized_text = _ZERO_WIDTH_RE.sub("", text)
     seen: set[str] = set()
     urls: list[str] = []
-    for match in _URL_RE.findall(text):
+    for match in _URL_RE.findall(sanitized_text):
         cleaned = match.strip().rstrip(_TRAILING_PUNCT)
         # Handle occasional balanced parentheses stripped or trailing full-width punctuation
         while cleaned and cleaned[-1] in _TRAILING_PUNCT:
             cleaned = cleaned[:-1]
+        if "&amp;" in cleaned:
+            cleaned = html_lib.unescape(cleaned)
         if not cleaned.lower().startswith(("http://", "https://")):
             continue
         parsed = urlparse(cleaned)
@@ -74,6 +91,11 @@ def detect_platform(url: str) -> PlatformType:
         return "bilibili"
     if any(host == d or host.endswith(f".{d}") for d in ("youtube.com", "youtu.be")):
         return "youtube"
+    if any(
+        host == d or host.endswith(f".{d}")
+        for d in ("mp.weixin.qq.com", "channels.weixin.qq.com", "finder.video.qq.com", "weixin.qq.com")
+    ):
+        return "weixin"
     return "universal"
 
 

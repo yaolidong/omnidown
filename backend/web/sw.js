@@ -1,10 +1,12 @@
-const CACHE_NAME = "omnidown-shell-v3.6.1";
+const CACHE_NAME = "omnidown-shell-v3.6.1-r4";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/styles.css?v=3.6.1",
-  "/transfer.js?v=3.6.1",
-  "/app.js?v=3.6.1",
+  "/styles.css?v=3.6.1-r4",
+  "/transfer.js?v=3.6.1-r4",
+  "/subscriptions.js?v=3.6.1-r4",
+  "/nas.js?v=3.6.1-r4",
+  "/app.js?v=3.6.1-r4",
   "/manifest.webmanifest",
   "/icons/favicon.svg",
   "/icons/icon-192.png",
@@ -22,7 +24,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith("omnidown-shell-") && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();

@@ -36,7 +36,77 @@ ExtractedMedia post({
   if (mixed) 'zip_download_url': 'zip',
 });
 
+ExtractedMedia bili({String? member = 'main', String audio = 'a', bool clips = false}) =>
+    ExtractedMedia.fromJson({
+      'platform': 'bilibili',
+      'source_url': 'https://www.bilibili.com/video/BV1234567890',
+      'variants': [
+        for (final (i, codec) in ['avc1.64', 'hev1', 'av01', 'avc1'].indexed)
+          {
+            'id': 'mux_$i',
+            'member_id': clips && i == 2 ? 'second' : member,
+            'quality': i == 3 ? '720p' : '1080p',
+            'vcodec': codec,
+            'audio_id': audio,
+            'download_url': 'v$i',
+          },
+      ],
+    });
+
 void main() {
+  test('Bilibili source keys distinguish codecs, quality and mux audio', () {
+    final keys = <String>{};
+    for (var i = 0; i < 4; i++) {
+      final item = bili()..activeDownloadUrl = 'v$i';
+      keys.add(item.confirmDelivery()!);
+      expect(bili().shouldSkipOutput('best', history: [item]), i == 0);
+    }
+    expect(keys.length, 4);
+    expect(keys.first, '[["media:main",["mp4","1080p","source","avc1.64","a"]]]');
+    final fresh = bili()..archivedOutputs.add('[["media:main",["mp4","1080p","source"]]]');
+    expect(fresh.shouldSkipOutput('best'), isFalse);
+    fresh.archivedOutputs.add(keys.first);
+    expect(fresh.shouldSkipOutput('best'), isTrue);
+    fresh.selectedIndex = 0;
+    expect(fresh.shouldSkipOutput('best'), isFalse);
+    final other = bili(audio: 'b')..archivedOutputs.add(keys.first);
+    expect(other.shouldSkipOutput('best'), isFalse);
+    final restored = ExtractedMedia.fromJson(bili().toJson())..activeDownloadUrl = 'v0';
+    expect(restored.confirmDelivery(), keys.first);
+  });
+
+  test('reported clip count survives restart and blocks incomplete extraction', () {
+    final partial = ExtractedMedia.fromJson({
+      ...bili().toJson(),
+      'raw_metadata': {'clip_count': 2},
+    });
+    final restored = ExtractedMedia.fromJson(partial.toJson())..activeDownloadUrl = 'v0';
+    expect(restored.confirmDelivery(), isNull);
+  });
+
+  test('refresh preserves clip count and rejects a changed audio track', () {
+    final partial = ExtractedMedia.fromJson({
+      ...bili().toJson(),
+      'raw_metadata': {'clip_count': 2},
+    })..activeDownloadUrl = 'v0';
+    expect(partial.refreshOutput(bili(audio: 'b')), isFalse);
+    expect(partial.refreshOutput(bili()), isTrue);
+    expect(partial.confirmDelivery(), isNull);
+    expect(partial.toJson()['raw_metadata'], {'clip_count': 2});
+  });
+
+  test('unidentified same-quality clips cannot certify a whole work', () {
+    final unknown = bili(member: null)..activeDownloadUrl = 'v0';
+    expect(unknown.isWholeOutput('v0'), isFalse);
+    expect(unknown.confirmDelivery(), isNull);
+    final clips = bili(clips: true)..activeDownloadUrl = 'v0';
+    expect(clips.confirmDelivery(), isNull);
+    clips.activeDownloadUrl = 'v1';
+    expect(clips.confirmDelivery(), isNull);
+    clips.activeDownloadUrl = 'v2';
+    expect(clips.confirmDelivery(), contains('media:second'));
+  });
+
   test('an expired gallery is refreshed instead of retrying the failed address', () {
     expect(DownloadFailure.response(502, {'x-omnidown-error': 'expired'}).expired, isTrue);
     expect(DownloadFailure.response(502, {}).expired, isFalse);

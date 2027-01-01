@@ -168,7 +168,26 @@ def load_proxy_token(token: str, ttl_seconds: float) -> dict[str, Any] | None:
             return None
 
 
+def _history_source(url: str) -> str:
+    if detect_platform(url) != 'xiaohongshu':
+        return url
+    parts = urlparse(url)
+    match = re.fullmatch(r'/(?:explore|item|discovery/item|user/profile/[^/]+)/([a-fA-F0-9]{16,32})/?', parts.path)
+    if match:
+        return f'https://www.xiaohongshu.com/explore/{match[1].lower()}'
+    if re.fullmatch(r'/user/profile/[^/]+/?', parts.path):
+        query = parse_qs(parts.query)
+        ids = query.get('note_id', []) + query.get('noteId', [])
+        if len(ids) == 1 and re.fullmatch(r'[a-fA-F0-9]{16,32}', ids[0]):
+            return f'https://www.xiaohongshu.com/explore/{ids[0].lower()}'
+    return parts._replace(query='', fragment='').geturl()
+
+
 def persist_task_media(task_id: str, payload: dict[str, Any], created_at: float) -> None:
+    payload = dict(payload)
+    for field in ('source_url', 'resolved_url'):
+        if payload.get(field):
+            payload[field] = _history_source(payload[field])
     with _DB_LOCK:
         conn = _get_conn()
         conn.execute(
@@ -218,6 +237,7 @@ _ID_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 def build_archive_key(platform: str, url: str, explicit_id: str | None = None) -> str:
+    url = _history_source(url)
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     qs = parse_qs(parsed.query)
@@ -315,6 +335,7 @@ def mark_archived(
     media_id: str | None = None,
     output_key: str | None = None,
 ) -> str:
+    source_url = _history_source(source_url)
     work_key = build_archive_key(platform, source_url, media_id)
     output_key = output_key or None
     key = _delivery_key(work_key, output_key)

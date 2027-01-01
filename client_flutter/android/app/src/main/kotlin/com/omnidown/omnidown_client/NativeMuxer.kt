@@ -107,6 +107,8 @@ internal object NativeMuxer {
             val info = MediaCodec.BufferInfo()
             var lastVideoExactPts = Long.MIN_VALUE
             var lastAudioPts = -1L
+            val video = MuxTiming.WrittenTrack()
+            val audio = MuxTiming.WrittenTrack()
             var videoDone = false
             var audioDone = false
 
@@ -126,7 +128,7 @@ internal object NativeMuxer {
                 if (pickVideo) {
                     val (buf, read) = readSampleSafe(videoExtractor, vBuf)
                     vBuf = buf
-                    if (read < 0) {
+                    if (read <= 0) {
                         if (!videoExtractor.advance()) videoDone = true
                         continue
                     }
@@ -141,11 +143,12 @@ internal object NativeMuxer {
                     info.presentationTimeUs = pts
                     info.flags = mapFlags(videoExtractor.sampleFlags)
                     muxer.writeSampleData(outVideoTrack, vBuf, info)
+                    video.record(pts)
                     if (!videoExtractor.advance()) videoDone = true
                 } else {
                     val (buf, read) = readSampleSafe(audioExtractor, aBuf)
                     aBuf = buf
-                    if (read < 0) {
+                    if (read <= 0) {
                         if (!audioExtractor.advance()) audioDone = true
                         continue
                     }
@@ -160,12 +163,16 @@ internal object NativeMuxer {
                     info.presentationTimeUs = pts
                     info.flags = mapFlags(audioExtractor.sampleFlags)
                     muxer.writeSampleData(outAudioTrack, aBuf, info)
+                    audio.record(pts)
                     if (!audioExtractor.advance()) audioDone = true
                 }
             }
 
+            checkCancelled(cancelFlag)
+            MuxTiming.validateTracks(video, audio)
             muxer.stop()
             started = false
+            checkCancelled(cancelFlag)
             if (!outFile.isFile || outFile.length() == 0L) {
                 throw IllegalStateException("合并后的 MP4 文件为空")
             }
@@ -201,6 +208,8 @@ internal object NativeMuxer {
                 throw IllegalStateException("未在流中识别到可封装的音视频轨道")
             }
 
+            val video = videoIn?.let { MuxTiming.WrittenTrack() }
+            val audio = audioIn?.let { MuxTiming.WrittenTrack() }
             val trackMap = HashMap<Int, Int>()
             if (videoIn != null) {
                 val vFmt = extractor.getTrackFormat(videoIn)
@@ -243,6 +252,10 @@ internal object NativeMuxer {
                 val (nextBuf, read) = readSampleSafe(extractor, buffer)
                 buffer = nextBuf
                 if (read < 0) break
+                if (read == 0) {
+                    if (!extractor.advance()) break
+                    continue
+                }
 
                 val pts = if (trackIndex == videoIn) {
                     val p = MuxTiming.normalizeVideoPts(
@@ -267,11 +280,15 @@ internal object NativeMuxer {
                 info.presentationTimeUs = pts
                 info.flags = mapFlags(extractor.sampleFlags)
                 muxer.writeSampleData(outTrack, buffer, info)
+                if (trackIndex == videoIn) video?.record(pts) else audio?.record(pts)
                 if (!extractor.advance()) break
             }
 
+            checkCancelled(cancelFlag)
+            MuxTiming.validateTracks(video, audio)
             muxer.stop()
             started = false
+            checkCancelled(cancelFlag)
             if (!outFile.isFile || outFile.length() == 0L) {
                 throw IllegalStateException("封装后的 MP4 文件为空")
             }

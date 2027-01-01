@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -188,7 +187,8 @@ class CredentialVault {
     return null;
   }
 
-  static bool get supportsNativeWebLogin => !kIsWeb && Platform.isAndroid;
+  static bool get supportsNativeWebLogin =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   static String? _originOf(String serverUrl) {
     final trimmed = serverUrl.trim();
@@ -238,18 +238,25 @@ class CredentialVault {
   }
 
   static bool looksLikeLoginError(String error, String? hint) {
-    final combined = '$error ${hint ?? ''}'.toLowerCase();
-    return combined.contains('登录') ||
-        combined.contains('login') ||
-        combined.contains('cookie') ||
-        combined.contains('滑块') ||
-        combined.contains('验证') ||
-        combined.contains('风控') ||
-        combined.contains('年龄限制') ||
-        combined.contains('412') ||
-        combined.contains('401') ||
-        combined.contains('403') ||
-        combined.contains('nsfw');
+    // A fallback suggestion, filename, numeric work ID or media validation
+    // failure alone is not evidence that a site requested authentication.
+    final evidence = RegExp(
+      r'登录|滑块|验证码|安全验证|触发了?验证|完成验证|风控|年龄限制|受限内容|'
+      r'\b(?:captcha|nsfw|sign in|login required|please log in|fresh cookies)\b|'
+      r'\bhttp(?:/\d(?:\.\d)?)?\s+(?:401|403|412)\b|'
+      r'cookies?\s*(?:已失效|已过期|必填|无效|expired|required)',
+      caseSensitive: false,
+    );
+    return evidence.hasMatch(error) ||
+        (hint != null && !hint.contains('若该站点需要登录') &&
+            evidence.hasMatch(hint));
+  }
+
+  static bool _completeWebLogin(String platform, String cookie) {
+    if (cookie.isEmpty) return false;
+    return platform != 'twitter_x' ||
+        (hasAnyAuthCookie(cookie, const ['auth_token']) &&
+         hasAnyAuthCookie(cookie, const ['ct0']));
   }
 
   Future<String?> _readRaw(String key) async {
@@ -257,7 +264,7 @@ class CredentialVault {
     try {
       return await _vaultChannel.invokeMethod<String>('read', {'key': key});
     } on MissingPluginException {
-      return null;
+      throw const _VaultReadException('Vault unavailable');
     } on PlatformException catch (e) {
       throw _VaultReadException(e.message ?? e.code);
     }
@@ -272,8 +279,7 @@ class CredentialVault {
       });
       return ok == true;
     } on MissingPluginException {
-      // Headless unit test without a native vault mock handler.
-      return !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+      return false;
     } on PlatformException {
       return false;
     }
@@ -285,100 +291,113 @@ class CredentialVault {
       final ok = await _vaultChannel.invokeMethod<bool>('delete', {'key': key});
       return ok == true;
     } on MissingPluginException {
-      return !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+      return false;
     } on PlatformException {
       return false;
     }
   }
 
-  Future<Map<String, String>> _loadApiKeyMap() async {
-    final raw = await _readRaw(_apiKeyMapKey);
-    if (raw == null || raw.isEmpty) return <String, String>{};
+  // Only a missing record means an empty vault.
+  Future<Map<String, String>?> _readMap(String key) async {
     try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return <String, String>{};
-      return {
-        for (final entry in decoded.entries)
-          if (entry.key is String &&
-              entry.value is String &&
-              (entry.value as String).trim().isNotEmpty)
-            entry.key as String: (entry.value as String).trim(),
-      };
-    } catch (_) {
-      return <String, String>{};
+      final raw = await _readRaw(key);
+      if (raw == null) return {};
+      final data = jsonDecode(raw);
+      if (data is! Map<String, dynamic>) return null;
+      final result = <String, String>{};
+      for (final entry in data.entries) {
+        final value = entry.value;
+        if (entry.key.trim().isEmpty || value is! String || value.trim().isEmpty) {
+          return null;
+        }
+        result[entry.key] = value.trim();
+      }
+      return result;
+    } on _VaultReadException {
+      return null;
+    } on FormatException {
+      return null;
     }
   }
 
-  Future<String?> loadApiKeyForServer(String serverUrl) async {
+  Future<({bool readable, String? key})> readServerKey(String serverUrl) async {
     final origin = _originOf(serverUrl);
-    if (origin == null) return null;
-    try {
-      final map = await _loadApiKeyMap();
-      final key = map[origin];
-      return (key != null && key.isNotEmpty) ? key : null;
-    } on _VaultReadException {
-      return null;
-    }
+    if (origin == null) return (readable: true, key: null);
+    final map = await _readMap(_apiKeyMapKey);
+    return (readable: map != null, key: map?[origin]);
+  }
+
+  Future<String?> loadApiKeyForServer(String serverUrl) async =>
+      (await readServerKey(serverUrl)).key;
+
+  // Serialize read-modify-write across all instances sharing the native store.
+  static Future<void>? _writes;
+
+  Future<Map<String, String>?> _updateMap(
+    String key,
+    void Function(Map<String, String>) update,
+  ) {
+    final next = (_writes ?? Future<void>.value()).then((_) async {
+      final map = await _readMap(key);
+      if (map == null) return null;
+      update(map);
+      final saved = map.isEmpty
+          ? await _deleteRaw(key)
+          : await _writeRaw(key, jsonEncode(map));
+      return saved ? map : null;
+    });
+    final tail = next.then<void>((_) {}, onError: (Object _) {});
+    _writes = tail;
+    tail.whenComplete(() {
+      if (identical(_writes, tail)) _writes = null;
+    });
+    return next;
   }
 
   Future<bool> saveApiKeyForServer(String serverUrl, String? apiKey) async {
     final origin = _originOf(serverUrl);
     if (origin == null) return true;
-    final Map<String, String> map;
-    try {
-      map = await _loadApiKeyMap();
-    } on _VaultReadException {
-      // Never overwrite the entire multi-origin map on a transient vault read error.
-      return false;
-    }
     final cleaned = apiKey?.trim() ?? '';
-    if (cleaned.isEmpty) {
-      map.remove(origin);
-    } else {
-      map[origin] = cleaned;
-    }
-    if (map.isEmpty) {
-      return _deleteRaw(_apiKeyMapKey);
-    }
-    return _writeRaw(_apiKeyMapKey, jsonEncode(map));
-  }
-
-  Future<Map<String, String>> loadLocalCookies() async {
-    final String? raw;
-    try {
-      raw = await _readRaw(_localCookiesKey);
-    } on _VaultReadException {
-      return <String, String>{};
-    }
-    if (raw == null || raw.isEmpty) return <String, String>{};
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return <String, String>{};
-      final out = <String, String>{};
-      for (final entry in decoded.entries) {
-        final key = entry.key.toString();
-        if (!allowedPlatformIds.contains(key)) continue;
-        final cleaned = cleanCookieValue(entry.value?.toString() ?? '');
-        if (cleaned.isNotEmpty) out[key] = cleaned;
+    final saved = await _updateMap(_apiKeyMapKey, (map) {
+      if (cleaned.isEmpty) {
+        map.remove(origin);
+      } else {
+        map[origin] = cleaned;
       }
-      return out;
-    } catch (_) {
-      return <String, String>{};
-    }
+    });
+    return saved != null;
   }
 
-  Future<bool> saveLocalCookies(Map<String, String> cookies) async {
-    final filtered = <String, String>{};
-    for (final entry in cookies.entries) {
-      if (!allowedPlatformIds.contains(entry.key)) continue;
-      final cleaned = cleanCookieValue(entry.value);
-      if (cleaned.isNotEmpty) filtered[entry.key] = cleaned;
-    }
-    if (filtered.isEmpty) {
-      return _deleteRaw(_localCookiesKey);
-    }
-    return _writeRaw(_localCookiesKey, jsonEncode(filtered));
+  Map<String, String> _knownCookies(Map<String, String> map) => {
+    for (final entry in map.entries)
+      if (allowedPlatformIds.contains(entry.key) &&
+          cleanCookieValue(entry.value).isNotEmpty)
+        entry.key: cleanCookieValue(entry.value),
+  };
+
+  Future<Map<String, String>?> readLocalCookies() async {
+    final map = await _readMap(_localCookiesKey);
+    return map == null ? null : _knownCookies(map);
   }
+
+  Future<Map<String, String>> loadLocalCookies() async =>
+      await readLocalCookies() ?? {};
+
+  Future<Map<String, String>?> updateLocalCookies(Map<String, String> changes,
+      {Iterable<String> remove = const [], bool clear = false}) async {
+    final additions = _knownCookies(changes);
+    final saved = await _updateMap(_localCookiesKey, (map) {
+      if (clear) map.clear();
+      for (final id in remove) {
+        map.remove(id);
+      }
+      map.addAll(additions);
+    });
+    return saved == null ? null : _knownCookies(saved);
+  }
+
+  Future<bool> saveLocalCookies(Map<String, String> cookies) async =>
+      await updateLocalCookies(cookies, clear: true) != null;
 
   Future<WebLoginResult?> openNativeWebLogin(AuthPlatformSpec spec) async {
     if (!supportsNativeWebLogin) return null;
@@ -396,7 +415,7 @@ class CredentialVault {
     );
     if (res == null) return null;
     final cookie = cleanCookieValue((res['cookie'] ?? '').toString());
-    if (cookie.isEmpty) return null;
+    if (!_completeWebLogin(spec.id, cookie)) return null;
     final count = (res['count'] is int)
         ? res['count'] as int
         : cookie.split(';').where((e) => e.contains('=')).length;
@@ -413,7 +432,7 @@ class CredentialVault {
       if (res == null) return null;
       final platform = (res['platform'] ?? '').toString();
       final cookie = cleanCookieValue((res['cookie'] ?? '').toString());
-      if (!allowedPlatformIds.contains(platform) || cookie.isEmpty) {
+      if (!allowedPlatformIds.contains(platform) || !_completeWebLogin(platform, cookie)) {
         return null;
       }
       final count = (res['count'] is int)

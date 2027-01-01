@@ -21,6 +21,14 @@ class MediaVariant {
   final int? height;
   final int? filesize;
   final String? vcodec;
+  final String? audioId;
+
+  String? get outputAudioId {
+    if (audioId != null) return audioId;
+    final path = Uri.tryParse(dashAudioUrl ?? '')?.path;
+    if (path == null || path.isEmpty) return null;
+    return 'dash:${sha256.convert(utf8.encode(path))}';
+  }
   final bool isAudioOnly;
   final bool isGifSource;
   final String downloadUrl;
@@ -37,6 +45,7 @@ class MediaVariant {
     this.height,
     this.filesize,
     this.vcodec,
+    this.audioId,
     required this.isAudioOnly,
     this.isGifSource = false,
     required this.downloadUrl,
@@ -50,11 +59,13 @@ class MediaVariant {
       id: (json['id'] ?? '').toString(),
       label: (json['label'] ?? 'MP4').toString(),
       format: (json['format'] ?? 'mp4').toString(),
-      quality: (json['quality'] ?? 'HD').toString(),
+      // Legacy HD/SD choices sometimes carry the quality only in the ID.
+      quality: (json['quality'] ?? (json['id'] == 'sd' ? 'SD' : 'HD')).toString(),
       width: json['width'] is int ? json['width'] as int : null,
       height: json['height'] is int ? json['height'] as int : null,
       filesize: json['filesize'] is int ? json['filesize'] as int : null,
       vcodec: json['vcodec']?.toString(),
+      audioId: json['audio_id'] as String?,
       isAudioOnly: json['is_audio_only'] == true,
       isGifSource: json['is_gif_source'] == true,
       downloadUrl: (json['download_url'] ?? '').toString(),
@@ -73,6 +84,7 @@ class MediaVariant {
     'height': height,
     'filesize': filesize,
     'vcodec': vcodec,
+    if (audioId != null) 'audio_id': audioId,
     'is_audio_only': isAudioOnly,
     'is_gif_source': isGifSource,
     'download_url': downloadUrl,
@@ -243,6 +255,35 @@ class ExtractedMedia {
   final String platformLabel;
   final String sourceUrl;
   final String resolvedUrl;
+
+  // Keep the live share link available to the extractor, but persist only
+  // the note identity. Media URLs and other platforms have different rules.
+  static String _historyPage(String raw) {
+    try {
+      final uri = Uri.parse(raw);
+      if (!const {'http', 'https'}.contains(uri.scheme) ||
+          !const ['xiaohongshu.com', 'rednote.com', 'xhslink.com', 'xhslink.cn']
+              .any((d) => uri.host == d || uri.host.endsWith('.$d'))) {
+        return raw;
+      }
+      var id = RegExp(r'^/(?:explore|discovery/item|item|user/profile/[^/]+)/([^/]+)/?$')
+          .firstMatch(uri.path)?.group(1);
+      if (RegExp(r'^/user/profile/[^/]+/?$').hasMatch(uri.path)) {
+        final fields = uri.queryParametersAll;
+        id = [...?fields['noteId'], ...?fields['note_id']].singleOrNull;
+      }
+      if (id != null && RegExp(r'^[a-fA-F0-9]{16,32}$').hasMatch(id)) {
+        return 'https://www.xiaohongshu.com/explore/${id.toLowerCase()}';
+      }
+      return '${uri.origin}${uri.path}';
+    } on FormatException {
+      return raw.toLowerCase().contains('xsec_token') ? '' : raw;
+    }
+  }
+
+  late final String historySourceUrl = _historyPage(sourceUrl);
+  late final String _historyResolvedUrl = _historyPage(resolvedUrl);
+
   final String title;
   final String author;
   final String? authorHandle;
@@ -257,6 +298,7 @@ class ExtractedMedia {
   String? audioExtractUrl;
   String? gifConvertUrl;
   String? zipDownloadUrl;
+  String? danmakuUrl;
   bool alreadyDownloaded;
   final Set<String> archivedOutputs = {};
   String extractorEngine;
@@ -269,7 +311,7 @@ class ExtractedMedia {
     if (isDirectCard) {
       // Legacy direct cards must never resolve relative tokens against a new server.
       return <String?>[
-        coverUrl, audioExtractUrl, gifConvertUrl, zipDownloadUrl,
+        coverUrl, audioExtractUrl, gifConvertUrl, zipDownloadUrl, danmakuUrl,
         ...variants.map((v) => v.downloadUrl),
         ...variants.map((v) => v.dashAudioUrl),
         ...subtitles.map((s) => s.downloadUrl),
@@ -351,6 +393,17 @@ class ExtractedMedia {
     ],
   ];
 
+  // Multiple DASH renditions can share one video URL. Always use the same
+  // choice when fetching, refreshing and recording delivery after a restart.
+  MediaVariant? variantForUrl(String url) {
+    final selected = selectedIndex;
+    if (selected != null && selected >= 0 && selected < variants.length) {
+      final choice = variants[selected];
+      if (choice.downloadUrl == url) return choice;
+    }
+    return variants.where((v) => v.downloadUrl == url).firstOrNull;
+  }
+
   // Validate the entire replacement before dropping expired URLs and job IDs.
   bool refreshOutput(ExtractedMedia fresh) {
     final old = activeDownloadUrl;
@@ -390,6 +443,7 @@ class ExtractedMedia {
             n.isAudioOnly == v.isAudioOnly &&
             n.height == v.height &&
             n.width == v.width &&
+            n.outputAudioId == v.outputAudioId &&
             n.vcodec == v.vcodec,
       );
       final exact = matches.where((n) => n.id == v.id);
@@ -403,7 +457,7 @@ class ExtractedMedia {
           (n) => n.lang == v.lang && n.ext == v.ext && n.isAuto == v.isAuto,
         )
         .singleOrNull;
-    final video = variants.where((v) => v.downloadUrl == old).firstOrNull;
+    final video = variantForUrl(old);
     final sub = subtitles.where((s) => s.downloadUrl == old).firstOrNull;
     String? url;
     if (old == zipDownloadUrl) {
@@ -458,6 +512,7 @@ class ExtractedMedia {
           : null;
       selectedIndex = match == null ? null : fresh.variants.indexOf(match);
     }
+    _clipCount = math.max(_clipCount, fresh._clipCount);
     extractorEngine = fresh.extractorEngine;
     parsedService = fresh.extractorEngine.startsWith('offline_') ? null : activeService;
     variants = fresh.variants;
@@ -466,6 +521,7 @@ class ExtractedMedia {
     audioExtractUrl = fresh.audioExtractUrl;
     gifConvertUrl = fresh.gifConvertUrl;
     zipDownloadUrl = fresh.zipDownloadUrl;
+    danmakuUrl = fresh.danmakuUrl;
     directHeaders = fresh.directHeaders;
     coverUrl = fresh.coverUrl;
     activeDownloadUrl = url;
@@ -484,6 +540,26 @@ class ExtractedMedia {
     return 'media:main';
   }
 
+  int _clipCount = 0;
+
+  bool get _ambiguousMembers {
+    if (mediaKind == 'gallery') return false;
+    final primary = variants.where((v) => mediaKind == 'audio' || !v.isAudioOnly);
+    if (_clipCount > primary.map(_member).toSet().length) return true;
+    if (primary.every((v) => v.memberId?.isNotEmpty == true)) return false;
+    // Local Bilibili extraction builds all these variants from a single CID.
+    if (extractorEngine == 'offline_dart_bilibili' &&
+        primary.every((v) => v.memberId == null &&
+            (v.id.startsWith('off_bili_dash_') || v.id == 'off_bili_mp4'))) {
+      return false;
+    }
+    return primary.any((v) => v.id.startsWith('#')) ||
+        (primary.length > 1 &&
+            (primary.any((v) => v.memberId?.isNotEmpty == true) ||
+                platform == 'twitter_x' ||
+                primary.map((v) => v.quality).toSet().length != primary.length));
+  }
+
   Set<String> get _requiredMembers => {
     if (gallery.isNotEmpty || mediaKind == 'gallery') 'gallery',
     if (mediaKind != 'gallery')
@@ -494,18 +570,15 @@ class ExtractedMedia {
   String? _outputMember(String url) {
     if (url == zipDownloadUrl) return 'gallery';
     if (mediaKind == 'gallery') return null;
-    final v = variants
-        .where(
-          (v) =>
-              v.downloadUrl == url && (!v.isAudioOnly || mediaKind == 'audio'),
-        )
-        .firstOrNull;
-    return v == null ? null : _member(v);
+    final v = variantForUrl(url);
+    if (v == null || (v.isAudioOnly && mediaKind != 'audio')) return null;
+    return _member(v);
   }
 
   bool isWholeOutput(String url, {bool customJob = false}) {
     final part = _outputMember(url);
     return !customJob &&
+        !_ambiguousMembers &&
         part != null &&
         _requiredMembers.length == 1 &&
         _requiredMembers.contains(part);
@@ -513,17 +586,17 @@ class ExtractedMedia {
 
   // Called only after all bytes and any requested MediaStore export are confirmed.
   String? confirmDelivery() {
-    if (activeJobPayload != null || activeDownloadUrl == null) return null;
+    if (_ambiguousMembers || activeJobPayload != null || activeDownloadUrl == null) return null;
     final part = savingGallery ? 'gallery' : _outputMember(activeDownloadUrl!);
     if (part == null || !_requiredMembers.contains(part)) return null;
-    final variant = variants
-        .where((v) => v.downloadUrl == activeDownloadUrl)
-        .firstOrNull;
+    final variant = variantForUrl(activeDownloadUrl!);
     _delivered[part] = _spec(part, variant, savingGallery, activeForceH264);
     return _deliveryKey;
   }
 
   String _spec(String part, MediaVariant? variant, bool savingGallery, bool activeForceH264) {
+    final codec = activeForceH264 ? '' : variant?.vcodec?.trim().toLowerCase() ?? '';
+    final audio = variant?.outputAudioId;
     final photos = [...gallery]
       ..sort(
         (a, b) => (a.identity ?? a.index.toString()).compareTo(
@@ -546,12 +619,14 @@ class ExtractedMedia {
               activeForceH264 ? 'mp4' : variant?.format,
               variant?.quality,
               activeForceH264 ? 'h264' : 'source',
+              if (codec.isNotEmpty || audio != null) codec,
+              ?audio,
             ],
     );
   }
 
   String? get _deliveryKey {
-    if (!_requiredMembers.every(_delivered.containsKey)) return null;
+    if (_ambiguousMembers || !_requiredMembers.every(_delivered.containsKey)) return null;
     final parts = _requiredMembers.toList()..sort();
     return jsonEncode([
       for (final id in parts) [id, jsonDecode(_delivered[id]!)],
@@ -564,7 +639,10 @@ class ExtractedMedia {
     bool album = false,
     Iterable<ExtractedMedia> history = const [],
   }) {
-    if (explicit || preset == 'manual' || _requiredMembers.length != 1) return false;
+    if (explicit || selectedIndex != null || preset == 'manual' ||
+        _ambiguousMembers || _requiredMembers.length != 1) {
+      return false;
+    }
     final part = _requiredMembers.single;
     MediaVariant? variant;
     if (part == 'gallery') {
@@ -577,18 +655,13 @@ class ExtractedMedia {
       final choice = selectedOutput(preset, selectedIndex);
       if (choice == null || choice.index < 0 || _outputMember(choice.url) != part) return false;
       variant = variants[choice.index];
-      final primary = variants.where((v) => mediaKind == 'audio' || !v.isAudioOnly);
-      if (variant.memberId?.isNotEmpty != true && primary.length > 1 &&
-          (platform == 'twitter_x' || primary.map((v) => v.quality).toSet().length != primary.length)) {
-        return false;
-      }
       forceH264 = forceH264 && choice.isVideo;
     }
     final key = jsonEncode([[part, jsonDecode(_spec(part, variant, album, forceH264))]]);
     if (archivedOutputs.contains(key)) return true;
-    return sourceUrl.isNotEmpty && history.any((old) =>
-      old.platform == platform && old.sourceUrl == sourceUrl &&
-      old.resolvedUrl == resolvedUrl && old._deliveryKey == key);
+    return historySourceUrl.isNotEmpty && history.any((old) =>
+      old.platform == platform && old.historySourceUrl == historySourceUrl &&
+      old._historyResolvedUrl == _historyResolvedUrl && old._deliveryKey == key);
   }
 
   static bool isConversionStream(String url, String base) {
@@ -658,6 +731,7 @@ class ExtractedMedia {
     this.audioExtractUrl,
     this.gifConvertUrl,
     this.zipDownloadUrl,
+    this.danmakuUrl,
     this.alreadyDownloaded = false,
     required this.extractorEngine,
     this.directHeaders,
@@ -711,6 +785,7 @@ class ExtractedMedia {
       audioExtractUrl: json['audio_extract_url']?.toString(),
       gifConvertUrl: json['gif_convert_url']?.toString(),
       zipDownloadUrl: json['zip_download_url']?.toString(),
+      danmakuUrl: json['danmaku_url']?.toString(),
       alreadyDownloaded: json['already_downloaded'] == true,
       extractorEngine: (json['extractor_engine'] ?? '').toString(),
       directHeaders: parsedHeaders,
@@ -718,6 +793,10 @@ class ExtractedMedia {
       savedPath: json['saved_path']?.toString(),
       statusText: (json['status_text'] ?? '').toString(),
     );
+    final metadata = json['raw_metadata'];
+    if (metadata is Map && metadata['clip_count'] is int) {
+      media._clipCount = metadata['clip_count'] as int;
+    }
     media.parsedService = json['parsed_service'] as String?;
     final archived = json['archived_outputs'];
     if (archived is List) media.archivedOutputs.addAll(archived.whereType<String>());
@@ -772,10 +851,11 @@ class ExtractedMedia {
     'task_id': taskId,
     'queue_id': queueId,
     'delivered': _delivered,
+    if (_clipCount > 0) 'raw_metadata': {'clip_count': _clipCount},
     'platform': platform,
     'platform_label': platformLabel,
-    'source_url': sourceUrl,
-    'resolved_url': resolvedUrl,
+    'source_url': historySourceUrl,
+    'resolved_url': _historyResolvedUrl,
     'title': title,
     'author': author,
     'author_handle': authorHandle,
@@ -790,6 +870,7 @@ class ExtractedMedia {
     'audio_extract_url': audioExtractUrl,
     'gif_convert_url': gifConvertUrl,
     'zip_download_url': zipDownloadUrl,
+    if (danmakuUrl != null) 'danmaku_url': danmakuUrl,
     'already_downloaded': alreadyDownloaded,
     'extractor_engine': extractorEngine,
     if (parsedService != null) 'parsed_service': parsedService,
@@ -830,6 +911,57 @@ class ExtractedMedia {
     'saved_path': savedPath,
     'status_text': savedPath != null || isFailed ? statusText : '',
   };
+}
+
+class NasTaskItem {
+  final String id;
+  final String platform;
+  final String platformLabel;
+  final String title;
+  final String author;
+  final String status;
+  final int progressPct;
+  final String stage;
+  final String? relPath;
+  final int sizeBytes;
+  final String? error;
+  final String? streamUrl;
+
+  const NasTaskItem({
+    required this.id,
+    required this.platform,
+    required this.platformLabel,
+    required this.title,
+    required this.author,
+    required this.status,
+    required this.progressPct,
+    required this.stage,
+    this.relPath,
+    this.sizeBytes = 0,
+    this.error,
+    this.streamUrl,
+  });
+
+  factory NasTaskItem.fromJson(Map<String, dynamic> json) {
+    return NasTaskItem(
+      id: (json['id'] ?? '').toString(),
+      platform: (json['platform'] ?? 'universal').toString(),
+      platformLabel: (json['platform_label'] ?? '通用站点').toString(),
+      title: (json['title'] ?? 'NAS 任务').toString(),
+      author: (json['author'] ?? '').toString(),
+      status: (json['status'] ?? 'queued').toString(),
+      progressPct: (json['progress_pct'] is num)
+          ? (json['progress_pct'] as num).toInt()
+          : 0,
+      stage: (json['stage'] ?? '').toString(),
+      relPath: json['rel_path']?.toString(),
+      sizeBytes: (json['size_bytes'] is num)
+          ? (json['size_bytes'] as num).toInt()
+          : 0,
+      error: json['error']?.toString(),
+      streamUrl: json['stream_url']?.toString(),
+    );
+  }
 }
 
 class PlaylistEntryItem {
@@ -903,12 +1035,16 @@ class ExtractErrorItem {
   final String platform;
   final String error;
   final String? hint;
+  // Evidence about this attempt only. Never accept it from a server response
+  // or retain it after a restart, when the saved account may have changed.
+  final bool localLoginRejected;
 
   const ExtractErrorItem({
     required this.url,
     required this.platform,
     required this.error,
     this.hint,
+    this.localLoginRejected = false,
   });
 
   factory ExtractErrorItem.fromJson(Map<String, dynamic> json) {

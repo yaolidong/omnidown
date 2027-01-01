@@ -6,12 +6,13 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import yt_dlp
 
 from app.binaries import resolve_deno
 from app.cookies import cookie_domains_for, get_cookie, write_netscape_cookie_tempfile
+from app.danmaku import extract_bilibili_cid
 from app.extractors.member_identity import member_id
 from app.models import ChapterItem, ExtractedMedia, MediaVariant, PlatformType, SubtitleTrack
 from app.proxy import _extract_token_from_url, register_proxy_token, register_task_media
@@ -67,13 +68,16 @@ def _build_subtitles_from_info(
     *,
     safe_base: str,
     default_headers: dict[str, str],
+    meta_title: str | None = None,
+    meta_author: str | None = None,
+    source_page_url: str | None = None,
 ) -> list[SubtitleTrack]:
     tracks: list[SubtitleTrack] = []
     manual_subs = info.get("subtitles") or {}
     auto_subs = info.get("automatic_captions") or {}
 
     def _pick_sub_entry(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
-        for ext_pref in ("srt", "vtt", "ttml"):
+        for ext_pref in ("srt", "vtt", "ttml", "json3"):
             for e in entries:
                 if isinstance(e, dict) and (e.get("ext") or "").lower() == ext_pref and str(e.get("url") or "").startswith("http"):
                     return e
@@ -92,7 +96,7 @@ def _build_subtitles_from_info(
                 seen_lang.add(k.lower())
                 ordered_langs.append((k, val, False))
     for k, val in manual_subs.items():
-        if k.lower() not in seen_lang and k != "live_chat" and isinstance(val, list):
+        if k.lower() not in seen_lang and k.lower() not in ("live_chat", "danmaku") and isinstance(val, list):
             seen_lang.add(k.lower())
             ordered_langs.append((k, val, False))
 
@@ -113,6 +117,9 @@ def _build_subtitles_from_info(
             headers=default_headers,
             filename=f"{safe_base}.{lang_code}.srt",
             content_type="application/x-subrip",
+            meta_title=meta_title,
+            meta_author=meta_author,
+            source_page_url=source_page_url,
             subtitle_lang=lang_code,
         )
         human = _LANG_LABELS.get(lang_code.lower(), picked.get("name") or lang_code)
@@ -140,6 +147,11 @@ def _build_variants_from_info(
     cover_target_url: str | None = None,
     duration_seconds: float | None = None,
     clip_prefix: str = "",
+    chapters: list[dict[str, Any]] | None = None,
+    meta_description: str | None = None,
+    source_page_url: str | None = None,
+    platform: str | None = None,
+    danmaku_cid: str | None = None,
 ) -> tuple[list[MediaVariant], str | None]:
     formats = info.get("formats") or []
     variants: list[MediaVariant] = []
@@ -205,6 +217,11 @@ def _build_variants_from_info(
             meta_author=meta_author,
             cover_target_url=cover_target_url,
             duration_seconds=duration_seconds,
+            platform=platform,
+            source_page_url=source_page_url,
+            chapters=chapters,
+            meta_description=meta_description,
+            danmaku_cid=danmaku_cid,
         )
         variants.append(
             MediaVariant(
@@ -265,6 +282,11 @@ def _build_variants_from_info(
             meta_author=meta_author,
             cover_target_url=cover_target_url,
             duration_seconds=duration_seconds,
+            platform=platform,
+            source_page_url=source_page_url,
+            chapters=chapters,
+            meta_description=meta_description,
+            danmaku_cid=danmaku_cid,
         )
         variants.append(
             MediaVariant(
@@ -279,6 +301,7 @@ def _build_variants_from_info(
                 or None,
                 bitrate=int(vf["tbr"]) if vf.get("tbr") else None,
                 vcodec=str(vf["vcodec"]) if vf.get("vcodec") else None,
+                audio_id=member_id("audio", best_audio["url"], best_audio.get("format_id")),
                 download_url=f"/api/v1/stream?token={tok}",
             ),
         )
@@ -303,6 +326,11 @@ def _build_variants_from_info(
             meta_author=meta_author,
             cover_target_url=cover_target_url,
             duration_seconds=duration_seconds,
+            platform=platform,
+            source_page_url=source_page_url,
+            chapters=chapters,
+            meta_description=meta_description,
+            danmaku_cid=danmaku_cid,
         )
         variants.append(
             MediaVariant(
@@ -312,6 +340,7 @@ def _build_variants_from_info(
                 quality=f"{info['height']}p" if info.get("height") else "HD",
                 width=info.get("width"),
                 height=info.get("height"),
+                vcodec=info.get("vcodec"),
                 download_url=f"/api/v1/stream?token={tok}",
             )
         )
@@ -481,6 +510,32 @@ async def extract_with_ytdlp(
         )
         cover_url = f"/api/v1/thumb?token={ctok}"
 
+    chapters: list[ChapterItem] = []
+    for ch in info.get("chapters") or []:
+        if isinstance(ch, dict) and ch.get("start_time") is not None and ch.get("end_time") is not None:
+            try:
+                chapters.append(
+                    ChapterItem(
+                        title=str(ch.get("title") or "章节"),
+                        start_seconds=round(float(ch["start_time"]), 2),
+                        end_seconds=round(float(ch["end_time"]), 2),
+                    )
+                )
+            except (TypeError, ValueError):
+                pass
+    chapter_dicts = [ch.model_dump() for ch in chapters]
+    meta_desc = str(info.get("description") or raw_info.get("description") or "").strip()[:1000] or None
+
+    host = urlparse(url).hostname or ""
+    is_bili_target = (
+        platform == "bilibili" or host in {"bilibili.com", "b23.tv"} or host.endswith(".bilibili.com")
+    )
+    bili_cid = (
+        extract_bilibili_cid(info) or extract_bilibili_cid(raw_info)
+        if is_bili_target
+        else None
+    )
+
     multi_clip = len(entries) > 1
     variants, audio_extract_url = _build_variants_from_info(
         info,
@@ -491,7 +546,19 @@ async def extract_with_ytdlp(
         cover_target_url=raw_cover,
         duration_seconds=duration_seconds,
         clip_prefix="#1 " if multi_clip else "",
+        chapters=chapter_dicts,
+        meta_description=meta_desc,
+        source_page_url=url,
+        platform=platform,
+        danmaku_cid=bili_cid,
     )
+
+    # Only the extractor knows that these formats came from one video entry.
+    if not multi_clip and not selected_clip and is_bili_target:
+        videos = [v for v in variants if not v.is_audio_only]
+        if len(videos) > 1:
+            for variant in videos:
+                variant.member_id = "main"
 
     # Preserve additional clips on multi-video tweets / posts (up to 4 clips)
     if multi_clip or selected_clip:
@@ -517,20 +584,19 @@ async def extract_with_ytdlp(
     if not variants:
         raise RuntimeError("No downloadable media formats found")
 
-    subtitles = _build_subtitles_from_info(info, safe_base=safe_base, default_headers=default_headers)
-    chapters: list[ChapterItem] = []
-    for ch in info.get("chapters") or []:
-        if isinstance(ch, dict) and ch.get("start_time") is not None and ch.get("end_time") is not None:
-            try:
-                chapters.append(
-                    ChapterItem(
-                        title=str(ch.get("title") or "章节"),
-                        start_seconds=round(float(ch["start_time"]), 2),
-                        end_seconds=round(float(ch["end_time"]), 2),
-                    )
-                )
-            except (TypeError, ValueError):
-                pass
+    subtitles = _build_subtitles_from_info(
+        info,
+        safe_base=safe_base,
+        default_headers=default_headers,
+        meta_title=title,
+        meta_author=author,
+        source_page_url=url,
+    )
+    danmaku_url = (
+        f"/api/v1/danmaku?cid={bili_cid}&format=ass&title={quote(title[:60], safe='')}"
+        if bili_cid
+        else None
+    )
 
     first_vid_tok = next(
         (_extract_token_from_url(v.download_url) for v in variants if not v.is_audio_only),
@@ -560,17 +626,20 @@ async def extract_with_ytdlp(
         audio_extract_url=audio_extract_url,
         gif_convert_url=gif_convert_url,
         zip_download_url=None,
+        danmaku_url=danmaku_url,
         already_downloaded=is_archived(platform, url),
         extractor_engine=f"ytdlp:{ek}",
         created_at=datetime.now(timezone.utc).isoformat(),
         raw_metadata={
             "id": info.get("id"),
+            "cid": bili_cid,
             "extractor": ek,
             "view_count": info.get("view_count"),
             "like_count": info.get("like_count"),
             "upload_date": info.get("upload_date"),
             "selected_clip": selected_clip,
-            "clip_count": len(entries) if entries else 1,
+            # Unavailable entries still belong to the work unless an individual clip was requested.
+            "clip_count": len(raw_info["entries"]) if entries and not selected_clip else 1,
             "subtitle_count": len(subtitles),
             "chapter_count": len(chapters),
         },

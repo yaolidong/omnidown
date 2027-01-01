@@ -146,6 +146,26 @@ def test_uppercase_url_query_is_redacted():
     assert "xsec_token" not in text
 
 
+async def test_kuaishou_explicit_missing_page_survives_unsupported_fallback(monkeypatch):
+    import httpx
+    import pytest
+    from app.extract_errors import ClassifiedExtractError
+    from app.extractors import kuaishou as ks
+
+    async def unsupported(*args, **kwargs):
+        raise RuntimeError('Unsupported URL')
+
+    def page(request):
+        body = '<script>window.INIT_STATE={}</script><div>找不到该作品，为你推荐了热门作品</div>'
+        return httpx.Response(200, text=body)
+
+    monkeypatch.setattr(ks, 'validate_public_url', lambda url: url)
+    monkeypatch.setattr(ks, 'build_safe_async_client', lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(page)))
+    monkeypatch.setattr(ks, 'extract_with_ytdlp', unsupported)
+    with pytest.raises(ClassifiedExtractError, match='快手作品不存在'):
+        await ks.extract_kuaishou('https://www.kuaishou.com/short-video/123456789')
+
+
 def test_certificate_verify_is_not_called_a_kuaishou_slider():
     error, hint = classify_extract_error("kuaishou", "certificate verify failed")
     assert "滑块" not in error and "滑块" not in hint

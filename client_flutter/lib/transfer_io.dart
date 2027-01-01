@@ -100,8 +100,30 @@ String _requestId() {
 
 typedef _Progress = void Function(double progress, String label);
 
-// RFC 9110 entity-tag without the weak prefix. Dates are not unique versions.
+// RFC 9110 entity-tag without the weak prefix.
 final _strongTag = RegExp(r'^"[\x21\x23-\x7e\x80-\xff]*"$');
+
+bool _strongDate(String? modified, String? date) {
+  if (modified == null || date == null) return false;
+  try {
+    final last = HttpDate.parse(modified);
+    final sent = HttpDate.parse(date);
+    // Require canonical IMF-fixdate and the conservative 60-second margin.
+    return HttpDate.format(last) == modified &&
+        HttpDate.format(sent) == date &&
+        sent.difference(last) >= const Duration(seconds: 60);
+  } on HttpException {
+    return false;
+  }
+}
+
+String? _resumeValidator(Map<String, String> headers) {
+  // If-Range cannot use a date when an entity-tag is available, even a weak one.
+  final etag = headers['etag'];
+  if (etag != null) return _strongTag.hasMatch(etag) ? etag : null;
+  final modified = headers['last-modified'];
+  return _strongDate(modified, headers['date']) ? modified : null;
+}
 
 // Chain fixed-size blocks so a checkpoint hashes at most one unfinished block.
 // The first 32 bytes hold the preceding digest (initially zero).
@@ -227,19 +249,37 @@ class _PartialFile {
             jsonDecode(await metadata.readAsString()) as Map<String, dynamic>;
         final total = state['total'] as int;
         final validator = state['validator'] as String;
-        final size = await data.length();
+        final size = state['size'] as int;
+        final length = await data.length();
         final destination = state['destination'] as String;
         if (state['source'] == source &&
-            _strongTag.hasMatch(validator) &&
-            size == state['size'] &&
+            (_strongTag.hasMatch(validator) ||
+                _strongDate(validator, state['date'] as String?)) &&
             size > 0 &&
-            size < total) {
+            size < total &&
+            length >= size &&
+            await FileSystemEntity.type(data.path, followLinks: false) ==
+                FileSystemEntityType.file) {
           final digest = _PrefixDigest();
-          await for (final chunk in data.openRead()) {
+          var checked = 0;
+          await for (final chunk in data.openRead(0, size)) {
             token.check(size);
             digest.add(chunk);
+            checked += chunk.length;
           }
-          if (digest.value == state['digest'] && await data.length() == size) {
+          if (checked == size &&
+              digest.value == state['digest'] &&
+              await data.length() == length) {
+            token.check(size);
+            // Bytes written after the last durable checkpoint are unverified.
+            if (length > size) {
+              final file = await data.open(mode: FileMode.append);
+              try {
+                await file.truncate(size);
+              } finally {
+                await file.close();
+              }
+            }
             return (
               size: size,
               total: total,
@@ -314,8 +354,10 @@ class _NativeTransfer {
     Map<String, String>? extra,
     int size,
     String? validator,
-    String? previous,
-  ) async {
+    String? previous, {
+    bool head = false,
+    bool hls = false,
+  }) async {
     var uri = Uri.parse(service.resolveUrl(url));
     if (!['http', 'https'].contains(uri.scheme) || uri.host.isEmpty) {
       throw const DownloadFailure('下载地址不可用');
@@ -326,8 +368,8 @@ class _NativeTransfer {
       if (!['http', 'https'].contains(uri.scheme) || uri.userInfo.isNotEmpty) {
         throw const DownloadFailure('下载地址不可用');
       }
-      final request = http.Request('GET', uri)..followRedirects = false;
-      if (origin == uri.origin && !service.isServiceUrl(uri.toString())) {
+      final request = http.Request(head ? 'HEAD' : 'GET', uri)..followRedirects = false;
+      if (origin == uri.origin && (hls || !service.isServiceUrl(uri.toString()))) {
         for (final h in (extra ?? const <String, String>{}).entries) {
           if (const {
             'referer',
@@ -339,7 +381,7 @@ class _NativeTransfer {
           }
         }
       }
-      if (uri.origin == origin) {
+      if (!hls && uri.origin == origin) {
         request.headers.addAll(service.headersFor(uri.toString()));
       }
       request.headers['Accept-Encoding'] = 'identity';
@@ -369,11 +411,21 @@ class _NativeTransfer {
     throw const DownloadFailure('下载重定向次数过多');
   }
 
-  Future<String> receive(String url, Map<String, String>? headers) {
+  Future<String> receive(
+    String url,
+    Map<String, String>? headers, {
+    bool parallelRanges = false,
+  }) {
     var reset = false;
     return _retry(token, () async {
       try {
-        return await _receive(url, headers);
+        final probe = parallelRanges;
+        parallelRanges = false;
+        return await _receive(url, headers, parallelRanges: probe);
+      } on _RangeFallback {
+        token.check();
+        await partial.reset();
+        return _receive(url, headers);
       } on DownloadFailure catch (error) {
         if (error.status != 416 || reset) rethrow;
         reset = true;
@@ -417,7 +469,11 @@ class _NativeTransfer {
     return null;
   }
 
-  Future<String> _receive(String url, Map<String, String>? headers) async {
+  Future<String> _receive(
+    String url,
+    Map<String, String>? headers, {
+    bool parallelRanges = false,
+  }) async {
     final source = sha256
         .convert(utf8.encode(service.resolveUrl(url)))
         .toString();
@@ -427,9 +483,14 @@ class _NativeTransfer {
     final client = http.Client();
 
     try {
-      final (response, destination) = await token._wait(
-        _open(client, url, headers, received, old.validator, old.destination),
-      );
+      final ranged = parallelRanges && received == 0
+          ? await token._wait(_ParallelRanges.probe(this, client, url, headers))
+          : null;
+      final (response, destination) = ranged != null
+          ? (ranged, source)
+          : await token._wait(
+              _open(client, url, headers, received, old.validator, old.destination),
+            );
       token.check(received);
       final status = response.statusCode;
       if (status != 200 && status != 206) {
@@ -447,8 +508,7 @@ class _NativeTransfer {
           (response.headers['content-encoding'] ?? 'identity') != 'identity') {
         throw const DownloadFailure('响应不是可下载的媒体，请检查登录状态');
       }
-      final etag = response.headers['etag'];
-      final validator = etag != null && _strongTag.hasMatch(etag) ? etag : null;
+      final validator = _resumeValidator(response.headers);
       final contentLength = response.contentLength;
       var total = contentLength ?? 0;
       if (status == 206) {
@@ -486,6 +546,7 @@ class _NativeTransfer {
             'digest': digest.value,
             'total': total,
             'validator': validator,
+            if (response.headers['etag'] == null) 'date': response.headers['date'],
             'source': source,
             'destination': destination,
           }),
@@ -568,6 +629,7 @@ class _NativeTransfer {
       return await partial.publish();
     } catch (error) {
       token.check(received, resumable);
+      if (error is _RangeFallback) rethrow;
       throw _safeFailure(error);
     } finally {
       client.close();
@@ -613,9 +675,8 @@ HlsPlaylist parseHlsMediaPlaylist(String manifest, Uri baseUri) {
   for (final rawLine in lines) {
     final line = rawLine.trim();
     if (line.isEmpty) continue;
-    if (line.startsWith('#EXT-X-KEY:')) {
-      final upper = line.toUpperCase();
-      if (!upper.contains('METHOD=NONE')) {
+    if (line.startsWith('#EXT-X-KEY:') || line.startsWith('#EXT-X-SESSION-KEY:')) {
+      if (line.toUpperCase() != '#EXT-X-KEY:METHOD=NONE') {
         throw const DownloadFailure('该 HLS 视频已加密，手机直连无法解密，请连接服务端下载');
       }
       continue;
@@ -733,53 +794,55 @@ Future<String> _downloadAndMuxDash(
   DownloadCancelToken token,
   _Progress onProgress,
 ) async {
-  final dir = partial.target.parent;
+  final cache = _MuxCache(partial);
+  final source = _muxHash([service.resolveUrl(videoUrl), service.resolveUrl(audioUrl), extraHeaders]);
   final nonce = _requestId();
-  final videoPartial = _PartialFile(dir, '.mux_v_$nonce.mp4', 'v_$nonce');
-  final audioPartial = _PartialFile(dir, '.mux_a_$nonce.m4a', 'a_$nonce');
   final outTmp = File('${partial.target.path}.mux_$nonce.mp4');
-  String? savedVideo;
-  String? savedAudio;
+  var published = false;
   const mediaCh = MethodChannel('com.omnidown.app/media');
   var muxDispatched = false;
   try {
-    savedVideo = await _NativeTransfer(
-      service,
-      videoPartial,
-      token,
-      (p, label) => onProgress((p * 0.78).clamp(0.0, 0.78), '视频轨 · $label'),
-    ).receive(videoUrl, extraHeaders);
+    await cache.prepare();
+    final savedVideo = await _dashTrack(
+      _NativeTransfer(service, partial, token,
+          (p, label) => onProgress(p * 0.78, '视频轨 · $label')),
+      cache.slot('video.mp4', source), videoUrl, extraHeaders,
+    );
     token.check(0, false);
-    savedAudio = await _NativeTransfer(
-      service,
-      audioPartial,
-      token,
-      (p, label) =>
-          onProgress((0.78 + p * 0.16).clamp(0.78, 0.94), '音频轨 · $label'),
-    ).receive(audioUrl, extraHeaders);
+    final savedAudio = await _dashTrack(
+      _NativeTransfer(service, partial, token,
+          (p, label) => onProgress(0.78 + p * 0.16, '音频轨 · $label')),
+      cache.slot('audio.m4a', source), audioUrl, extraHeaders,
+    );
     token.check(0, false);
     onProgress(0.96, '合并音视频中…');
+    await savedAudio.verify(token);
+    await savedVideo.verify(token);
     muxDispatched = true;
-    await token._wait(
+    final muxed = await token._wait(
       mediaCh.invokeMethod<bool>('muxAudioVideo', {
-        'videoPath': savedVideo,
-        'audioPath': savedAudio,
+        'videoPath': savedVideo.file.path,
+        'audioPath': savedAudio.file.path,
         'outputPath': outTmp.path,
         'opId': nonce,
       }),
     );
     token.check(0, false);
-    if (!await outTmp.exists() || await outTmp.length() == 0) {
+    if (muxed != true || !await outTmp.exists() || await outTmp.length() == 0) {
       throw const DownloadFailure('本机合并音视频失败，请连接服务端下载');
     }
+    await savedVideo.verify(token);
+    await savedAudio.verify(token);
     await partial.reset();
     await outTmp.rename(partial.data.path);
-    return await partial.publish();
-  } on DownloadPausedException catch (paused) {
+    final result = await partial.publish();
+    published = true;
+    return result;
+  } on DownloadPausedException {
     if (muxDispatched) {
       unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
     }
-    throw DownloadPausedException(paused.bytesSaved, resumable: false);
+    throw DownloadPausedException(cache.bytes, resumable: cache.bytes > 0);
   } on DownloadCanceledException {
     if (muxDispatched) {
       unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
@@ -790,18 +853,7 @@ Future<String> _downloadAndMuxDash(
   } on PlatformException catch (e) {
     throw DownloadFailure('本机合流失败：${e.message ?? e.code}');
   } finally {
-    if (savedVideo != null) {
-      try {
-        await File(savedVideo).delete();
-      } catch (_) {}
-    }
-    if (savedAudio != null) {
-      try {
-        await File(savedAudio).delete();
-      } catch (_) {}
-    }
-    await videoPartial.reset();
-    await audioPartial.reset();
+    await cache.clear(keepCheckpoints: !published && !token.isCanceled);
     if (await outTmp.exists()) {
       try {
         await outTmp.delete();
@@ -826,12 +878,15 @@ Future<String> _downloadAndRemuxHls(
   }
   token.addInterrupt(closeClientOnStop);
   final nonce = _requestId();
+  final cache = _MuxCache(partial);
+  final transfer = _NativeTransfer(service, partial, token, onProgress);
+  var published = false;
   File? rawJoined;
   final outTmp = File('${partial.target.path}.remux_$nonce.mp4');
   const mediaCh = MethodChannel('com.omnidown.app/media');
   var muxDispatched = false;
 
-  Future<(Uri, List<int>)> fetchBytesOnce(
+  Future<(Uri, List<int>, String?)> fetchBytesOnce(
     String targetUrl, {
     required bool expectPlaylist,
   }) async {
@@ -840,7 +895,11 @@ Future<String> _downloadAndRemuxHls(
       final origin = uri.origin;
       for (var hop = 0; hop < 6; hop++) {
         token.check(0, false);
+        if (!const {'http', 'https'}.contains(uri.scheme) || uri.userInfo.isNotEmpty) {
+          throw const DownloadFailure('HLS 地址无效');
+        }
         final req = http.Request('GET', uri)..followRedirects = false;
+        req.headers['Accept-Encoding'] = 'identity';
         if (uri.origin == origin) {
           for (final h in (extraHeaders ?? const <String, String>{}).entries) {
             if (const {'referer', 'origin', 'user-agent', 'accept'}
@@ -879,7 +938,12 @@ Future<String> _downloadAndRemuxHls(
         if (!expectPlaylist && body.isEmpty) {
           throw const DownloadFailure('HLS 分片数据为空，请重试', status: 502);
         }
-        return (uri, body);
+        final destination = sha256.convert(utf8.encode(uri.toString())).toString();
+        if (resp.contentLength != null && resp.contentLength != body.length &&
+            (resp.headers['content-encoding'] ?? 'identity') == 'identity') {
+          throw const DownloadFailure('HLS 分片长度不符', status: 502);
+        }
+        return (uri, body, _muxEntity(resp, destination, body.length));
       }
       throw const DownloadFailure('HLS 重定向次数过多');
     } on DownloadPausedException {
@@ -896,7 +960,7 @@ Future<String> _downloadAndRemuxHls(
     }
   }
 
-  Future<(Uri, List<int>)> fetchBytes(
+  Future<(Uri, List<int>, String?)> fetchBytes(
     String targetUrl, {
     bool expectPlaylist = false,
   }) =>
@@ -907,8 +971,10 @@ Future<String> _downloadAndRemuxHls(
 
   try {
     onProgress(0.02, '读取 HLS 索引…');
-    var (playlistUri, manifestBytes) =
+    var (playlistUri, manifestBytes, _) =
         await fetchBytes(m3u8Url, expectPlaylist: true);
+    final identity = <Object?>[service.resolveUrl(m3u8Url), extraHeaders,
+      playlistUri.toString(), sha256.convert(manifestBytes).toString()];
     var playlist = parseHlsMediaPlaylist(
       utf8.decode(manifestBytes, allowMalformed: true),
       playlistUri,
@@ -917,6 +983,7 @@ Future<String> _downloadAndRemuxHls(
       final child =
           await fetchBytes(playlist.masterVariantUrl!, expectPlaylist: true);
       playlistUri = child.$1;
+      identity.addAll([playlistUri.toString(), sha256.convert(child.$2).toString()]);
       playlist = parseHlsMediaPlaylist(
         utf8.decode(child.$2, allowMalformed: true),
         playlistUri,
@@ -930,9 +997,49 @@ Future<String> _downloadAndRemuxHls(
       if (playlist.initUrl != null) playlist.initUrl!,
       ...playlist.segmentUrls,
     ];
+    if (playlist.segmentUrls.isEmpty) throw const DownloadFailure('无效的 HLS 子索引');
+    await cache.prepare();
+    final source = _muxHash(identity);
+    var completedCount = 0;
+    Future<List<int>> segment(int i) async {
+      final url = allParts[i];
+      final slot = cache.slot('seg-$i', _muxHash([source, url]));
+      final probe = await _probeMux(slot, transfer, client, url, extraHeaders, hls: true);
+      final segmentBytes = BytesBuilder(copy: false);
+      final old = probe == null ? null : await slot.inspect(
+        probe.entity, probe.total, token, segment: segmentBytes,
+      );
+      final List<int> bytes;
+      if (old != null) {
+        bytes = segmentBytes.takeBytes();
+      } else {
+        await slot.reset();
+        final response = await fetchBytes(url);
+        bytes = response.$2;
+        final rejected = _NativeTransfer._rejectPrefixBytes(bytes);
+        if (rejected != null) throw DownloadFailure(rejected);
+        if (bytes.length >= 16 && !_looksLikeValidHlsSegment(bytes, isFmp4: isFmp4)) {
+          throw const DownloadFailure('HLS 分片格式无法识别，请连接服务端下载');
+        }
+        final entity = response.$3;
+        if (entity != null) {
+          await slot.data.create(exclusive: true);
+          await slot.data.writeAsBytes(bytes, flush: true);
+          final digest = _PrefixDigest()..add(bytes);
+          await slot.save(entity, bytes.length, digest.value);
+        }
+      }
+      token.check();
+      completedCount++;
+      final pct = (completedCount / allParts.length * 0.90).clamp(0.02, 0.90);
+      onProgress(pct, '拉取分片 $completedCount/${allParts.length}');
+      return bytes;
+    }
+
+    final joinedDigest = _PrefixDigest();
+    var joinedSize = 0;
     final sink = rawJoined.openWrite();
     const concurrency = 4;
-    var completedCount = 0;
     try {
       for (var batchStart = 0;
           batchStart < allParts.length;
@@ -940,31 +1047,15 @@ Future<String> _downloadAndRemuxHls(
         token.check(0, false);
         final batchEnd = math.min(allParts.length, batchStart + concurrency);
         final batch = await Future.wait([
-          for (var i = batchStart; i < batchEnd; i++)
-            fetchBytes(allParts[i]).then((res) {
-              completedCount++;
-              final pct =
-                  (completedCount / allParts.length * 0.90).clamp(0.02, 0.90);
-              onProgress(pct, '拉取分片 $completedCount/${allParts.length}');
-              return res.$2;
-            }),
-        ], eagerError: true);
-        for (var j = 0; j < batch.length; j++) {
-          final segBytes = batch[j];
-          if (batchStart == 0 && j == 0 && segBytes.length >= 4) {
-            final rejected = _NativeTransfer._rejectPrefixBytes(segBytes);
-            if (rejected != null) {
-              throw DownloadFailure(rejected);
-            }
-            if (segBytes.length >= 8 &&
-                !_looksLikeValidHlsSegment(segBytes, isFmp4: isFmp4)) {
-              // Tolerate tiny unit-test stubs (< 16 bytes) while catching corrupt real media.
-              if (segBytes.length >= 16) {
-                throw const DownloadFailure('HLS 分片格式无法识别，请连接服务端下载');
-              }
-            }
-          }
-          sink.add(segBytes);
+          for (var i = batchStart; i < batchEnd; i++) segment(i),
+        ]);
+        // Wait for every writer, including on failure, before cleanup or retry.
+        token.check();
+        for (final bytes in batch) {
+          token.check();
+          joinedDigest.add(bytes);
+          joinedSize += bytes.length;
+          sink.add(bytes);
         }
       }
       await sink.flush();
@@ -973,8 +1064,10 @@ Future<String> _downloadAndRemuxHls(
     }
     token.check(0, false);
     onProgress(0.94, '封装 MP4 中…');
+    final input = _MuxInput(rawJoined, joinedSize, joinedDigest.value);
+    await input.verify(token);
     muxDispatched = true;
-    await token._wait(
+    final muxed = await token._wait(
       mediaCh.invokeMethod<bool>('remuxStreamToMp4', {
         'inputPath': rawJoined.path,
         'outputPath': outTmp.path,
@@ -982,17 +1075,20 @@ Future<String> _downloadAndRemuxHls(
       }),
     );
     token.check(0, false);
-    if (!await outTmp.exists() || await outTmp.length() == 0) {
+    if (muxed != true || !await outTmp.exists() || await outTmp.length() == 0) {
       throw const DownloadFailure('本机封装 MP4 失败，请连接服务端下载');
     }
+    await input.verify(token);
     await partial.reset();
     await outTmp.rename(partial.data.path);
-    return await partial.publish();
-  } on DownloadPausedException catch (paused) {
+    final result = await partial.publish();
+    published = true;
+    return result;
+  } on DownloadPausedException {
     if (muxDispatched) {
       unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
     }
-    throw DownloadPausedException(paused.bytesSaved, resumable: false);
+    throw DownloadPausedException(cache.bytes, resumable: cache.bytes > 0);
   } on DownloadCanceledException {
     if (muxDispatched) {
       unawaited(mediaCh.invokeMethod('cancelMux', {'opId': nonce}).catchError((_) {}));
@@ -1014,6 +1110,7 @@ Future<String> _downloadAndRemuxHls(
     }
     throw _safeFailure(error);
   } finally {
+    await cache.clear(keepCheckpoints: !published && !token.isCanceled);
     token.removeInterrupt(closeClientOnStop);
     client.close();
     if (rawJoined != null && await rawJoined.exists()) {

@@ -20,6 +20,43 @@ PAGE = "https://www.bilibili.com/video/BV1234567890"
 POST = "https://x.com/test/status/1234567890000000001"
 
 
+@pytest.mark.parametrize('route', [
+    '/explore/6411cf99000000001300b6d9?xsec_token=fixture',
+    '/user/profile/author/6411cf99000000001300b6d9?xsec_token=fixture',
+    '/user/profile/author?note_id=6411cf99000000001300b6d9&xsec_token=fixture',
+])
+def test_note_signature_not_kept_in_task_history_proxy_or_archive(route):
+    import time
+    from app import proxy
+    clean = 'https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9'
+    signed = 'https://www.xiaohongshu.com' + route + '&xsec_source=share'
+    record = {'source_url': signed, 'resolved_url': signed, 'platform': 'xiaohongshu'}
+    storage.persist_task_media('sample', record, time.time())
+    assert record['source_url'] == signed
+    storage.mark_archived(platform='xiaohongshu', source_url=signed)
+    tok = proxy.register_proxy_token('https://example.org/film.mp4', headers={'Referer': signed})
+    assert proxy.store.get(tok).headers['Referer'] == signed
+    storage.reset_db_connection_for_tests()
+    task = storage.load_task_media('sample', 60)
+    assert task['source_url'] == task['resolved_url'] == clean
+    assert storage.list_archived()[0]['source_url'] == clean
+    assert storage.is_archived('xiaohongshu', clean)
+    assert storage.load_proxy_token(tok, 60) is None
+
+
+def test_proxy_share_query_is_ephemeral_but_public_media_tokens_survive():
+    from app import proxy
+    public = 'https://example.org/v.mp4?token=delivery-fixture'
+    signed = 'https://xhslink.cn/o/42?xsec_token=ephemeral-test-value'
+    for field in ('target_url', 'source_page_url', 'cover_target_url', 'audio_url_for_mux'):
+        params = {'target_url': public, field: signed}
+        tok = proxy.register_proxy_token(**params)
+        assert getattr(proxy.store.get(tok), field) == signed
+        assert storage.load_proxy_token(tok, 60) is None
+    tok = proxy.register_proxy_token(public, headers={'Referer': 'https://www.xiaohongshu.com/'})
+    assert storage.load_proxy_token(tok, 60)['target_url'] == public
+
+
 def test_legacy_page_collision_and_sensitive_cache():
     db = sqlite3.connect(storage._db_path())
     db.executescript('''
@@ -190,6 +227,37 @@ def test_ytdlp_same_format_members(monkeypatch, kind):
     assert ids() == original[::-1]
     entries.pop()
     assert ids() == [None]
+
+
+def test_bili_unavailable_clip_still_counts_toward_delivery(monkeypatch):
+    entries = [dict(id='first', url='https://cdn.example/video.mp4', height=720), None]
+    monkeypatch.setattr(yt, 'validate_public_url', lambda url: None)
+    monkeypatch.setattr(yt, 'register_proxy_token', lambda *a, **kw: 'test_token')
+    monkeypatch.setattr(yt, '_extract_sync', lambda *args: {'_type': 'multi_video', 'entries': entries})
+    item = asyncio.run(yt.extract_with_ytdlp(PAGE))
+    assert item.raw_metadata['clip_count'] == 2
+
+
+def test_bili_single_entry_formats_share_member_and_identify_audio(monkeypatch):
+    formats = [dict(format_id=str(i), url=f'https://cdn.example/{i}', height=h,
+                    vcodec=c, acodec='none', ext='mp4')
+               for i, (h, c) in enumerate([(1080, 'avc1.64'), (1080, 'hev1'),
+                                           (1080, 'av01'), (720, 'avc1')])]
+    formats.append(dict(format_id='a', url='https://cdn.example/audio?sig=secret',
+                        vcodec='none', acodec='aac', ext='m4a'))
+    monkeypatch.setattr(yt, 'validate_public_url', lambda url: None)
+    monkeypatch.setattr(yt, 'register_proxy_token', lambda *a, **kw: 'test_token')
+    monkeypatch.setattr(yt, '_extract_sync', lambda *args: {'formats': formats})
+
+    def videos():
+        return [v for v in asyncio.run(yt.extract_with_ytdlp(PAGE)).variants if not v.is_audio_only]
+
+    first = videos()
+    assert len(first) == 4 and {v.member_id for v in first} == {'main'}
+    track = first[0].audio_id
+    assert track and 'secret' not in track and all(v.audio_id == track for v in first)
+    formats[-1]['format_id'] = 'b'
+    assert videos()[0].audio_id != track
 
 
 def test_x_fallback_requires_evidence_of_second_clip(monkeypatch):

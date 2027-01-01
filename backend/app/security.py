@@ -49,6 +49,7 @@ _NAVIGATE_DOWNLOAD_PATHS = frozenset(
         "/api/v1/gif",
         "/api/v1/zip",
         "/api/v1/subtitle",
+        "/api/v1/danmaku",
     }
 )
 
@@ -289,11 +290,15 @@ def _extract_client_key(request: Request) -> str:
     return ""
 
 
-_TICKETS: dict[str, tuple[float, str, tuple]] = {}
+_TICKETS: dict[str, tuple[float, str, tuple, bool]] = {}
 _TICKET_LOCK = threading.Lock()
 _TICKET_TTL = 90
+_PLAYBACK_TICKET_TTL = 900
+_NAS_INLINE_MEDIA_RE = re.compile(r"^/api/v1/nas/files/[a-f0-9]{16,32}(?:/cover)?$")
 _FILE_PATH = re.compile(
-    r"/api/v1/(?:stream|thumb|zip|audio|gif|subtitle|jobs/[a-f0-9]{16,32}/download"
+    r"/api/v1/(?:stream|thumb|zip|audio|gif|subtitle|danmaku|events"
+    r"|nas/files/[a-f0-9]{16,32}(?:/cover)?"
+    r"|jobs/[a-f0-9]{16,32}/download"
     r"|clients/(?:browser-extension\.zip|android\.apk))"
 )
 
@@ -307,6 +312,10 @@ def issue_ticket(path: str) -> dict:
             or any(k in {"api_key", "ticket"} for k, _ in query)
             or len({k for k, _ in query}) != len(query)):
         raise HTTPException(400, "下载地址无效")
+    # Inline <video>/<img> playback of a single NAS library file requires repeated Range GETs on the same URL.
+    # Explicit ?download=true and all other endpoints remain strictly single-use.
+    reusable_playback = bool(_NAS_INLINE_MEDIA_RE.fullmatch(parts.path) and not query)
+    ttl = _PLAYBACK_TICKET_TTL if reusable_playback else _TICKET_TTL
     now = time.monotonic()
     ticket = secrets.token_urlsafe(32)
     with _TICKET_LOCK:
@@ -315,8 +324,8 @@ def issue_ticket(path: str) -> dict:
             if _TICKETS[oldest][0] > now and len(_TICKETS) < 4096:
                 break
             del _TICKETS[oldest]
-        _TICKETS[ticket] = (now + _TICKET_TTL, parts.path, query)
-    return {"ticket": ticket, "expires_in": _TICKET_TTL}
+        _TICKETS[ticket] = (now + ttl, parts.path, query, reusable_playback)
+    return {"ticket": ticket, "expires_in": ttl}
 
 
 def _redeem_ticket(request: Request) -> bool:
@@ -328,9 +337,10 @@ def _redeem_ticket(request: Request) -> bool:
     query = tuple(sorted((k, v) for k, v in request.query_params.multi_items() if k != "ticket"))
     with _TICKET_LOCK:
         record = _TICKETS.get(ticket)
-        if not record or record[0] <= time.monotonic() or record[1:] != (request.url.path, query):
+        if not record or record[0] <= time.monotonic() or record[1:3] != (request.url.path, query):
             return False
-        del _TICKETS[ticket]
+        if not record[3]:
+            del _TICKETS[ticket]
         return True
 
 
@@ -365,7 +375,7 @@ def _is_top_level_nav_download(request: Request, path: str) -> bool:
         return False
     if (request.headers.get("sec-fetch-mode") or "").strip().lower() != "navigate":
         return False
-    if path in _NAVIGATE_DOWNLOAD_PATHS or path.startswith("/api/v1/clients/"):
+    if path in _NAVIGATE_DOWNLOAD_PATHS or path.startswith(("/api/v1/clients/", "/api/v1/nas/files/")):
         return True
     return path.startswith("/api/v1/jobs/") and path.endswith("/download")
 

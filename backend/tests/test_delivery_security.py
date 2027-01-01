@@ -33,6 +33,27 @@ def test_only_auth_headers_and_single_resource_single_use_tickets(auth):
     assert client.get(path, params=params).status_code == 401
 
 
+def test_nas_inline_playback_ticket_allows_repeated_range_gets_while_download_stays_single_use(auth):
+    inline_path = "/api/v1/nas/files/0123456789abcdef"
+    r_inline = client.post("/api/v1/download-ticket", json={"path": inline_path}, headers=auth)
+    assert r_inline.status_code == 200
+    tk_inline = r_inline.json()["ticket"]
+    # Two sequential Range GETs for inline <video> playback must both pass auth (404 missing file, never 401)
+    assert client.get(inline_path, params={"ticket": tk_inline}, headers={"Range": "bytes=0-10"}).status_code == 404
+    assert client.get(inline_path, params={"ticket": tk_inline}, headers={"Range": "bytes=11-20"}).status_code == 404
+    # Must NEVER authorize other paths or ?download=true
+    assert client.get("/api/v1/archive", params={"ticket": tk_inline}).status_code == 401
+    assert client.get(inline_path, params={"ticket": tk_inline, "download": "true"}).status_code == 401
+
+    # Explicit ?download=true ticket MUST remain strictly single-use
+    dl_path = "/api/v1/nas/files/0123456789abcdef?download=true"
+    r_dl = client.post("/api/v1/download-ticket", json={"path": dl_path}, headers=auth)
+    assert r_dl.status_code == 200
+    tk_dl = r_dl.json()["ticket"]
+    assert client.get(inline_path, params={"download": "true", "ticket": tk_dl}).status_code == 404
+    assert client.get(inline_path, params={"download": "true", "ticket": tk_dl}).status_code == 401
+
+
 @pytest.mark.parametrize("path", ["https://example.org/a", "//other/api/v1/stream",
                         "/api/v1/archive", "/api/v1/stream?api_key=old", "/api/v1/jobs/123"])
 def test_ticket_has_no_general_api_access(auth, path):
@@ -50,13 +71,16 @@ def test_no_page_credentials_on_cross_origin_uge_download():
     assert "Cookie" not in proxy.store.get(token).headers
 
 
-def test_diagnostics_identify_fake_ip_without_leaking_details():
+@pytest.mark.parametrize('allow,expected', [('0', 'reserved'), ('1', 'fake_ip')])
+def test_diagnostics_identify_fake_ip_without_leaking_details(monkeypatch, allow, expected):
+    monkeypatch.setenv('OMNIDOWN_ALLOW_FAKE_IP', allow)
+    monkeypatch.setattr('app.diagnostics.get_outbound_proxy', lambda: None)
     info = client.get("/api/v1/health").json()
     assert "ffprobe_available" in info and "playwright_browsers_path" not in info
     with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("198.18.5.7", 443))]):
         result = client.get("/api/v1/system/diagnostics")
     assert result.status_code == 200
-    assert result.json()["dns"] == "reserved"
+    assert result.json()["dns"] == expected
     assert "198.18." not in result.text and "chromium_available" in result.json()
 
 

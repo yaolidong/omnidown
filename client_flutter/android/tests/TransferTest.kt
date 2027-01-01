@@ -31,6 +31,11 @@ private fun vaultAndCookieTests() {
     check(!CookieMerger.hostMatchesAllowed("accounts.google.com", listOf("https://www.youtube.com")))
     check(!CookieMerger.hasAnyAuthCookie("guest_id=1; ct0=abc", listOf("auth_token")))
     check(CookieMerger.hasAnyAuthCookie("guest_id=1; auth_token=tok; ct0=abc", listOf("auth_token")))
+    check(CookieMerger.isCompleteLogin("twitter_x", "ct0=a; auth_token=b"))
+    for (partial in listOf("guest_id=1", "ct0=a", "auth_token=b", "ct0=; auth_token=b")) {
+        check(!CookieMerger.isCompleteLogin("twitter_x", partial))
+    }
+    check(CookieMerger.isCompleteLogin("weibo", "SUBP=fixture"))
 
     // B-frame PTS order (I=0, P=100ms, B=33ms, B=66ms) must be preserved for valid MP4 ctts boxes.
     val base = MuxTiming.computeBaseOffsetUs(listOf(10_000_000L, 10_020_000L))
@@ -164,7 +169,41 @@ private fun stageUnderSystemAlias() {
     } finally { dir.deleteRecursively() }
 }
 
+private fun muxTrackTests() {
+    fun track(vararg pts: Long) = MuxTiming.WrittenTrack().apply {
+        pts.forEach { record(it) }
+    }
+    fun rejected(video: MuxTiming.WrittenTrack?, audio: MuxTiming.WrittenTrack?) {
+        val error = runCatching { MuxTiming.validateTracks(video, audio) }.exceptionOrNull()
+        check(error is IllegalStateException && error !is java.util.concurrent.CancellationException)
+    }
+
+    // ffprobe packet PTS extrema (µs), 25 fps H.264 and 48 kHz AAC in MPEG-TS.
+    val video = track(1_480_000, 7_440_000, 7_400_000)
+    val audio = track(1_458_667, 7_474_667)
+    rejected(video, track(1_458_667, 3_464_000))
+    rejected(track(1_480_000, 3_440_000), audio)
+    MuxTiming.validateTracks(video, track(1_458_667, 7_261_333))
+    MuxTiming.validateTracks(video, audio)
+    MuxTiming.validateTracks(video, null)
+    MuxTiming.validateTracks(null, audio)
+    rejected(track(), audio)
+    rejected(video, track())
+    rejected(null, track())
+    rejected(track(), null)
+    rejected(track(0), audio)
+
+    // Different origins, reordered video, and inclusive 1 s / 5% limits.
+    val reordered = track(3_100_000, 3_000_000, 9_000_000, 8_960_000)
+    MuxTiming.validateTracks(reordered, track(0, 7_000_000))
+    rejected(reordered, track(0, 7_000_001))
+    rejected(track(0, 6_000_000), track(4_000_000, 6_000_000))
+    MuxTiming.validateTracks(track(0, 40_000_000), track(0, 38_000_000))
+    rejected(track(0, 40_000_000), track(0, 37_999_999))
+}
+
 fun main() {
+    muxTrackTests()
     storage351()
     preExport351()
     stageUnderSystemAlias()
