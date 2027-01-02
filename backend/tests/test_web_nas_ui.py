@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
+from app.main import APP_VERSION
+
 WEB = Path(__file__).resolve().parents[1] / "web"
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 SERVER = "https://omni.local"
@@ -52,7 +54,7 @@ def test_web_nas_modal_card_actions_and_subscription_auto_nas(browser):
             r.fulfill(
                 json={
                     "status": "ok",
-                    "version": "3.6.1",
+                    "version": APP_VERSION,
                     "auth_required": False,
                     "hwaccel_encoder": "h264_videotoolbox",
                     "hwaccel_available": True,
@@ -253,9 +255,9 @@ def test_web_assets_cache_version_consistent_and_nas_modal_cleanup_and_clear_not
     index_html = (WEB / "index.html").read_text(encoding="utf-8")
     sw_js = (WEB / "sw.js").read_text(encoding="utf-8")
     for asset in ("styles.css", "transfer.js", "subscriptions.js", "nas.js", "app.js"):
-        assert f"/{asset}?v=3.6.1-r4" in index_html, f"index.html missing ?v=3.6.1-r4 for {asset}"
-        assert f"/{asset}?v=3.6.1-r4" in sw_js, f"sw.js missing ?v=3.6.1-r4 for {asset}"
-    assert "omnidown-shell-v3.6.1-r4" in sw_js
+        assert f"/{asset}?v={APP_VERSION}" in index_html, f"index.html missing ?v={APP_VERSION} for {asset}"
+        assert f"/{asset}?v={APP_VERSION}" in sw_js, f"sw.js missing ?v={APP_VERSION} for {asset}"
+    assert f"omnidown-shell-v{APP_VERSION}" in sw_js
 
     ctx = browser.new_context(service_workers="block", viewport={"width": 1280, "height": 860})
     errors: list[str] = []
@@ -274,7 +276,7 @@ def test_web_assets_cache_version_consistent_and_nas_modal_cleanup_and_clear_not
         elif path.startswith("/icons/"):
             r.fulfill(status=200, content_type="image/svg+xml", body="<svg/>")
         elif path == "/api/v1/health":
-            r.fulfill(json={"status": "ok", "version": "3.6.1", "auth_required": True})
+            r.fulfill(json={"status": "ok", "version": APP_VERSION, "auth_required": True})
         elif path == "/api/v1/system/engine":
             r.fulfill(json={"yt_dlp_version": "2026.12.12", "temp_cache_mb": 0, "archive_count": 0})
         elif path == "/api/v1/system/diagnostics":

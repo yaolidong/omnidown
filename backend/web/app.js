@@ -1,4 +1,4 @@
-/* OmniDown v3.6.1 Web / PWA Client */
+/* OmniDown v4.0.0 Web / PWA Client */
 (() => {
   "use strict";
 
@@ -1598,7 +1598,7 @@
         rows.push(`
           <div class="client-row">
             <div class="client-info">
-              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v3.6.1)</h4>
+              <h4>Chrome / Edge 浏览器扩展 (Manifest V3 · v4.0.0)</h4>
               <p>${escapeHtml((data.browser_extension.features || []).join(" · "))}</p>
               <span class="client-meta">解压后在 chrome://extensions 开启开发者模式「加载已解压的扩展程序」</span>
             </div>

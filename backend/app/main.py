@@ -75,7 +75,7 @@ from app.storage import (
 from app.updater import current_ytdlp_version, hot_update_ytdlp, is_hot_patched
 
 
-APP_VERSION = "3.6.1"
+APP_VERSION = "4.0.0"
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _BACKEND_DIR.parent
 _WEB_DIR = _BACKEND_DIR / "web"
@@ -89,7 +89,7 @@ _BROWSER_EXT_DIR = (
 
 app = FastAPI(
     title="OmniDown API",
-    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v3.6.1).",
+    description="Cross-platform watermark-free video, audio, subtitle & gallery downloader (v4.0.0).",
     version=APP_VERSION,
 )
 

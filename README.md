@@ -1,8 +1,15 @@
-# OmniDown v3.6.1
+# OmniDown v4.0.0
 
-**OmniDown v3.6.1** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**。
+**OmniDown v4.0.0** 是一款全面对标 **Downie 4/5**、**Cobalt**、**Seal / YTDLnis**、**Stacher** 与 **TikTokDownloader** 的全平台无水印视频、音频、字幕与图文下载器，覆盖 **macOS、Windows、Linux、Android、Web/PWA 及 Chrome/Edge 浏览器扩展**，并内置 **NAS 服务端离线归档媒体库**。
 
 ---
+
+## 4.0.0 引擎代差升级与 NAS 离线媒体库闭环
+
+- **NAS 服务端离线直存与媒体库闭环**　新增 `/api/v1/nas/save`、`/api/v1/nas/tasks`、`/api/v1/nas/library` 与 `/api/v1/nas/files/{id}` 全套离线归档接口（支持按模板落盘至 `OMNIDOWN_DOWNLOAD_DIR`，原子重命名防损坏，自动生成封面 `.jpg`、外挂 `.srt`/双语字幕、B 站 `.danmaku.ass` 与 Emby/Jellyfin/Kodi 兼容 `.nfo`，并支持受 API Key 保护的内联 `Range` 拖动播放票据）；内置 **Bark / Telegram / 通用 Webhook** 多通道完工推送与单通道凭据清理；博主订阅支持开启「自动存 NAS」（严格匿名模式，不落库签名）。
+- **硬件加速自动探测、全链路多 CDN 容灾与电影级 MP4 交付**　启动时自动探测并 1 帧实测验证本机 H.264 硬件编码器（macOS `h264_videotoolbox` / Linux & Windows `h264_nvenc` / `h264_qsv` / `h264_vaapi` / `h264_amf`），运行异常自动无缝回退 `libx264`；多 CDN 自动故障转移统一覆盖 `/stream`、预拉、合流、转码、音频、GIF、图集 ZIP 与 NAS 直存，并兼容严格边缘节点的无 `Range` 降级探测；MP4 导出全面写入标题/作者/描述/来源/章节（裁剪与 SponsorBlock 去广告自动重映射章节时间轴）与 `attached_pic` 内嵌封面，并规范化 BCP-47 至 ISO-639-2 三字母字幕语言码。
+- **双语合并字幕、带时间戳逐字稿与 B 站原生弹幕 ASS 引擎**　统一解析 SRT / WebVTT / YouTube JSON3 / TTML，支持时间轴重叠对齐的双语字幕（SRT / WebVTT 下载与 MP4 `mov_text` 软字幕内封）以及按停顿分段的 Markdown/TXT 时间戳逐字稿；新增 B 站原生弹幕 XML → ASS 渲染器（含防重叠多轨道排版与 HTTP 200 风控响应自动回退备用节点）。
+- **全平台解析增强、自动级联 UGE 与扩展被动嗅探**　打通小红书 4K/1080p 原画 + SRT 字幕 + 双 UA 回退、微信公众号全媒体提取（同步补齐 `/api/v1/health` 平台条目）、抖音精准下架识别与 X/Twitter 多视频稳定性修复；通用站点失败时按 `auto_uge_fallback` 自动级联无头浏览器深度嗅探；新增 SSE 实时事件总线（`/api/v1/events`）；Chrome/Edge 扩展升级 MV3 后台被动媒体流捕获、实时角标计数、休眠会话水合与一键推送工作台/直存 NAS；Web 工作台与 Flutter 跨端同步接入 NAS 媒体库队列、工坊双语内封与逐字稿/弹幕入口。
 
 ## 3.6.1 全面审计加固与跨端可靠性修复
 
